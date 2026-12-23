@@ -1,0 +1,337 @@
+# tiny_schema++
+
+A small C++20 header-only library for reading and writing TOML configuration,
+describing schemas, applying defaults and constraints, and extracting typed values.
+
+## Getting started
+
+Let's start easy. We'll set up a schema for a single number called "my_number";
+its value should be between 0 and 1.
+
+```cpp
+#include <tiny_schema++/tiny_schema.hpp>
+
+auto schema = tiny_schema::Schema{
+    tiny_schema::Field::Float("my_number").min(0.0).max(1.0)
+};
+```
+
+We can now validate raw parameters of type `tiny_schema::TableValue` (under the
+hood, this is a `std::unordered_map<std::string, tiny_schema::Value>`) against
+this schema and obtain a validated config of type `tiny_schema::Config`.
+
+
+```cpp
+tiny_schema::TableValue raw_params = /** obtain raw params **/;
+// this will throw tiny_schema::Error if raw_params does not adhere to the schema.
+auto config = tiny_schema::Config(raw_params, schema);
+auto parsed_number = config.get_single<double>("my_number");
+```
+
+**But how do we obtain raw_params?**
+Good question. This is the job of parsers. So far a TOML parser, based on the excellent toml++, is built in.
+
+Assume we have a TOML file like this
+
+```toml
+# my_params.toml
+my_number = 0.2
+```
+
+We would obtain the raw params as
+
+```cpp
+#include <tiny_schema++/toml.hpp>
+auto raw_params = tiny_schema::file_to_raw_parameters("my_params.toml");
+```
+
+Implementing new parsers should be relatively easy. In total `include/tiny_schema++/toml.hpp` has ~150 LOC.
+
+## Going deeper
+
+The starting example only parsed and validated a single number.
+Of course tinyschema++ is a little more powerful than that.
+Use `Field` for named entries. Compose reusable schemas with `Table`, `Array`,
+and `Map`.
+
+```toml
+# simulation.toml
+temperature = 300.0
+steps = 1000
+# labels is optional; it defaults to []
+positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]
+
+[output]
+file = "trajectory.xyz"
+every = 100
+
+[[moves]]
+kind = "translate"
+amplitude = 0.1
+
+[presets.gentle]
+kind = "translate"
+amplitude = 0.01
+```
+
+```cpp
+#include <tiny_schema++/tiny_schema.hpp>
+
+#include <iostream>
+#include <string>
+using namespace tiny_schema;
+
+struct Move
+{
+    std::string kind;
+    double amplitude;
+
+    static Schema schema()
+    {
+        return {
+            Field::String("kind").allowed_values({"translate", "pivot"}),
+            Field::Float("amplitude").greater_than(0.0)};
+    }
+
+    static Move from_config(const Config& config)
+    {
+        return {config.get_single<std::string>("kind"),
+                config.get_single<double>("amplitude")};
+    }
+
+    Config to_config() const
+    {
+        return {TableValue{{"kind", Value{Scalar{kind}}},
+                           {"amplitude", Value{Scalar{amplitude}}}},
+                schema()};
+    }
+};
+
+int main()
+{
+    const Schema schema{
+        Field::Float("temperature").greater_than(0.0),
+        Field::Int("steps").min(1),
+        Field::String("labels").array().default_empty(),
+        Field::Float("positions").array().array().min_elements(1),
+        Field::Table("output", {
+            Field::String("file"),
+            Field::Int("every").min(1).default_value(100)}),
+        Field::Array("moves", Move::schema()).min_elements(1),
+        Field::Map("presets", Move::schema())};
+
+    const auto raw = file_to_raw_parameters("simulation.toml");
+    const Config config(raw, schema, "simulation.toml");
+
+    const auto output = config.get_table("output");
+    const auto moves = config.get_array<Move>("moves");
+    const auto presets = config.get_map<Move>("presets");
+
+    std::cout << config.get_single<double>("temperature") << " K, "
+              << config.get_single<int>("steps") << " steps, "
+              << config.get_array<std::string>("labels").size() << " labels\n"
+              << output.get_single<std::string>("file") << ", "
+              << moves.size() << " move(s), "
+              << presets.at("gentle").amplitude << " preset amplitude\n";
+
+    for (const auto& row : config.at("positions").get<ArrayValue>())
+        std::cout << get_array<double>(row, "positions").size()
+                  << " coordinates\n";
+}
+```
+
+`Move::schema()` describes and validates one move table. Once a table passes
+that schema, `from_config` converts the validated `Config` into the domain type
+used by the program. `to_config()` is the inverse: it turns a `Move` back into
+a schema-validated `Config` ready for output. The two `get_single` calls read
+the already validated fields; they do not parse TOML or apply defaults again.
+Because `Move` provides `schema()` and `from_config`, `get_array<Move>` and
+`get_map<Move>` can validate and construct typed `Move` objects automatically.
+
+`labels` is absent, so it uses its empty default. `positions` is a nested scalar
+array. `Table` describes fixed fields, `Array` preserves order, and `Map`
+validates arbitrary names with the same `Move` schema.
+
+For TOML already in memory, use `toml_to_raw_parameters(toml::parse(text))`.
+For a different input format, construct a `TableValue` and use the same
+schema and validation API.
+
+## Write a configuration
+
+The output helpers accept either a `TableValue` or a
+`Config`. Using `config` and `raw` from the example above:
+
+```cpp
+// Save the effective configuration, including defaults in nested tables.
+write_toml_file(config, "effective.toml");
+
+// Or write the loaded values without inserting schema defaults.
+write_toml_file(raw, "copy.toml");
+
+// Produce text or a TOML tree for use elsewhere.
+const std::string text = to_toml_string(config);
+const toml::table document = to_toml(config);
+
+// Domain objects can expose the same output path through to_config().
+const Move move{"translate", 0.1};
+write_toml_file(move.to_config(), "move.toml");
+```
+
+| Helper | Result |
+| --- | --- |
+| `to_toml(values)` | An independent `toml::table` that you can inspect or modify. |
+| `to_toml_string(values)` | A formatted TOML string. |
+| `write_toml_file(values, filename)` | Create or overwrite a file; throw on open, write, or close failure. |
+
+All shapes are supported: scalars, nested arrays, tables, arrays of tables, and
+maps. Scalar types and array order are preserved. Comments, original formatting,
+and original table-key order are not retained. Writing raw values does not
+perform schema validation; write a validated configuration to include checked
+values and defaults.
+
+File writing finishes serialization before opening the destination. It does not
+create parent directories and is not atomic: an I/O failure can leave a partial
+file. File errors include the filename and nest the underlying exception.
+
+## Schema API
+
+### Shapes at a glance
+
+The declarations below use `Field` and the reusable `Move::schema()` from the
+example.
+Accessors are called on `config`.
+
+| Shape | Meaning | Schema declaration | TOML form | Accessor |
+| --- | --- | --- | --- | --- |
+| Single | One scalar value | `Field::Float("temperature")` | `temperature = 300.0` | `get_single<double>("temperature")` |
+| Table | Named fields, each with its own field definition | `Field::Table("output", { Field::String("file"), Field::Int("every") })` | `[output]` followed by its fields | `get_table("output")` |
+| Array of scalars | An ordered sequence of one scalar type | `Field::String("labels").array()` | `labels = ["warmup", "production"]` | `get_array<std::string>("labels")` |
+| Array of tables | An ordered sequence sharing one table schema | `Field::Array("moves", Move::schema())` | Repeated `[[moves]]` sections | `get_array<Move>("moves")` |
+| Map | Arbitrary names whose values share one type or schema | `Field::Map("presets", Move::schema())` | `[presets.gentle]`, `[presets.large]`, etc. | `get_map<Move>("presets")` |
+| Nested array | An ordered sequence of arrays | `Field::Float("positions").array().array()` | `positions = [[0.0, 0.0], [1.0, 0.0]]` | `at("positions")`, then the row helper shown above |
+
+`Single` has four convenient constructors: `Float`, `Int`, `Bool`, and `String`,
+stored as `double`, `int`, `bool`, and `std::string`. Scalar types are strict:
+use `300.0` for a float.
+
+Tables and maps both use TOML tables. A `Table` normally accepts only the field
+names declared in its schema; a `Map` accepts arbitrary entry names and validates
+every value against the shared type or schema. Arrays return `std::vector<T>`;
+maps return `std::unordered_map<std::string, T>` and do not preserve entry order.
+`get_table` returns another `Config`.
+
+For a map of primitive floats, use
+`Field::Map("weights", Type::single(FloatKind{}))` and read it with
+`config.get_map<double>("weights")`. Its TOML can be `weights = { a = 0.5, b = 1.0 }`.
+`Array(name, value_type)` also accepts a `Type` instead of a table schema.
+Structured types such as `Move` provide `static Schema schema()` and
+`static T from_config(const Config&)` for typed extraction. An optional
+`Config to_config() const` method is the mirrored path for writing them.
+
+### Field options
+
+Chain these options onto a field. Without a default, an entry is required.
+
+| Option | Applies to | Meaning |
+| --- | --- | --- |
+| `.array()` | Any field | Wrap its current type in an array; repeat to nest arrays. |
+| `.default_value(value)` | All shapes | Use this value when the entry is missing. Defaults undergo the same validation as supplied values. For containers, supply a matching `Value`. |
+| `.default_empty()` | Arrays | Use an empty array when the entry is missing; length constraints still apply. |
+| `.min(value)` | Numeric singles and arrays of numeric scalars | Require each scalar to be **greater than or equal to** the bound. |
+| `.max(value)` | Numeric singles and arrays of numeric scalars | Require each scalar to be **less than or equal to** the bound. |
+| `.greater_than(value)` | Numeric singles and arrays of numeric scalars | Require each scalar to be **strictly greater than** the bound. |
+| `.less_than(value)` | Numeric singles and arrays of numeric scalars | Require each scalar to be **strictly less than** the bound. |
+| `.allowed_values({ ... })` | Singles and arrays of scalars | Require each scalar to match one of the listed values, including its type. |
+| `.min_elements(n)` | Arrays, including arrays of tables | Require at least `n` elements in the outer array. |
+| `.max_elements(n)` | Arrays, including arrays of tables | Allow at most `n` elements in the outer array. |
+| `.label(text)` | All shapes | Store a descriptive label; it currently has no effect on validation or error messages. |
+
+Scalar constraints recurse through nested scalar arrays. They do not apply to a
+whole table or map, or to an array of tables: put constraints on the field
+fields inside the shared table schema instead. Length constraints count only
+the outer array; they do not constrain row lengths or the number of map entries.
+
+### Table schema options
+
+These are fields on `Schema`, rather than chained field methods.
+They control keys not listed in the schema's `fields`.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `allow_extra_entries` | `false` | Reject unknown keys by default. Set to `true` to accept and retain them. |
+| `extra_entry_type` | `std::nullopt` | When extra entries are allowed, validate each against this `Type`. If unset, retain extra values without schema validation. |
+
+`Map` configures both fields for you: it allows arbitrary keys and gives all
+entries the supplied value type or table schema.
+
+Numeric bounds apply to individual values, scalar leaves of arrays, and defaults
+when they are used. For example, `.greater_than(0.0)` requires a strictly positive
+float, and `.greater_than(0).less_than(10)` permits integers 1 through 9. Use a bound
+of the same scalar type as the field (`0.0` for `Float`, `0` for `Int`).
+Comparisons are exact; no epsilon is added. Each lower-bound setter replaces the
+previous lower bound, and likewise for upper bounds: `.greater_than(0.0).min(0.0)`
+allows zero. Pass `std::nullopt` to a bound setter to remove that bound.
+
+Use `<tiny_schema++/schema.hpp>` for the format-independent layer alone; it only
+requires the standard library. `<tiny_schema++/toml.hpp>` adds TOML conversion and
+file loading and writing. `<tiny_schema++/tiny_schema.hpp>` includes both.
+
+Failures raised by tiny_schema use `tiny_schema::Error`, which derives from
+`std::runtime_error`. `Config` formats the complete validation chain into
+`Error::what()` automatically. For other nested exceptions, use
+`tiny_schema::format_error`:
+
+```cpp
+try {
+    const tiny_schema::Config config(raw, schema, "simulation.toml");
+} catch (const tiny_schema::Error& error) {
+    std::cerr << error.what() << '\n';
+}
+```
+
+Underlying TOML parser and stream exceptions remain available as nested
+exceptions.
+TOML date/time values are not supported by the raw value model.
+
+TOML integers outside the supported `int` range are rejected with an exception.
+Float fields and typed float map entries reject NaN and infinity, including
+entries in arrays and defaults. Accessors check the destination range before
+narrowing numeric values, so an otherwise valid `double` that is too large for
+`float` cannot silently overflow during extraction.
+
+## Use with CMake
+
+```cmake
+add_subdirectory(path/to/tiny_schema++)
+target_link_libraries(my_app PRIVATE tiny_schema::tiny_schema)
+```
+
+For a sibling checkout, specify a build directory too:
+
+```cmake
+add_subdirectory("../tiny_schema++" "${CMAKE_CURRENT_BINARY_DIR}/tiny_schema++")
+target_link_libraries(my_app PRIVATE tiny_schema::tiny_schema)
+```
+
+The interface target supplies the include directory, C++20 requirement, and
+toml++ dependency. CMake reuses an existing `tomlplusplus::tomlplusplus` target
+or installed toml++ package, otherwise fetches toml++ v3.4.0. There are no library
+source files to compile. Leave toml++ in its default header-only mode.
+
+Without CMake, add `include/` and the toml++ include directory to your compiler's
+include paths and enable C++20.
+
+
+## Tests
+
+```sh
+cmake -S . -B build -DTINY_SCHEMA_BUILD_TESTS=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+Tests reuse or fetch doctest v2.4.11. The suite includes the original schema
+tests, TOML loading and writing, round trips through nested values, file I/O
+failures, and linking the headers from multiple translation units.
+For offline builds, point `FETCHCONTENT_SOURCE_DIR_TOMLPLUSPLUS` and
+`FETCHCONTENT_SOURCE_DIR_DOCTEST` at existing dependency source directories.

@@ -1,0 +1,12 @@
+temperature = 300.0
+enabled = true
+indices = [1, 2, 3]
+
+[child]
+count = 2
+
+[[entries]]
+value = 4
+
+[named.first]
+value = 5

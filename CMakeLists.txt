@@ -1,0 +1,54 @@
+cmake_minimum_required(VERSION 3.24)
+project(tiny_schema VERSION 0.1.0 LANGUAGES CXX)
+
+# A parent project may provide toml++ through FetchContent or add_subdirectory.
+if(NOT TARGET tomlplusplus::tomlplusplus)
+    find_package(tomlplusplus 3.4 CONFIG QUIET)
+    if(NOT TARGET tomlplusplus::tomlplusplus)
+        include(FetchContent)
+        FetchContent_Declare(tomlplusplus
+            GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git
+            GIT_TAG v3.4.0
+        )
+        FetchContent_MakeAvailable(tomlplusplus)
+    endif()
+endif()
+
+add_library(tiny_schema INTERFACE)
+add_library(tiny_schema::tiny_schema ALIAS tiny_schema)
+target_compile_features(tiny_schema INTERFACE cxx_std_20)
+target_include_directories(tiny_schema INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(tiny_schema INTERFACE tomlplusplus::tomlplusplus)
+
+option(TINY_SCHEMA_BUILD_TESTS "Build tiny_schema tests" OFF)
+if(TINY_SCHEMA_BUILD_TESTS)
+    enable_testing()
+    if(NOT TARGET doctest::doctest)
+        find_package(doctest CONFIG QUIET)
+        if(NOT TARGET doctest::doctest)
+            include(FetchContent)
+            # doctest 2.4.11 predates CMake 4's minimum policy version.
+            if(NOT DEFINED CMAKE_POLICY_VERSION_MINIMUM OR CMAKE_POLICY_VERSION_MINIMUM VERSION_LESS 3.5)
+                set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+            endif()
+            FetchContent_Declare(doctest
+                URL https://github.com/doctest/doctest/archive/refs/tags/v2.4.11.tar.gz
+                DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+            )
+            FetchContent_MakeAvailable(doctest)
+        endif()
+    endif()
+    add_executable(tiny_schema_tests
+        tests/test_main.cpp
+        tests/test_schema.cpp
+        tests/test_bounds.cpp
+        tests/test_toml.cpp
+        tests/test_writing.cpp
+        tests/other_translation_unit.cpp
+    )
+    target_compile_definitions(tiny_schema_tests PRIVATE
+        TINY_SCHEMA_TEST_INPUT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    )
+    target_link_libraries(tiny_schema_tests PRIVATE tiny_schema::tiny_schema doctest::doctest)
+    add_test(NAME tiny_schema COMMAND tiny_schema_tests)
+endif()

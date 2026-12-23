@@ -1,0 +1,289 @@
+#include <doctest/doctest.h>
+
+#include <cstdint>
+#include <cmath>
+#include <limits>
+#include <string>
+
+#include <tiny_schema++/schema.hpp>
+
+using namespace tiny_schema;
+
+namespace
+{
+template <typename T>
+Value scalar(T value)
+{
+    return Value{Scalar{std::move(value)}};
+}
+
+struct Entry
+{
+    int value;
+
+    static Schema schema()
+    {
+        return {Field::Int("value").min(1)};
+    }
+
+    static Entry from_config(const Config& parameters)
+    {
+        return {parameters.get_single<int>("value")};
+    }
+};
+}  // namespace
+
+TEST_CASE("Schema normalizes defaults and nested values")
+{
+    const Schema child_schema{
+        Field::Int("count").min(1),
+        Field::String("label").default_value(Scalar{std::string{"x"}})};
+    const Schema schema{
+        Field::Float("temperature"),
+        Field::Int("indices").array().default_empty(),
+        Field::Table("child", child_schema)};
+
+    const TableValue raw{
+        {"temperature", scalar(300.0)},
+        {"child", TableValue{{"count", scalar(2)}}}};
+
+    const Config parameters(raw, schema, "simulation");
+
+    CHECK(parameters.get_single<double>("temperature") == doctest::Approx(300.0));
+    CHECK(parameters.get_array<int>("indices").empty());
+
+    const auto child = parameters.get_table("child");
+    CHECK(child.get_single<int>("count") == 2);
+    CHECK(child.get_single<std::string>("label") == "x");
+}
+
+TEST_CASE("Schema constructs arrays and maps of structured values")
+{
+    const Schema schema{
+        Field::Array("entries", Entry::schema()),
+        Field::Map("named", Entry::schema())};
+    const TableValue raw{
+        {"entries",
+         ArrayValue{TableValue{{"value", scalar(2)}},
+                           TableValue{{"value", scalar(3)}}}},
+        {"named",
+         TableValue{{"first", TableValue{{"value", scalar(4)}}},
+                           {"second", TableValue{{"value", scalar(5)}}}}}};
+
+    const Config parameters(raw, schema);
+    const auto entries = parameters.get_array<Entry>("entries");
+    const auto named   = parameters.get_map<Entry>("named");
+
+    REQUIRE(entries.size() == 2);
+    CHECK(entries[0].value == 2);
+    CHECK(entries[1].value == 3);
+    CHECK(named.at("first").value == 4);
+    CHECK(named.at("second").value == 5);
+}
+
+TEST_CASE("Schema rejects missing, unknown, and incorrectly typed values")
+{
+    const Schema schema{Field::Int("count")};
+
+    CHECK_THROWS_AS(Config({}, schema), std::runtime_error);
+    CHECK_THROWS_AS(
+        Config({{"count", scalar(1)}, {"extra", scalar(true)}}, schema),
+        std::runtime_error);
+    CHECK_THROWS_AS(Config({{"count", scalar(1.0)}}, schema), std::runtime_error);
+}
+
+TEST_CASE("Library failures use tiny_schema::Error")
+{
+    const Schema schema{Field::Int("count")};
+
+    CHECK_THROWS_AS(Config({}, schema), Error);
+    CHECK_THROWS_AS(get_single<int>(Value{Scalar{1.0}}, "count"), Error);
+}
+
+TEST_CASE("Nested errors have a convenient formatted report")
+{
+    try
+    {
+        try
+        {
+            throw Error("inner error");
+        }
+        catch (...)
+        {
+            std::throw_with_nested(Error("outer error"));
+        }
+    }
+    catch (const Error& error)
+    {
+        CHECK(format_error(error) == "outer error\n  caused by: inner error");
+    }
+
+    const Schema child{Field::Int("count").min(1)};
+    const Schema root{Field::Table("child", child)};
+    const TableValue raw{{"child", TableValue{{"count", scalar(0)}}}};
+
+    try
+    {
+        Config(raw, root, "root");
+    }
+    catch (const Error& error)
+    {
+        const auto report = format_error(error);
+        CHECK(std::string{error.what()} == report);
+        CHECK(report.find("Error while parsing parameter 'root.child'") != std::string::npos);
+        CHECK(report.find("caused by:") != std::string::npos);
+        CHECK(report.find("below minimum value") != std::string::npos);
+        return;
+    }
+
+    FAIL("Expected validation to throw tiny_schema::Error");
+}
+
+TEST_CASE("Schema enforces scalar and array constraints")
+{
+    const Schema schema{
+        Field::Float("bounded").min(0.0).max(1.0),
+        Field::String("mode").allowed_values(
+            {Scalar{std::string{"a"}}, Scalar{std::string{"b"}}}),
+        Field::Int("items").array().min_elements(2).max_elements(3)};
+
+    const auto valid = TableValue{
+        {"bounded", scalar(0.5)},
+        {"mode", scalar(std::string{"a"})},
+        {"items", ArrayValue{scalar(1), scalar(2)}}};
+    CHECK_NOTHROW(Config(valid, schema));
+
+    auto below = valid;
+    below["bounded"] = scalar(-0.1);
+    CHECK_THROWS_AS(Config(below, schema), std::runtime_error);
+
+    auto disallowed = valid;
+    disallowed["mode"] = scalar(std::string{"c"});
+    CHECK_THROWS_AS(Config(disallowed, schema), std::runtime_error);
+
+    auto too_short = valid;
+    too_short["items"] = ArrayValue{scalar(1)};
+    CHECK_THROWS_AS(Config(too_short, schema), std::runtime_error);
+}
+
+TEST_CASE("Schema rejects non-finite floating-point values")
+{
+    const Schema schema{Field::Float("value")};
+
+    for (const double value : {std::numeric_limits<double>::quiet_NaN(),
+                               std::numeric_limits<double>::infinity(),
+                               -std::numeric_limits<double>::infinity()})
+    {
+        CAPTURE(value);
+        CHECK_THROWS_AS(Config({{"value", scalar(value)}}, schema),
+                        std::runtime_error);
+    }
+}
+
+TEST_CASE("Schema rejects duplicate fields")
+{
+    const Schema schema{
+        Field::Int("duplicate"), Field::Int("duplicate")};
+
+    CHECK_THROWS_AS(Config({}, schema, "root"), std::runtime_error);
+}
+
+TEST_CASE("Schema rejects constraints that do not apply to the parameter type")
+{
+    const Schema child{Field::Int("value")};
+
+    CHECK_THROWS_AS(Field::Table("table", child).min(0), Error);
+    CHECK_THROWS_AS(Field::Array("tables", child).allowed_values({}),
+                    Error);
+    CHECK_THROWS_AS(Field::Int("scalar").min_elements(1), Error);
+}
+
+TEST_CASE("Integral access checks the requested target range")
+{
+    CHECK(get_single_as<std::int8_t>(Scalar{127}, "value") == 127);
+    CHECK_THROWS_AS(get_single_as<std::int8_t>(Scalar{128}, "value"),
+                    std::runtime_error);
+    CHECK_THROWS_AS(get_single_as<unsigned>(Scalar{-1}, "value"), std::runtime_error);
+}
+
+TEST_CASE("Nested validation failures propagate through table schemas")
+{
+    const Schema child{Field::Int("count").min(1)};
+    const Schema root{Field::Table("child", child)};
+    const TableValue raw{{"child", TableValue{{"count", scalar(0)}}}};
+
+    CHECK_THROWS_AS(Config(raw, root, "root"), std::runtime_error);
+}
+
+TEST_CASE("Float maps reject non-finite scalar and array entries")
+{
+    const auto float_type = Type::single(FloatKind{});
+    const Schema scalar_map{Field::Map("weights", float_type)};
+    const Schema array_map{
+        Field::Map("weights", Type::array(float_type))};
+
+    CHECK_NOTHROW(Config(
+        {{"weights", TableValue{{"first", scalar(-1.5)}, {"second", scalar(0.0)}}}},
+        scalar_map));
+    CHECK_NOTHROW(Config(
+        {{"weights", TableValue{{"first", ArrayValue{scalar(1.0)}}}}},
+        array_map));
+
+    for (double value : {std::numeric_limits<double>::quiet_NaN(),
+                         std::numeric_limits<double>::infinity(),
+                         -std::numeric_limits<double>::infinity()})
+    {
+        CAPTURE(value);
+        CHECK_THROWS_AS(Config(
+                            {{"weights", TableValue{{"bad", scalar(value)}}}}, scalar_map),
+                        std::runtime_error);
+        CHECK_THROWS_AS(Config(
+                            {{"weights", TableValue{
+                                             {"bad", ArrayValue{scalar(1.0), scalar(value)}}}}},
+                            array_map),
+                        std::runtime_error);
+
+        const Schema default_map{
+            Field::Map("weights", float_type).default_value(
+                Value{TableValue{{"bad", scalar(value)}}})};
+        CHECK_THROWS_AS(Config({}, default_map), std::runtime_error);
+    }
+}
+
+TEST_CASE("Floating-point access checks narrowing without rejecting valid boundaries")
+{
+    const Schema schema{Field::Float("value")};
+    const double limit = std::numeric_limits<float>::max();
+    for (double value : {0.0, 1.25, -1.25, limit, -limit})
+    {
+        const Config p({{"value", scalar(value)}}, schema);
+        CHECK(p.get_single<float>("value") == static_cast<float>(value));
+    }
+
+    for (double value : {std::nextafter(limit, std::numeric_limits<double>::infinity()),
+                         std::nextafter(-limit, -std::numeric_limits<double>::infinity()),
+                         1e100, -1e100, std::numeric_limits<double>::max()})
+    {
+        CAPTURE(value);
+        const Config p({{"value", scalar(value)}}, schema);
+        CHECK_THROWS_AS(p.get_single<float>("value"), std::runtime_error);
+        CHECK(p.get_single<double>("value") == value);
+        CHECK(p.get_single<long double>("value") == static_cast<long double>(value));
+    }
+}
+
+TEST_CASE("Floating-point array and map access also check narrowing")
+{
+    const Schema schema{
+        Field::Float("values").array(),
+        Field::Map("weights", Type::single(FloatKind{}))};
+    const Config p(
+        {{"values", ArrayValue{scalar(1.0), scalar(1e100)}},
+         {"weights", TableValue{{"large", scalar(-1e100)}}}},
+        schema);
+
+    CHECK_THROWS_AS(p.get_array<float>("values"), std::runtime_error);
+    CHECK_THROWS_AS(p.get_map<float>("weights"), std::runtime_error);
+    CHECK(p.get_array<double>("values").at(1) == 1e100);
+    CHECK(p.get_map<double>("weights").at("large") == -1e100);
+}
