@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Moritz Sallermann
 
 #pragma once
+#include <array>
 #include <algorithm>
 #include <bit>
 #include <cstddef>
@@ -151,6 +152,7 @@ struct SingleType
 struct ArrayType
 {
     std::shared_ptr<Type> element_type;
+    std::optional<std::size_t> exact_elements = std::nullopt;
 };
 
 // We have to forward declare `Schema` here, because
@@ -160,6 +162,12 @@ struct ArrayType
 // We break it with this forward declaration and by using pointers to `Schema`,
 // whenever we need a `Schema` within a `Type`
 struct Schema;
+
+struct TaggedTableType
+{
+    std::string discriminator;
+    std::unordered_map<std::string, std::shared_ptr<Schema>> alternatives;
+};
 
 struct TableType
 {
@@ -193,9 +201,9 @@ struct Type
         return Type{SingleType{kind}};
     }
 
-    static Type array(Type element)
+    static Type array(Type element, std::optional<std::size_t> exact_elements = std::nullopt)
     {
-        return Type{ArrayType{std::make_shared<Type>(std::move(element))}};
+        return Type{ArrayType{std::make_shared<Type>(std::move(element)), exact_elements}};
     }
 
     static Type table(const Schema& schema)
@@ -209,12 +217,22 @@ struct Type
         return Type{TableType{std::move(schema)}};
     }
 
+    // Build a table type whose schema is selected by a string discriminator in the table.
+    static Type tagged(std::string discriminator,
+                       std::unordered_map<std::string, std::shared_ptr<Schema>> alternatives)
+    {
+        if (discriminator.empty()) throw Error("A tagged table discriminator cannot be empty");
+        if (alternatives.empty()) throw Error("A tagged table needs at least one alternative");
+        return Type{TaggedTableType{std::move(discriminator), std::move(alternatives)}};
+    }
+
    private:
-    std::variant<SingleType, ArrayType, TableType> value_;
+    std::variant<SingleType, ArrayType, TableType, TaggedTableType> value_;
 
     explicit Type(SingleType value) : value_(std::move(value)) {}
     explicit Type(ArrayType value) : value_(std::move(value)) {}
     explicit Type(TableType value) : value_(std::move(value)) {}
+    explicit Type(TaggedTableType value) : value_(std::move(value)) {}
 };
 
 // We forward declare Value
@@ -350,11 +368,18 @@ inline std::string parameter_type_name(const Type& type)
         }
         else if constexpr (std::is_same_v<T, ArrayType>)
         {
-            return "array<" + parameter_type_name(*t.element_type) + ">";
+            std::string result = "array<" + parameter_type_name(*t.element_type) + ">";
+            if (t.exact_elements.has_value())
+                result += "[" + std::to_string(t.exact_elements.value()) + "]";
+            return result;
         }
         else if constexpr (std::is_same_v<T, TableType>)
         {
             return "table";
+        }
+        else if constexpr (std::is_same_v<T, TaggedTableType>)
+        {
+            return "tagged table";
         }
     });
 }
@@ -481,11 +506,41 @@ struct Field
         return *this;
     }
 
-    Field& array()
+    Field& array(std::optional<std::size_t> exact_elements = std::nullopt)
     {
-        m_type = Type::array(m_type);
+        m_type = Type::array(m_type, exact_elements);
         return *this;
     }
+
+    /** @brief Describe a nested scalar array with exact extents at every dimension. */
+    static Field Tensor(const std::string& name,
+                        std::initializer_list<std::size_t> extents,
+                        const SingleParameterKind& kind = FloatKind{})
+    {
+        return Tensor(name, std::vector<std::size_t>{extents}, kind);
+    }
+
+    static Field Tensor(const std::string& name,
+                        const std::vector<std::size_t>& extents,
+                        const SingleParameterKind& kind = FloatKind{})
+    {
+        if (extents.empty()) throw Error("A tensor field needs at least one extent");
+
+        Field field = Field::Single(name, kind);
+        std::vector<std::size_t> reversed(extents);
+        std::reverse(reversed.begin(), reversed.end());
+        for (const auto extent : reversed) field.array(extent);
+        return field;
+    }
+
+    /**
+     * @brief Describe a table selected by a string discriminator.
+     * @details The supplied schemas describe payload fields. The discriminator field is inserted
+     * automatically and constrained to the corresponding alternative name.
+     */
+    static Field Tagged(const std::string& name,
+                        const std::string& discriminator,
+                        const std::unordered_map<std::string, Schema>& alternatives);
 
     Field& default_empty()
     {
@@ -648,6 +703,33 @@ std::vector<T> get_array(const Value& value, std::string_view name)
     return out;
 }
 
+template <typename T>
+void append_flat_array(const Value& value, std::string_view path, std::vector<T>& output)
+{
+    if (value.holds<ArrayValue>())
+    {
+        const auto& entries = value.get<ArrayValue>();
+        for (std::size_t i = 0; i < entries.size(); ++i)
+            append_flat_array(entries[i],
+                              std::string{path} + "[" + std::to_string(i) + "]",
+                              output);
+        return;
+    }
+
+    output.push_back(get_single<T>(value, path));
+}
+
+/** @brief Flatten a validated nested scalar array in row-major order. */
+// Fixed extents should normally be declared with Field::Tensor so shape validation remains part
+// of the schema.
+template <typename T>
+std::vector<T> get_flat_array(const Value& value, std::string_view name)
+{
+    std::vector<T> output;
+    append_flat_array(value, name, output);
+    return output;
+}
+
 inline void validate_single_against_kind(const SingleParameterKind& expected,
                                          const Scalar&  scalar,
                                          std::string_view           path)
@@ -689,6 +771,14 @@ inline void validate_value_against_type(const Type&     parameter_type,
 
             const auto& arr = value.get<ArrayValue>();
 
+            if (t.exact_elements.has_value() &&
+                arr.size() != t.exact_elements.value())
+            {
+                throw Error("Validation error for '" + std::string{path} +
+                            "': expected " + std::to_string(t.exact_elements.value()) +
+                            " elements, got " + std::to_string(arr.size()));
+            }
+
             for (std::size_t i = 0; i < arr.size(); ++i)
             {
                 validate_value_against_type(
@@ -704,6 +794,30 @@ inline void validate_value_against_type(const Type&     parameter_type,
             }
             // No further validation is needed here because it will be called in the recursive
             // `apply_schema` function
+        }
+        else if constexpr (std::is_same_v<T, TaggedTableType>)
+        {
+            if (!value.holds<TableValue>())
+            {
+                throw Error("Validation error for '" + std::string{path} +
+                            "': expected table, got " + raw_value_type_name(value));
+            }
+
+            const auto& table = value.get<TableValue>();
+            const auto  it    = table.find(t.discriminator);
+            if (it == table.end() || !it->second.template holds<Scalar>() ||
+                !std::holds_alternative<std::string>(it->second.template get<Scalar>()))
+            {
+                throw Error("Tagged table '" + std::string{path} +
+                            "' needs a string discriminator '" + t.discriminator + "'");
+            }
+
+            const auto& tag = std::get<std::string>(it->second.template get<Scalar>());
+            if (!t.alternatives.contains(tag))
+            {
+                throw Error("Unknown tag '" + tag + "' for tagged table '" +
+                            std::string{path} + "'");
+            }
         }
     });
 }
@@ -948,6 +1062,110 @@ struct Schema
     }
 };
 
+inline Field Field::Tagged(const std::string& name,
+                           const std::string& discriminator,
+                           const std::unordered_map<std::string, Schema>& alternatives)
+{
+    std::unordered_map<std::string, std::shared_ptr<Schema>> tagged_alternatives;
+    tagged_alternatives.reserve(alternatives.size());
+
+    for (const auto& [tag, payload] : alternatives)
+    {
+        if (tag.empty()) throw Error("A tagged table alternative cannot have an empty tag");
+        if (payload.known_names().contains(discriminator))
+            throw Error("Tagged table payload for '" + name + "' must not declare '" +
+                        discriminator + "'");
+
+        auto schema = std::make_shared<Schema>();
+        schema->fields.emplace_back(
+            Field::String(discriminator)
+                .allowed_values({Scalar{tag}})
+                .default_value(Scalar{tag}));
+        schema->fields.insert(schema->fields.end(), payload.fields.begin(), payload.fields.end());
+        schema->allow_extra_entries = payload.allow_extra_entries;
+        schema->extra_entry_type    = payload.extra_entry_type;
+        tagged_alternatives.emplace(tag, std::move(schema));
+    }
+
+    return Field{name, Type::tagged(discriminator, std::move(tagged_alternatives))};
+}
+
+// Convert ordinary C++ values into the format-independent representation used by the schema
+// layer. Keeping this conversion here lets domain serializers build tables without repeating
+// Scalar/ArrayValue plumbing for every field.
+inline Value to_value(const Value& value) { return value; }
+inline Value to_value(const Scalar& value) { return Value{value}; }
+inline Value to_value(const char* value) { return Value{Scalar{std::string{value}}}; }
+inline Value to_value(std::string_view value) { return Value{Scalar{std::string{value}}}; }
+inline Value to_value(const std::string& value) { return Value{Scalar{value}}; }
+inline Value to_value(bool value) { return Value{Scalar{value}}; }
+inline Value to_value(double value) { return Value{Scalar{value}}; }
+inline Value to_value(float value) { return Value{Scalar{static_cast<double>(value)}}; }
+
+template <typename T>
+    requires(std::is_integral_v<T> && !std::is_same_v<T, bool>)
+Value to_value(T value)
+{
+    if (!std::in_range<int>(value))
+        throw Error("Integral value is outside tiny_schema's supported int range");
+    return Value{Scalar{static_cast<int>(value)}};
+}
+
+template <typename T>
+Value to_value(const std::vector<T>& values)
+{
+    ArrayValue result;
+    result.reserve(values.size());
+    for (const auto& value : values) result.push_back(to_value(value));
+    return Value{std::move(result)};
+}
+
+template <typename T, std::size_t N>
+Value to_value(const std::array<T, N>& values)
+{
+    ArrayValue result;
+    result.reserve(N);
+    for (const auto& value : values) result.push_back(to_value(value));
+    return Value{std::move(result)};
+}
+
+inline Value to_value(const TableValue& values)
+{
+    return Value{values};
+}
+
+struct TableEntry
+{
+    std::string key;
+    Value       value;
+
+    template <typename T>
+    TableEntry(std::string key, T&& value)
+        : key(std::move(key)), value(to_value(std::forward<T>(value)))
+    {
+    }
+};
+
+inline TableValue make_table(std::initializer_list<TableEntry> entries)
+{
+    TableValue result;
+    result.reserve(entries.size());
+    for (const auto& entry : entries) result.emplace(entry.key, entry.value);
+    return result;
+}
+
+template <typename T>
+Value make_array(const std::vector<T>& values)
+{
+    return to_value(values);
+}
+
+template <typename T, std::size_t N>
+Value make_array(const std::array<T, N>& values)
+{
+    return to_value(values);
+}
+
 // we need this forward declaration to be able to create
 // a map schema before knowing the full type
 inline std::shared_ptr<Schema> make_open_table_schema(const Type& value_type)
@@ -1031,6 +1249,25 @@ inline Value normalize_value_against_type(const Value& value,
         {
             std::throw_with_nested(Error("Validation error when applying schema to '" +
                                                       std::string{path} + "'"));
+        }
+    }
+
+    if (type.holds<TaggedTableType>())
+    {
+        const auto& tagged = type.get<TaggedTableType>();
+        const auto& table  = value.get<TableValue>();
+        const auto& tag    = std::get<std::string>(
+            table.at(tagged.discriminator).get<Scalar>());
+        const auto& schema = *tagged.alternatives.at(tag);
+
+        try
+        {
+            return Value{normalize_table_against_schema(table, schema, path)};
+        }
+        catch (...)
+        {
+            std::throw_with_nested(Error("Validation error when applying tagged schema to '" +
+                                        std::string{path} + "'"));
         }
     }
 
@@ -1276,6 +1513,12 @@ struct Config
         {
             return tiny_schema::get_array<T>(value, name);
         }
+    }
+
+    template <typename T>
+    std::vector<T> get_flat_array(std::string_view name) const
+    {
+        return tiny_schema::get_flat_array<T>(at(name), name);
     }
 
     template <typename T>

@@ -152,6 +152,70 @@ Because `Move` provides `schema()` and `from_config`, `get_array<Move>` and
 array. `Table` describes fixed fields, `Array` preserves order, and `Map`
 validates arbitrary names with the same `Move` schema.
 
+### Tagged tables
+
+A tagged table is one configuration field with several possible shapes. The
+field contains a string discriminator, and that discriminator selects the
+schema used for the rest of the table. This is useful for configuration such
+as a surface that may be `none`, `constant`, or `polynomial`.
+
+Declare the alternatives with `Field::Tagged`:
+
+```cpp
+const Schema schema{
+    Field::Tagged(
+        "surface", "kind",
+        std::unordered_map<std::string, Schema>{
+            {"none", Schema{}},
+            {"constant", Schema{Field::Float("value")}},
+            {"polynomial", Schema{
+                Field::Float("coefficients").array(),
+                Field::String("basis").default_value("monomial")}}})};
+```
+
+The payload schemas describe only the fields belonging to each alternative.
+They must not declare `kind`; `Field::Tagged` adds that field and constrains it
+to the corresponding tag.
+
+The input selects one alternative by setting the discriminator in the nested
+TOML table:
+
+```toml
+[surface]
+kind = "polynomial"
+coefficients = [1.2, -0.4, 0.08]
+```
+
+When the input is validated, tiny_schema++ selects the `polynomial` schema,
+applies its `basis = "monomial"` default, and rejects an unknown tag or a field
+that is not allowed by that alternative. The other alternatives do not need to
+share the same fields.
+
+Read the selected table through the normal `Config` API. Inspect the tag before
+reading fields that belong only to one alternative:
+
+```cpp
+const Config surface = config.get_table("surface");
+const auto kind = surface.get_single<std::string>("kind");
+
+if (kind == "constant")
+    use_constant(surface.get_single<double>("value"));
+else if (kind == "polynomial")
+    use_polynomial(surface.get_array<double>("coefficients"),
+                   surface.get_single<std::string>("basis"));
+```
+
+The same representation can be constructed directly in C++ with `make_table`
+and `to_value`, then passed to `Config` for validation. For example:
+
+```cpp
+const auto raw = make_table({
+    {"surface", make_table({
+        {"kind", "constant"},
+        {"value", 1.0}})}});
+const Config config(raw, schema);
+```
+
 For TOML already in memory, use `toml_to_raw_parameters(toml::parse(text))`.
 For a different input format, construct a `TableValue` and use the same
 schema and validation API.

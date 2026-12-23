@@ -215,6 +215,38 @@ TEST_CASE("Nested validation failures propagate through table schemas")
     CHECK_THROWS_AS(Config(raw, root, "root"), std::runtime_error);
 }
 
+TEST_CASE("Tagged tables select payload schemas and insert defaults")
+{
+    const auto schema = Schema{Field::Tagged(
+        "surface", "kind",
+        std::unordered_map<std::string, Schema>{
+            {"none", Schema{}},
+            {"constant", Schema{Field::Tensor("value", {2, 2})}},
+            {"polynomial", Schema{Field::Float("coefficient").default_value(1.0)}}})};
+
+    const auto raw = make_table({
+        {"surface", make_table({{"kind", "constant"},
+                                 {"value", std::array{std::array{1.0, 2.0},
+                                                       std::array{3.0, 4.0}}}})}});
+    const Config config(raw, schema);
+    const auto surface = config.get_table("surface");
+    CHECK(surface.get_single<std::string>("kind") == "constant");
+    CHECK(surface.get_flat_array<double>("value") == std::vector<double>{1.0, 2.0, 3.0, 4.0});
+
+    const auto with_default = make_table({
+        {"surface", make_table({{"kind", "polynomial"}})}});
+    CHECK(Config(with_default, schema).get_table("surface").get_single<double>("coefficient") ==
+          doctest::Approx(1.0));
+
+    CHECK_THROWS_AS(Config(make_table({
+                         {"surface", make_table({{"kind", "constant"},
+                                                  {"value", std::array{std::array{1.0, 2.0},
+                                                                        std::array{3.0, 4.0},
+                                                                        std::array{5.0, 6.0}}}})}}),
+                              schema),
+                    Error);
+}
+
 TEST_CASE("Float maps reject non-finite scalar and array entries")
 {
     const auto float_type = Type::single(FloatKind{});
