@@ -154,66 +154,52 @@ validates arbitrary names with the same `Move` schema.
 
 ### Tagged tables
 
-A tagged table is one configuration field with several possible shapes. The
-field contains a string discriminator, and that discriminator selects the
-schema used for the rest of the table. This is useful for configuration such
-as a surface that may be `none`, `constant`, or `polynomial`.
-
-Declare the alternatives with `Field::Tagged`:
+`Field::Tagged` describes a table selected by a string discriminator. Its
+alternatives contain payload schemas; tiny_schema++ inserts and validates the
+discriminator field for each alternative and applies that alternative's
+defaults:
 
 ```cpp
-const Schema schema{
-    Field::Tagged(
-        "surface", "kind",
-        std::unordered_map<std::string, Schema>{
-            {"none", Schema{}},
-            {"constant", Schema{Field::Float("value")}},
-            {"polynomial", Schema{
-                Field::Float("coefficients").array(),
-                Field::String("basis").default_value("monomial")}}})};
+const auto surface = Field::Tagged(
+    "surface", "kind",
+    std::unordered_map<std::string, Schema>{
+        {"none", Schema{}},
+        {"constant", Schema{Field::Float("value")}},
+        {"polynomial", Schema{Field::Float("coefficients").array()}}});
 ```
 
-The payload schemas describe only the fields belonging to each alternative.
-They must not declare `kind`; `Field::Tagged` adds that field and constrains it
-to the corresponding tag.
+This keeps variant validation in the schema instead of accepting arbitrary
+extra fields and validating the selected branch later.
 
-The input selects one alternative by setting the discriminator in the nested
-TOML table:
-
-```toml
-[surface]
-kind = "polynomial"
-coefficients = [1.2, -0.4, 0.08]
-```
-
-When the input is validated, tiny_schema++ selects the `polynomial` schema,
-applies its `basis = "monomial"` default, and rejects an unknown tag or a field
-that is not allowed by that alternative. The other alternatives do not need to
-share the same fields.
-
-Read the selected table through the normal `Config` API. Inspect the tag before
-reading fields that belong only to one alternative:
+For regular C++ values, `to_value`, `make_array`, and `make_table` construct
+the format-independent representation without spelling out `Scalar`,
+`ArrayValue`, and `Value` wrappers:
 
 ```cpp
-const Config surface = config.get_table("surface");
-const auto kind = surface.get_single<std::string>("kind");
-
-if (kind == "constant")
-    use_constant(surface.get_single<double>("value"));
-else if (kind == "polynomial")
-    use_polynomial(surface.get_array<double>("coefficients"),
-                   surface.get_single<std::string>("basis"));
+const auto table = make_table({
+    {"kind", "constant"},
+    {"value", 1.0},
+    {"shape", std::array{3, 3}}});
 ```
 
-The same representation can be constructed directly in C++ with `make_table`
-and `to_value`, then passed to `Config` for validation. For example:
+Use `make_table_value` when the table is itself nested in a `Value`; it avoids
+an explicit `Value{...}` conversion:
 
 ```cpp
-const auto raw = make_table({
-    {"surface", make_table({
-        {"kind", "constant"},
-        {"value", 1.0}})}});
-const Config config(raw, schema);
+const auto table_value = make_table_value({{"kind", "constant"}});
+```
+
+`Field::Tensor("value", {3, 3})` adds exact extents to nested scalar arrays.
+The validated value can be read in row-major order with
+`config.get_flat_array<double>("value")`.
+
+`get_nested_array<T>` reads one level of nested scalar arrays into a
+`std::vector<std::vector<T>>`. This is useful for matrix-like fields such as
+exponent rows; callers can enforce a fixed row width when the domain requires
+one.
+
+```cpp
+const auto exponents = get_nested_array<int>(config.at("exponents"), "exponents");
 ```
 
 For TOML already in memory, use `toml_to_raw_parameters(toml::parse(text))`.

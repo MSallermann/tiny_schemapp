@@ -719,6 +719,25 @@ void append_flat_array(const Value& value, std::string_view path, std::vector<T>
     output.push_back(get_single<T>(value, path));
 }
 
+/** @brief Read an array whose entries are scalar arrays. */
+template <typename T>
+std::vector<std::vector<T>> get_nested_array(const Value& value, std::string_view name)
+{
+    if (!value.holds<ArrayValue>())
+        throw Error("Expected an array at '" + std::string{name} + "'");
+
+    const auto& outer = value.get<ArrayValue>();
+    std::vector<std::vector<T>> result;
+    result.reserve(outer.size());
+    for (std::size_t index = 0; index < outer.size(); ++index)
+    {
+        const auto row_name =
+            std::string{name} + "[" + std::to_string(index) + "]";
+        result.push_back(get_array<T>(outer[index], row_name));
+    }
+    return result;
+}
+
 /** @brief Flatten a validated nested scalar array in row-major order. */
 // Fixed extents should normally be declared with Field::Tensor so shape validation remains part
 // of the schema.
@@ -1152,6 +1171,11 @@ inline TableValue make_table(std::initializer_list<TableEntry> entries)
     result.reserve(entries.size());
     for (const auto& entry : entries) result.emplace(entry.key, entry.value);
     return result;
+}
+
+inline Value make_table_value(std::initializer_list<TableEntry> entries)
+{
+    return Value{make_table(entries)};
 }
 
 template <typename T>

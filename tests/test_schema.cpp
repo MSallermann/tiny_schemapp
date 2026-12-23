@@ -247,6 +247,20 @@ TEST_CASE("Tagged tables select payload schemas and insert defaults")
                     Error);
 }
 
+TEST_CASE("Value helpers construct tables and nested scalar arrays")
+{
+    const auto table = make_table_value({{"kind", "constant"}});
+    REQUIRE(table.holds<TableValue>());
+    CHECK(get_single<std::string>(table.get<TableValue>().at("kind"), "kind") == "constant");
+
+    const auto matrix =
+        make_array(std::vector<std::vector<int>>{{0, 1, 2}, {3, 4, 5}});
+    CHECK(get_nested_array<int>(matrix, "exponents") ==
+          std::vector<std::vector<int>>{{0, 1, 2}, {3, 4, 5}});
+    CHECK_THROWS_AS(
+        get_nested_array<int>(make_array(std::vector<int>{0, 1}), "exponents"), Error);
+}
+
 TEST_CASE("Float maps reject non-finite scalar and array entries")
 {
     const auto float_type = Type::single(FloatKind{});
