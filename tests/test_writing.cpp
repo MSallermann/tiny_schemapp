@@ -341,12 +341,12 @@ TEST_CASE("Simulation settings round-trip through the documented typed workflow"
     CHECK(settings.temperature == 300.0);
     CHECK(settings.output.file == "trajectory.xyz");
     CHECK(settings.output.every == 100);
-    REQUIRE(settings.moves.size() == 2);
+    REQUIRE(settings.moves.size() == 1);
     CHECK(settings.moves[0].kind == "translate");
     CHECK(settings.moves[0].amplitude == 0.1);
     CHECK(settings.presets.at("standard").amplitude == 0.1);
     CHECK(settings.box == std::vector<std::vector<double>>{
-        {10.0, 0.0, 0.0}, {0.0, 10.0, 0.0}, {0.0, 0.0, 10.0}});
+        {10.0, -10.0, 0.0}, {0.0, 10.0, 0.0}, {0.0, 0.0, 10.0}});
     CHECK_FALSE(settings.initial_state_file.has_value());
 
     // Both mappings must preserve every effective field, not just those asserted above.

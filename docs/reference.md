@@ -1,0 +1,533 @@
+# tiny_schema++ reference
+
+Start with the [README](../README.md) for a complete load–validate–save example.
+This reference covers the public configuration API and its behavior in more detail.
+Unless shown otherwise, C++ snippets use `<tiny_schema++/tiny_schema.hpp>` and
+`using namespace tiny_schema;`. Add the standard headers for the C++ types you use.
+
+- [Headers and value model](#headers-and-value-model)
+- [Scalar types](#scalar-types)
+- [Fields and shapes](#fields-and-shapes)
+- [Field options](#field-options)
+- [Nested arrays and tensors](#nested-arrays-and-tensors)
+- [Constrained array and map entries](#constrained-array-and-map-entries)
+- [Tagged tables](#tagged-tables)
+- [Schema options](#schema-options)
+- [Cross-field validation](#cross-field-validation)
+- [Reading validated values](#reading-validated-values)
+- [Domain types](#domain-types)
+- [Constructing values](#constructing-values)
+- [TOML I/O](#toml-io)
+- [Errors](#errors)
+- [Archiving reproducible runs](#archiving-reproducible-runs)
+- [Build and tests](#build-and-tests)
+
+## Headers and value model
+
+| Header | Contents |
+| --- | --- |
+| `<tiny_schema++/schema.hpp>` | Format-independent values, schemas, validation, and typed access; standard library only. |
+| `<tiny_schema++/toml.hpp>` | Schema layer plus TOML conversion, loading, and writing; requires toml++. |
+| `<tiny_schema++/tiny_schema.hpp>` | Both layers. |
+
+Parsers produce a `TableValue`. Constructing `Config(raw, schema, path)` validates
+that table and applies defaults without modifying the input. The optional `path`
+argument, often a filename, prefixes validation diagnostics.
+
+The format-independent representation consists of:
+
+- `Scalar`: `std::variant<double, std::int64_t, bool, std::string>`.
+- `Value`: a scalar, an array, or a table.
+- `ArrayValue`: `std::vector<Value>`.
+- `TableValue`: `std::unordered_map<std::string, Value>`.
+
+Use `value.holds<Scalar>()`, `value.holds<ArrayValue>()`, or
+`value.holds<TableValue>()` to inspect a value, and `value.get<T>()` to access the
+matching representation. Prefer the [typed accessors](#reading-validated-values)
+when reading configuration fields.
+
+Nested values have owning, deep-copy semantics. Copying a `Value`, `TableValue`,
+or `Config` produces an independent value tree. Array order is preserved; table
+and map key order is not.
+
+## Scalar types
+
+| Field constructor | Stored type | TOML example |
+| --- | --- | --- |
+| `Field::Float("temperature")` | `double` | `temperature = 300.0` |
+| `Field::Int("steps")` | `std::int64_t` | `steps = 5000000000` |
+| `Field::Bool("enabled")` | `bool` | `enabled = true` |
+| `Field::String("file")` | `std::string` | `file = "trajectory.xyz"` |
+
+Types are strict. An integer does not satisfy a float field, and a float does
+not satisfy an integer field. Numeric bounds and allowed values must use the
+field's scalar type: `.min(0.0)` for a float, `.min(0)` for an integer.
+
+Integer values use the full signed 64-bit range. Ordinary integer literals work
+in defaults and bounds. `get_single<int>()` remains valid when the value fits;
+use `get_single<std::int64_t>()` for large counts. Accessors check the destination
+range before narrowing or converting a negative value to an unsigned type.
+Floating-point accessors also check range before narrowing from `double` to `float`.
+These checks do not promise lossless precision when narrowing floating-point values.
+
+Unsigned C++ inputs passed to `to_value` or `make_table` must not exceed
+`INT64_MAX`; larger values throw rather than wrap or become floats. The full
+`uint64_t` seed range therefore requires an explicit application-level encoding,
+such as a validated string. TOML integers outside the signed 64-bit range are
+rejected by the parser.
+
+Float fields reject NaN and infinity, including scalar leaves of arrays, typed
+map entries, and defaults. Unvalidated raw values do not carry that guarantee.
+TOML date/time values are not supported by the value model.
+
+Compatibility note: the integer alternative of `Scalar` is `std::int64_t`, not
+`int`. Direct calls to `std::get<int>(scalar)` or `std::holds_alternative<int>`
+must use `std::int64_t` instead, or be replaced with checked accessors.
+
+## Fields and shapes
+
+`Schema` holds named `Field` definitions. Named fields must have nonempty, unique
+names. A table normally rejects keys that are not declared in its schema.
+
+| Declaration | Shape |
+| --- | --- |
+| `Field::Float("temperature")` | One scalar. |
+| `Field::Table("output", child_schema)` | A fixed group of named fields. |
+| `Field::String("labels").array()` | An ordered array of scalar values. |
+| `Field::Array("entries", child_schema)` | An ordered array of tables. |
+| `Field::Map("presets", child_schema)` | Arbitrary names, each mapping to a table with the same schema. |
+| `Field::Float("matrix").array().array()` | Nested scalar arrays. |
+| `Field::Tensor("box", {3, 3})` | Nested scalar arrays with exact extents. |
+
+`Field::Single(name, kind)` is the general scalar constructor. The available
+kinds are `FloatKind{}`, `IntKind{}`, `BoolKind{}`, and `StringKind{}`.
+`Field::Array` and `Field::Map` also accept a `Type` instead of a child schema:
+
+```cpp
+const Schema schema{
+    Field::Array("levels", Type::single(IntKind{})),
+    Field::Map("weights", Type::single(FloatKind{}))};
+```
+
+`Type::single(kind)`, `Type::array(element_type)`, and `Type::table(schema)`
+build reusable type descriptions. Use the field-based overloads below when
+array elements or map values also need constraints.
+
+## Field options
+
+Chain these methods onto a field. Without a default or `.optional()`, a field
+is required.
+
+| Option | Applies to | Meaning |
+| --- | --- | --- |
+| `.array()` | Any field | Wrap its current type in an array; repeat to nest arrays. |
+| `.array(n)` | Any field | Wrap its current type in an array with exactly `n` elements. |
+| `.default_value(value)` | All shapes | Insert a value when the field is missing. For containers, supply a matching `Value`. |
+| `.default_empty()` | Arrays | Default to an empty array; length constraints still apply. |
+| `.optional()` | All shapes | Allow absence without inserting a value. A default takes precedence if both are set. |
+| `.min(value)` | Numeric scalar leaves | Require values greater than or equal to the bound. |
+| `.max(value)` | Numeric scalar leaves | Require values less than or equal to the bound. |
+| `.greater_than(value)` | Numeric scalar leaves | Require values strictly greater than the bound. |
+| `.less_than(value)` | Numeric scalar leaves | Require values strictly less than the bound. |
+| `.allowed_values({ ... })` | Scalar leaves | Require an exact match to one of the values, including its type. |
+| `.min_elements(n)` | Arrays | Require at least `n` elements in the outer array. |
+| `.max_elements(n)` | Arrays | Allow at most `n` elements in the outer array. |
+| `.label(text)` | All shapes | Store a descriptive label; it does not currently affect validation or error messages. |
+
+Scalar constraints recurse through nested scalar arrays. They do not constrain
+a whole table, map, or array of tables: put constraints on fields inside the
+child schema instead. Array-length constraints count the outer array, not its
+rows or the entries of a map. Length bounds must be nonnegative.
+
+Numeric comparisons are exact; no epsilon is added. Each lower-bound setter
+replaces the previous lower bound, and likewise for upper bounds. For example,
+`.greater_than(0.0).min(0.0)` allows zero. Pass `std::nullopt` to a bound setter
+to remove that bound.
+
+### Defaults and absence
+
+Defaults are checked against the field's constraints, and nested schemas are
+applied when the values are normalized. A default for an inner field does not
+make its containing table optional: the table must be supplied, marked optional,
+or given its own default.
+
+This schema defaults the entire table to `{}`, allowing the inner default to
+be applied even when `output` is absent:
+
+```cpp
+const Schema schema{
+    Field::Table("output", {
+        Field::Int("every").min(1).default_value(100)})
+        .default_value(make_table_value({}))};
+const Config config({}, schema);
+const auto every = config.get_table("output").get_single<int>("every");
+```
+
+An absent optional field stays absent, including during serialization. Call
+`config.contains("name")` before accessing it. To serialize a `std::optional`
+member of your own type, add the field to the output table only when it has a
+value; see the [simulation example](../examples/simulation_settings.hpp).
+
+## Nested arrays and tensors
+
+Call `.array()` once per nesting level. This example constructs and reads an
+array of float rows without a parser:
+
+```cpp
+const Schema schema{Field::Float("matrix").array().array()};
+const auto raw = make_table({
+    {"matrix", std::vector<std::vector<double>>{{1.0, 2.0}, {3.0, 4.0}}}});
+const Config config(raw, schema);
+const auto rows = get_nested_array<double>(config.at("matrix"), "matrix");
+```
+
+`get_nested_array<T>` reads two array levels into `std::vector<std::vector<T>>`.
+It does not itself enforce equal row lengths. `get_flat_array<T>(value, path)`
+and `config.get_flat_array<T>(name)` flatten scalar leaves in row-major order.
+
+`Field::Tensor("matrix", {2, 2})` enforces exact extents at every dimension and
+defaults to float elements. Pass a third argument to choose another scalar kind,
+for example `Field::Tensor("indices", {2, 3}, IntKind{})`. A third extent adds
+a third array level. The extent list must be nonempty.
+
+## Constrained array and map entries
+
+An unnamed field made with `nullptr` describes each entry's values and constraints:
+
+```cpp
+const Schema schema{
+    Field::Map("weights", Field::Float(nullptr).min(0.0).max(1.0)),
+    Field::Array("levels", Field::Int(nullptr).min(0))};
+```
+
+Its TOML can be:
+
+```toml
+weights = { first = 0.5, second = 1.0 }
+levels = [0, 2, 4]
+```
+
+The unnamed field is a value specification, not a key that is discarded or an
+extra `value = ...` table entry. It may describe a scalar or arrays of scalars.
+It cannot have a default or be optional. Ordinary schema fields must have names.
+For table-valued entries, use a child schema instead.
+
+## Tagged tables
+
+`Field::Tagged` selects a table schema using a string discriminator:
+
+```cpp
+const Schema schema{
+    Field::Tagged("surface", "kind",
+        std::unordered_map<std::string, Schema>{
+            {"none", Schema{}},
+            {"constant", Schema{Field::Float("value").default_value(1.0)}},
+            {"polynomial", Schema{Field::Float("coefficients").array()}}})};
+```
+
+```toml
+[surface]
+kind = "constant"
+# value defaults to 1.0 for this alternative.
+```
+
+Alternative schemas describe payload fields and must not redeclare `kind`.
+The library adds and validates the discriminator field in each alternative,
+then applies that alternative's defaults. Input must contain a supported string
+tag so the alternative can be selected. Unknown tags and invalid payloads fail
+validation. Read the resulting table with `config.get_table("surface")`.
+
+## Schema options
+
+These are members of `Schema`, not chained `Field` methods.
+
+| Member | Default | Meaning |
+| --- | --- | --- |
+| `allow_extra_entries` | `false` | Reject unknown keys. Set to `true` to accept and retain them. |
+| `extra_entry_type` | `std::nullopt` | When extra entries are allowed, validate each against this `Type`. |
+| `extra_entry_field` | `std::nullopt` | Validate extra entries against an unnamed field, including constraints; takes precedence over `extra_entry_type`. |
+
+With neither entry specification, allowed extra values are retained without
+schema validation. `Field::Map` configures an open table schema for you, setting
+the entry type or constrained field as appropriate.
+
+Schema definitions are checked automatically when constructing a `Config`.
+This catches duplicate or empty names, invalid defaults, incompatible constraint
+types, and misplaced or inconsistent array-length constraints. Call
+`schema.validate()` to check a definition without constructing a configuration.
+
+## Cross-field validation
+
+Use `schema.add_validator` for relationships involving more than one field.
+Validators run after defaults, nested schemas, and field constraints. The
+path identifies the table being checked, including when a schema is reused
+inside another table, array, or map:
+
+```cpp
+Schema interval{Field::Int("start"), Field::Int("end")};
+interval.add_validator([](const TableValue& values, std::string_view path) {
+    const auto start = get_single<std::int64_t>(values.at("start"), std::string{path} + ".start");
+    const auto end = get_single<std::int64_t>(values.at("end"), std::string{path} + ".end");
+    if (start >= end)
+        throw Error("start must be less than end at '" + std::string{path} + "'");
+});
+```
+
+The callable receives `const TableValue&` and `std::string_view`; reject invalid
+combinations by throwing an exception. Validators should be safe to run again,
+since typed extraction or later serialization may construct another `Config`.
+
+## Reading validated values
+
+These methods are called on a `Config`:
+
+| Method | Result |
+| --- | --- |
+| `contains(name)` | Whether a field is present after defaults have been applied. |
+| `at(name)` | A `const Value&`; throws if the field is absent. |
+| `values()` | A `const TableValue&` containing normalized values. |
+| `get_single<T>(name)` | A scalar converted to `T`, or a domain object constructed from a table. |
+| `get_table(name)` | A child `Config` containing already-normalized values. |
+| `get_array<T>(name)` | A `std::vector<T>`, preserving element order. |
+| `get_map<T>(name)` | A `std::unordered_map<std::string, T>`. |
+| `get_flat_array<T>(name)` | A flattened `std::vector<T>` of scalar leaves in row-major order. |
+
+The free functions `get_single<T>(value, path)`, `get_array<T>(value, path)`,
+`get_nested_array<T>(value, path)`, and `get_flat_array<T>(value, path)` read raw
+`Value` objects with type/range checks. They do not apply a schema or its defaults.
+Use `std::string`, not `const char*`, when reading strings.
+
+## Domain types
+
+A type can opt into conversion with these methods:
+
+```cpp
+struct Entry
+{
+    std::int64_t value;
+
+    static Schema schema()
+    {
+        return {Field::Int("value").min(1)};
+    }
+
+    static Entry from_config(const Config& config)
+    {
+        return {config.get_single<std::int64_t>("value")};
+    }
+
+    Config to_config() const
+    {
+        return {make_table({{"value", value}}), schema()};
+    }
+};
+```
+
+`load_toml<T>(filename)` requires `static Schema schema()` and
+`static T from_config(const Config&)`. It parses and validates with the filename
+as the root diagnostic path, then calls `from_config`. Neither a default
+constructor nor `to_config()` is required for loading.
+
+`config.get_single<T>(name)` calls `T::from_config` on an already-validated child
+table; it does not apply `T::schema()` itself. `get_array<T>` and `get_map<T>`
+require both methods and validate each table against `T::schema()` before
+construction. For example:
+
+```cpp
+const Schema schema{
+    Field::Table("entry", Entry::schema()),
+    Field::Array("entries", Entry::schema()),
+    Field::Map("presets", Entry::schema())};
+const Config config(make_table({
+    {"entry", Entry{1}},
+    {"entries", std::vector<Entry>{{2}, {3}}},
+    {"presets", std::map<std::string, Entry>{{"first", {4}}}}}), schema);
+
+const auto entry = config.get_single<Entry>("entry");
+const auto entries = config.get_array<Entry>("entries");
+const auto presets = config.get_map<Entry>("presets");
+```
+
+The matching TOML uses a table, an array of tables, and named child tables:
+
+```toml
+[entry]
+value = 1
+
+[[entries]]
+value = 2
+[[entries]]
+value = 3
+
+[presets.first]
+value = 4
+```
+
+Writing an object requires only `Config to_config() const`. The explicit mapping
+in that method decides which members are persisted; returning a `Config` applies
+the schema supplied by the method. Check your mappings with a load/save/load test,
+as the [simulation example](../examples/simulation_settings.hpp) does.
+
+## Constructing values
+
+`to_value` converts ordinary C++ values into `Value`. `make_table` creates a
+`TableValue` from named entries, and `make_table_value` creates a table already
+wrapped in a `Value` for nesting. `make_array` accepts a `std::vector` or `std::array`:
+
+```cpp
+const auto table = make_table({
+    {"kind", "constant"},
+    {"value", 1.0},
+    {"shape", std::array{3, 3}},
+    {"output", make_table_value({{"file", "trajectory.xyz"}})}});
+const auto samples = make_array(std::vector<double>{1.0, 2.0});
+```
+
+Conversion accepts `Value`, `Scalar`, `TableValue`, `Config`, scalar C++ values,
+and objects providing `Config to_config() const`. It recurses through:
+
+- `std::vector<T>` and `std::array<T, N>`;
+- `std::map<std::string, T>` and `std::unordered_map<std::string, T>`.
+
+These containers can be mixed and nested. Each object's `to_config()` supplies
+its mapping, validation, and defaults; no container loop is needed in the caller.
+Converting a `Config` copies its normalized values. Empty arrays remain arrays,
+and empty maps remain tables. Map iteration order is not retained.
+
+## TOML I/O
+
+### Loading
+
+| Helper | Result |
+| --- | --- |
+| `file_to_raw_parameters(filename)` | Parse a file into a `TableValue`, without schema validation. |
+| `toml_to_raw_parameters(table)` | Convert a `toml::table` to a `TableValue`. |
+| `load_toml<T>(filename)` | Parse, validate using `T::schema()`, and construct `T`. |
+
+For TOML already in memory:
+
+```cpp
+const auto raw = toml_to_raw_parameters(toml::parse("steps = 1000"));
+const Config config(raw, {Field::Int("steps").min(1)}, "input text");
+```
+
+For another input format, implement a parser that produces `TableValue`, then
+use the same schema and validation API.
+
+### Writing
+
+The output helpers accept a `TableValue`, a `Config`, or an object providing
+`Config to_config() const`:
+
+| Helper | Result |
+| --- | --- |
+| `to_toml(values)` | An independent `toml::table` to inspect or modify. |
+| `to_toml_string(values)` | A formatted TOML string. |
+| `write_toml_file(values, filename)` | Create or overwrite a file; throw on open, write, or close failure. |
+
+Writing raw values does not perform schema validation. Writing a `Config`
+includes its normalized values and defaults, including those in nested tables.
+Writing a domain object calls its `to_config()` first.
+
+All supported shapes can be written: scalars, nested arrays, tables, arrays of
+tables, and maps. Scalar types and array order are preserved. Comments, original
+formatting, and original table-key order are not retained.
+
+File writing finishes serialization and any `to_config()` validation before
+opening the destination. Conversion or validation failures therefore leave an
+existing file untouched. Writing does not create parent directories and is not
+atomic: an I/O failure may leave a partial file. File errors include the filename
+and retain the underlying exception as a nested cause.
+
+## Errors
+
+Library failures use `tiny_schema::Error`, derived from `std::runtime_error`.
+`Config` construction includes its complete validation chain in `Error::what()`.
+File operations, typed loading, and domain conversion can wrap underlying
+exceptions; `format_error` prints the full chain:
+
+```cpp
+try
+{
+    const auto config = load_toml<Entry>("entry.toml");
+    std::cout << config.value << '\n';
+}
+catch (const std::exception& error)
+{
+    std::cerr << format_error(error) << '\n';
+}
+```
+
+Underlying TOML parser and stream exceptions remain available as nested causes
+when wrapped by the file helpers. If you call `toml::parse` yourself, it reports
+its own parse exception directly.
+
+## Archiving reproducible runs
+
+Save the effective settings used by the numerical code, after applying any
+application-level overrides or resolving automatic choices. Archive the actual
+random seed, not just a request to choose one automatically.
+
+For files that must remain useful across software releases:
+
+- Give the application's configuration format a version. The
+  [simulation example](../examples/simulation_settings.hpp) requires
+  `config_version = 1` and rejects missing or unsupported versions. Changing
+  field meanings or units may require a new version even if their types stay the same.
+- Record the code revision/build information of the program actually running,
+  alongside its settings and results. A revision copied from an old input file
+  is not necessarily the current executable's revision.
+- Archive external input files, or identifiers that let you retrieve their exact
+  contents. Saving a filename does not save that file. Document units and how
+  relative paths are resolved in the application.
+
+These are application conventions, not special tiny_schema fields. Version
+migrations should be explicit application code that transforms raw values before
+validating them against the current schema. Tiny_schema does not automatically
+migrate old files, save simulation state, or guarantee identical results across
+different numerical libraries, hardware, or parallel execution.
+
+## Build and tests
+
+The CMake interface target `tiny_schema::tiny_schema` supplies the include path,
+C++20 requirement, and toml++ dependency. It reuses an existing
+`tomlplusplus::tomlplusplus` target or an installed toml++ package, otherwise
+fetches toml++ v3.4.0. There are no library source files to compile. Leave toml++
+in its default header-only mode.
+
+For a sibling checkout, specify a build directory when adding the library:
+
+```cmake
+add_subdirectory("../tiny_schema++" "${CMAKE_CURRENT_BINARY_DIR}/tiny_schema++")
+target_link_libraries(my_app PRIVATE tiny_schema::tiny_schema)
+```
+
+Without CMake, add `include/` and the toml++ include directory to your compiler's
+include paths and enable C++20. The format-independent `schema.hpp` header itself
+only needs the standard library.
+
+Build the tests and runnable simulation example from the repository root:
+
+```sh
+cmake -S . -B build -DTINY_SCHEMA_BUILD_TESTS=ON -DTINY_SCHEMA_BUILD_EXAMPLES=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
+./build/tiny_schema_simulation examples/simulation.toml effective.toml
+```
+
+Both build options default to `OFF`. Tests reuse or fetch doctest v2.4.11 and
+cover validation, signed 64-bit boundaries, typed loading and writing, nested
+round trips, the simulation example, file I/O failures, and use from multiple
+translation units.
+
+For offline builds, configure with local dependency source directories:
+
+```sh
+cmake -S . -B build -DTINY_SCHEMA_BUILD_TESTS=ON \
+  -DFETCHCONTENT_SOURCE_DIR_TOMLPLUSPLUS=/path/to/tomlplusplus \
+  -DFETCHCONTENT_SOURCE_DIR_DOCTEST=/path/to/doctest
+```
+
+The doctest path is only needed when building tests without an installed doctest
+package or target. Both paths should point to dependency source roots containing
+their `CMakeLists.txt` files.
