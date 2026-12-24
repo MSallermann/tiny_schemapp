@@ -198,6 +198,135 @@ TEST_CASE("Schema rejects constraints that do not apply to the parameter type")
     CHECK_THROWS_AS(Field::Int("scalar").min_elements(1), Error);
 }
 
+TEST_CASE("Optional fields may be absent and remain visible when supplied")
+{
+    const Schema child{Field::Int("count")};
+    const Schema schema{
+        Field::Int("seed").optional(),
+        Field::Int("defaulted").optional().default_value(5),
+        Field::Table("child", child).optional()};
+
+    const Config absent({}, schema);
+    CHECK_FALSE(absent.contains("seed"));
+    CHECK(absent.contains("defaulted"));
+    CHECK(absent.get_single<int>("defaulted") == 5);
+    CHECK_FALSE(absent.contains("child"));
+
+    const Config present(
+        { {"seed", scalar(7)}, {"child", TableValue{{"count", scalar(2)}}} },
+        schema);
+    CHECK(present.contains("seed"));
+    CHECK(present.get_single<int>("seed") == 7);
+    CHECK(present.get_table("child").get_single<int>("count") == 2);
+}
+
+TEST_CASE("Schema validators run on normalized nested tables")
+{
+    Schema range{
+        Field::Int("start"),
+        Field::Int("end")};
+    range.add_validator([](const TableValue& values, std::string_view path) {
+        const auto start = get_single<int>(values.at("start"), std::string{path} + ".start");
+        const auto end   = get_single<int>(values.at("end"), std::string{path} + ".end");
+        if (start >= end)
+            throw Error("Expected start to be less than end at '" + std::string{path} + "'");
+    });
+
+    const Schema schema{Field::Table("range", range)};
+    CHECK_NOTHROW(Config({{"range", TableValue{{"start", scalar(1)}, {"end", scalar(2)}}}},
+                         schema,
+                         "root"));
+
+    try
+    {
+        Config({{"range", TableValue{{"start", scalar(2)}, {"end", scalar(1)}}}},
+               schema,
+               "root");
+        FAIL("Expected the nested validator to reject the range");
+    }
+    catch (const Error& error)
+    {
+        CHECK(std::string{error.what()}.find("root.range") != std::string::npos);
+        CHECK(std::string{error.what()}.find("start to be less than end") != std::string::npos);
+    }
+}
+
+TEST_CASE("Unnamed fields constrain map values")
+{
+    const Schema schema{
+        Field::Map("weights", Field::Float(nullptr).min(0.0).max(1.0))};
+
+    CHECK_NOTHROW(Config(
+        {{"weights", TableValue{{"first", scalar(0.25)}, {"second", scalar(1.0)}}}},
+        schema));
+    CHECK_THROWS_AS(Config(
+                        {{"weights", TableValue{{"bad", scalar(-0.1)}}}}, schema),
+                    Error);
+    CHECK_THROWS_AS(Field::Map("weights", Field::Float("value").min(0.0)), Error);
+    CHECK_THROWS_AS(Config({}, Schema{Field::Float(nullptr)}), Error);
+
+    const Schema array_schema{
+        Field::Array("values", Field::Float(nullptr).min(0.0).max(1.0))};
+    CHECK_NOTHROW(Config({{"values", ArrayValue{scalar(0.0), scalar(1.0)}}}, array_schema));
+    CHECK_THROWS_AS(
+        Config({{"values", ArrayValue{scalar(0.0), scalar(-0.1)}}}, array_schema), Error);
+    CHECK_THROWS_AS(Field::Array("values", Field::Float("value")), Error);
+}
+
+TEST_CASE("Schema validation catches invalid constraints and defaults")
+{
+    CHECK_THROWS_AS(Config({}, Schema{Field::String("name").min(0)}), Error);
+    CHECK_THROWS_AS(Config({}, Schema{Field::Int("items").array().min_elements(-1)}), Error);
+    CHECK_THROWS_AS(Config({}, Schema{Field::Int("items").array().min_elements(3).max_elements(2)}),
+                    Error);
+    CHECK_THROWS_AS(
+        Config({{"count", scalar(2)}}, Schema{Field::Int("count").min(1).default_value(0)}),
+        Error);
+}
+
+TEST_CASE("Copies of validated values do not share mutable containers")
+{
+    const Schema schema{Field::Table("child", {Field::Int("count")})};
+    const Config config({{"child", TableValue{{"count", scalar(1)}}}}, schema);
+
+    auto copied_values = config.values();
+    copied_values.at("child").get<TableValue>().at("count") = scalar(2);
+    CHECK(config.get_table("child").get_single<int>("count") == 1);
+
+    auto copied_config = config;
+    auto copied_config_values = copied_config.values();
+    copied_config_values.at("child").get<TableValue>().at("count") = scalar(3);
+    CHECK(config.get_table("child").get_single<int>("count") == 1);
+}
+
+TEST_CASE("Diagnostics list names and allowed values deterministically")
+{
+    try
+    {
+        Config({{"alpha", scalar(1)}, {"zeta", scalar(2)}, {"extra", scalar(true)}},
+               Schema{Field::Int("zeta"), Field::Int("alpha")},
+               "root");
+        FAIL("Expected the unknown field to be rejected");
+    }
+    catch (const Error& error)
+    {
+        CHECK(std::string{error.what()}.find("Known parameters are: [alpha, zeta]") !=
+              std::string::npos);
+    }
+
+    try
+    {
+        Config({{"mode", scalar(std::string{"c"})}},
+               Schema{Field::String("mode").allowed_values({"a", "b"})});
+        FAIL("Expected the disallowed value to be rejected");
+    }
+    catch (const Error& error)
+    {
+        CHECK(std::string{error.what()}.find("expected one of ['a', 'b']") !=
+              std::string::npos);
+    }
+}
+
 TEST_CASE("Integral access checks the requested target range")
 {
     CHECK(get_single_as<std::int8_t>(Scalar{127}, "value") == 127);

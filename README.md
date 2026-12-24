@@ -206,6 +206,10 @@ For TOML already in memory, use `toml_to_raw_parameters(toml::parse(text))`.
 For a different input format, construct a `TableValue` and use the same
 schema and validation API.
 
+`Value` owns its nested arrays and tables. Copying a `Value`, `TableValue`, or
+`Config` therefore produces an independent value tree; changing the copy does
+not change the original.
+
 ## Write a configuration
 
 The output helpers accept either a `TableValue` or a
@@ -260,6 +264,33 @@ Accessors are called on `config`.
 | Map | Arbitrary names whose values share one type or schema | `Field::Map("presets", Move::schema())` | `[presets.gentle]`, `[presets.large]`, etc. | `get_map<Move>("presets")` |
 | Nested array | An ordered sequence of arrays | `Field::Float("positions").array().array()` | `positions = [[0.0, 0.0], [1.0, 0.0]]` | `at("positions")`, then the row helper shown above |
 
+### Nested arrays
+
+Call `.array()` once for each nesting level. For example, this describes an
+array of rows of floats:
+
+```cpp
+const Schema schema{
+    Field::Float("matrix").array().array()};
+
+const Config config(
+    TableValue{{"matrix", ArrayValue{
+        ArrayValue{scalar(1.0), scalar(2.0)},
+        ArrayValue{scalar(3.0), scalar(4.0)}}}},
+    schema);
+
+const auto matrix = get_nested_array<double>(config.at("matrix"), "matrix");
+```
+
+The equivalent TOML is:
+
+```toml
+matrix = [[1.0, 2.0], [3.0, 4.0]]
+```
+
+For fixed dimensions, use `Field::Tensor("matrix", {2, 2})` instead. Add a
+third `.array()` for a three-dimensional array, or a third extent to `Tensor`.
+
 `Single` has four convenient constructors: `Float`, `Int`, `Bool`, and `String`,
 stored as `double`, `int`, `bool`, and `std::string`. Scalar types are strict:
 use `300.0` for a float.
@@ -278,15 +309,30 @@ Structured types such as `Move` provide `static Schema schema()` and
 `static T from_config(const Config&)` for typed extraction. An optional
 `Config to_config() const` method is the mirrored path for writing them.
 
+To put constraints on primitive map entries, pass an unnamed field made with
+`nullptr`:
+
+```cpp
+Field::Map("weights", Field::Float(nullptr).min(0.0).max(1.0));
+Field::Array("levels", Field::Int(nullptr).min(0));
+```
+
+The unnamed field is the value specification, not a TOML key. `nullptr` is
+accepted only for these map-entry and array-element specifications; ordinary
+schema fields must always have names. The array form preserves element order,
+while the map form accepts arbitrary keys.
+
 ### Field options
 
-Chain these options onto a field. Without a default, an entry is required.
+Chain these options onto a field. Without a default or `.optional()`, an entry
+is required.
 
 | Option | Applies to | Meaning |
 | --- | --- | --- |
 | `.array()` | Any field | Wrap its current type in an array; repeat to nest arrays. |
 | `.default_value(value)` | All shapes | Use this value when the entry is missing. Defaults undergo the same validation as supplied values. For containers, supply a matching `Value`. |
 | `.default_empty()` | Arrays | Use an empty array when the entry is missing; length constraints still apply. |
+| `.optional()` | All shapes | Allow the entry to be absent without inserting a value. Use `contains()` before reading it. A default takes precedence if both are specified. |
 | `.min(value)` | Numeric singles and arrays of numeric scalars | Require each scalar to be **greater than or equal to** the bound. |
 | `.max(value)` | Numeric singles and arrays of numeric scalars | Require each scalar to be **less than or equal to** the bound. |
 | `.greater_than(value)` | Numeric singles and arrays of numeric scalars | Require each scalar to be **strictly greater than** the bound. |
@@ -310,9 +356,33 @@ They control keys not listed in the schema's `fields`.
 | --- | --- | --- |
 | `allow_extra_entries` | `false` | Reject unknown keys by default. Set to `true` to accept and retain them. |
 | `extra_entry_type` | `std::nullopt` | When extra entries are allowed, validate each against this `Type`. If unset, retain extra values without schema validation. |
+| `extra_entry_field` | `std::nullopt` | When set, apply this unnamed field's constraints to every extra entry. `Field::Map(name, field)` configures it for you. |
 
 `Map` configures both fields for you: it allows arbitrary keys and gives all
 entries the supplied value type or table schema.
+
+Use `add_validator` for relationships involving more than one field. Validators
+run after defaults, nested schemas, and field constraints have been applied.
+The path argument identifies the table being checked, which is useful when the
+same schema is nested in several places:
+
+```cpp
+Schema interval{
+    Field::Int("start"),
+    Field::Int("end")};
+interval.add_validator([](const TableValue& values, std::string_view path) {
+    const auto start = get_single<int>(values.at("start"), std::string{path} + ".start");
+    const auto end = get_single<int>(values.at("end"), std::string{path} + ".end");
+    if (start >= end)
+        throw Error("start must be less than end");
+});
+```
+
+Schema definitions are checked automatically when a `Config` is constructed.
+This catches invalid defaults, duplicate or empty field names, incompatible
+constraint types, and misplaced array-length constraints before input values
+are normalized. Call `schema.validate()` explicitly when checking a schema
+without constructing a configuration.
 
 Numeric bounds apply to individual values, scalar leaves of arrays, and defaults
 when they are used. For example, `.greater_than(0.0)` requires a strictly positive

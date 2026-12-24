@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -71,7 +72,7 @@ inline std::string format_error(const std::exception& error)
 // Configuration follows a three-stage flow:
 //
 // 1. A parser converts its input into format-independent Value objects.
-// 2. A Schema describes the expected keys, types, defaults, and constraints.
+// 2. A Schema describes the expected keys, types, defaults, constraints, and cross-field rules.
 // 3. Config applies the schema once and provides typed access to the result.
 //
 // Typical use:
@@ -255,6 +256,17 @@ struct Value
     // pointer-backed only to make the recursive variant possible; callers interact with their
     // value types through holds<T>() and get<T>().
     Value() = default;
+    // The pointers are an implementation detail. Copying a Value must not make two values share
+    // a mutable nested array or table.
+    Value(const Value& other) : value_(clone_storage(other)) {}
+    Value(Value&&) noexcept = default;
+    Value& operator=(const Value& other)
+    {
+        if (this != &other) value_ = clone_storage(other);
+        return *this;
+    }
+    Value& operator=(Value&&) noexcept = default;
+
     Value(Scalar single) : value_(std::move(single)) {}
 
     Value(ArrayValue array)
@@ -329,8 +341,38 @@ struct Value
     }
 
    private:
-    std::variant<Scalar, ArrayValuePtr, TableValuePtr> value_;
+    using storage_t = std::variant<Scalar, ArrayValuePtr, TableValuePtr>;
+
+    static storage_t clone_storage(const Value& source);
+
+    storage_t value_;
 };
+
+inline Value::storage_t Value::clone_storage(const Value& source)
+{
+    return source.visit([](const auto& value) -> storage_t {
+        using T = std::decay_t<decltype(value)>;
+
+        if constexpr (std::is_same_v<T, Scalar>)
+        {
+            return value;
+        }
+        else if constexpr (std::is_same_v<T, ArrayValuePtr>)
+        {
+            ArrayValue copy;
+            copy.reserve(value->size());
+            for (const auto& entry : *value) copy.push_back(entry);
+            return std::make_shared<ArrayValue>(std::move(copy));
+        }
+        else
+        {
+            TableValue copy;
+            copy.reserve(value->size());
+            for (const auto& [key, entry] : *value) copy.emplace(key, entry);
+            return std::make_shared<TableValue>(std::move(copy));
+        }
+    });
+}
 
 inline SingleParameterKind raw_single_to_kind(const Scalar& raw)
 {
@@ -407,10 +449,14 @@ inline std::string raw_value_type_name(const Value& value)
 inline std::string raw_parameter_table_to_string(const TableValue& tbl)
 {
     std::string result{};
+    std::vector<std::string> keys;
+    keys.reserve(tbl.size());
+    for (const auto& [key, value] : tbl) keys.push_back(key);
+    std::sort(keys.begin(), keys.end());
 
-    for (const auto& [key, value] : tbl)
+    for (const auto& key : keys)
     {
-        result += key + ": " + raw_value_type_name(value) + "\n";
+        result += key + ": " + raw_value_type_name(tbl.at(key)) + "\n";
     }
     return result;
 }
@@ -418,6 +464,8 @@ inline std::string raw_parameter_table_to_string(const TableValue& tbl)
 inline std::shared_ptr<Schema> make_open_table_schema(
     const Type& value_type);  // we need this forward declaration to be able to create
                                        // a map schema before knowing the full type
+struct Field;
+inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field);
 
 inline bool has_scalar_leaves_only(const Type& type)
 {
@@ -426,14 +474,38 @@ inline bool has_scalar_leaves_only(const Type& type)
     return false;
 }
 
+inline std::optional<SingleParameterKind> scalar_leaf_kind(const Type& type)
+{
+    if (type.holds<SingleType>()) return type.get<SingleType>().kind;
+    if (type.holds<ArrayType>())
+        return scalar_leaf_kind(*type.get<ArrayType>().element_type);
+    return std::nullopt;
+}
+
+inline bool is_numeric_kind(const SingleParameterKind& kind)
+{
+    return std::holds_alternative<FloatKind>(kind) ||
+           std::holds_alternative<IntKind>(kind);
+}
+
+inline std::string scalar_to_string(const Scalar& scalar);
+inline std::string as_comma_separated_list(std::vector<std::string> values);
+inline std::vector<std::string> sorted_names(const std::unordered_set<std::string>& names);
+inline std::vector<std::string> sorted_names(
+    const std::unordered_map<std::string, std::shared_ptr<Schema>>& values);
+
 // Describes one named entry in a table schema. Use Float/Int/Bool/String for primitive entries,
 // Table for a fixed set of nested keys, Map for arbitrary string keys with one shared value type,
 // and Array (or the fluent array()) for repeated values. Fluent modifiers add defaults and
-// constraints; parameters without defaults are required.
+// constraints; parameters without defaults are required unless marked optional.
 struct Field
 {
     std::string                                    m_name;
     Type                                  m_type;
+    // Used by the constrained Array overload; the unnamed field describes each element.
+    std::shared_ptr<Field>              m_array_element_field;
+    bool                                      m_unnamed = false;
+    bool                                      m_optional = false;
     std::optional<std::string>                     m_label          = std::nullopt;
     std::optional<Value>               m_default_value  = std::nullopt;
     std::optional<Scalar>              m_min            = std::nullopt;
@@ -449,6 +521,11 @@ struct Field
     {
     }
 
+    Field(std::nullptr_t, Type type)
+        : m_type(std::move(type)), m_unnamed(true)
+    {
+    }
+
     static Field Table(const std::string& name, const Schema& schema)
     {
         return Field{name, Type::table(schema)};
@@ -458,6 +535,8 @@ struct Field
     {
         return Field{name, Type::table(make_open_table_schema(value_type))};
     }
+
+    static Field Map(const std::string& name, const Field& entry_field);
 
     static Field Map(const std::string& name, const Schema& schema)
     {
@@ -470,6 +549,8 @@ struct Field
         return Field{name, Type::array(parameter_type)};
     }
 
+    static Field Array(const std::string& name, const Field& element_field);
+
     static Field Array(const std::string& name, const Schema& schema)
     {
         return Field{name, Type::array(Type::table(schema))};
@@ -480,9 +561,19 @@ struct Field
         return Field{name, Type::single(kind)};
     }
 
+    static Field Single(std::nullptr_t, const SingleParameterKind& kind)
+    {
+        return Field{nullptr, Type::single(kind)};
+    }
+
     inline static auto Float(const std::string& name)
     {
         return Field::Single(name, FloatKind{});
+    }
+
+    inline static auto Float(std::nullptr_t)
+    {
+        return Field::Single(nullptr, FloatKind{});
     }
 
     inline static auto Int(const std::string& name)
@@ -490,14 +581,35 @@ struct Field
         return Field::Single(name, IntKind{});
     }
 
+    inline static auto Int(std::nullptr_t)
+    {
+        return Field::Single(nullptr, IntKind{});
+    }
+
     inline static auto Bool(const std::string& name)
     {
         return Field::Single(name, BoolKind{});
     }
 
+    inline static auto Bool(std::nullptr_t)
+    {
+        return Field::Single(nullptr, BoolKind{});
+    }
+
     inline static auto String(const std::string& name)
     {
         return Field::Single(name, StringKind{});
+    }
+
+    inline static auto String(std::nullptr_t)
+    {
+        return Field::Single(nullptr, StringKind{});
+    }
+
+    Field& optional()
+    {
+        m_optional = true;
+        return *this;
     }
 
     Field& label(std::optional<std::string> label)
@@ -632,6 +744,20 @@ struct Field
     }
 
 };
+
+inline Field Field::Array(const std::string& name, const Field& element_field)
+{
+    if (!element_field.m_unnamed)
+        throw Error("An array element field must be created with nullptr as its name");
+    if (element_field.m_default_value.has_value() || element_field.m_optional)
+        throw Error("An unnamed field cannot have a default or be optional");
+    if (!has_scalar_leaves_only(element_field.m_type))
+        throw Error("A constrained array element must contain scalar values or arrays");
+
+    Field result{name, Type::array(element_field.m_type)};
+    result.m_array_element_field = std::make_shared<Field>(element_field);
+    return result;
+}
 
 template <typename T>
 T get_single_as(const Scalar& value, std::string_view name)
@@ -835,7 +961,8 @@ inline void validate_value_against_type(const Type&     parameter_type,
             if (!t.alternatives.contains(tag))
             {
                 throw Error("Unknown tag '" + tag + "' for tagged table '" +
-                            std::string{path} + "'");
+                            std::string{path} + "'. Available tags: [" +
+                            as_comma_separated_list(sorted_names(t.alternatives)) + "]");
             }
         }
     });
@@ -876,7 +1003,15 @@ inline void validate_allowed_values(const Field& desc,
         if (!ok)
         {
             throw Error("Validation error for '" + std::string{leaf_path} +
-                                     "': value is not one of the allowed values");
+                        "': expected one of [" +
+                        [&]() {
+                            std::vector<std::string> allowed;
+                            allowed.reserve(desc.m_allowed_values->size());
+                            for (const auto& entry : *desc.m_allowed_values)
+                                allowed.push_back(scalar_to_string(entry));
+                            return as_comma_separated_list(std::move(allowed));
+                        }() +
+                        "], got " + scalar_to_string(x));
         }
     });
 }
@@ -1042,13 +1177,17 @@ inline void validate_value_against_field(const Field& desc,
                                               std::string_view           path)
 {
     validate_value_against_type(desc.m_type, value, path);
-
-    if (desc.m_default_value.has_value())
+    if (desc.m_array_element_field)
     {
-        validate_value_against_type(
-            desc.m_type, desc.m_default_value.value(), std::string{path} + "_default");
+        const auto& elements = value.get<ArrayValue>();
+        for (std::size_t i = 0; i < elements.size(); ++i)
+        {
+            validate_value_against_field(
+                *desc.m_array_element_field,
+                elements[i],
+                std::string{path} + "[" + std::to_string(i) + "]");
+        }
     }
-
     validate_finite(value, path);
     validate_min_elements(desc, value, path);
     validate_max_elements(desc, value, path);
@@ -1060,14 +1199,28 @@ inline void validate_value_against_field(const Field& desc,
 struct Schema
 {
     // Closed schemas reject keys not listed in fields. Map fields internally use an
-    // open schema whose extra_entry_type validates every arbitrary key against the same type.
+    // open schema whose extra entry type/field validates every arbitrary key against the same
+    // value specification.
     std::vector<Field> fields;
 
-    bool                         allow_extra_entries = false;
-    std::optional<Type> extra_entry_type    = std::nullopt;
+    bool                                  allow_extra_entries = false;
+    std::optional<Type>                   extra_entry_type    = std::nullopt;
+    std::optional<Field>                  extra_entry_field   = std::nullopt;
+    // Validators see the normalized table, so defaults and nested validation are already done.
+    std::vector<std::function<void(const TableValue&, std::string_view)>> validators;
 
     Schema() = default;
     Schema(std::initializer_list<Field> init) : fields(init) {}
+
+    Schema& add_validator(
+        std::function<void(const TableValue&, std::string_view)> validator)
+    {
+        if (!validator) throw Error("A schema validator cannot be empty");
+        validators.push_back(std::move(validator));
+        return *this;
+    }
+
+    void validate() const;
 
     std::unordered_set<std::string> known_names() const
     {
@@ -1103,10 +1256,24 @@ inline Field Field::Tagged(const std::string& name,
         schema->fields.insert(schema->fields.end(), payload.fields.begin(), payload.fields.end());
         schema->allow_extra_entries = payload.allow_extra_entries;
         schema->extra_entry_type    = payload.extra_entry_type;
+        schema->extra_entry_field   = payload.extra_entry_field;
+        schema->validators          = payload.validators;
         tagged_alternatives.emplace(tag, std::move(schema));
     }
 
     return Field{name, Type::tagged(discriminator, std::move(tagged_alternatives))};
+}
+
+inline Field Field::Map(const std::string& name, const Field& entry_field)
+{
+    if (!entry_field.m_unnamed)
+        throw Error("A map entry field must be created with nullptr as its name");
+    if (entry_field.m_default_value.has_value() || entry_field.m_optional)
+        throw Error("An unnamed field cannot have a default or be optional");
+    if (!has_scalar_leaves_only(entry_field.m_type))
+        throw Error("A constrained map entry must contain scalar values or arrays");
+
+    return Field{name, Type::table(make_open_table_schema(entry_field))};
 }
 
 // Convert ordinary C++ values into the format-independent representation used by the schema
@@ -1200,26 +1367,237 @@ inline std::shared_ptr<Schema> make_open_table_schema(const Type& value_type)
     return res;
 }
 
-inline std::string as_comma_separated_list(auto it_begin, auto it_end)
+inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field)
 {
-    std::string res = "";
+    if (!entry_field.m_unnamed)
+        throw Error("A map entry field must be created with nullptr as its name");
 
-    for (auto it = it_begin; it != it_end; it++)
+    auto res                 = std::make_shared<Schema>();
+    res->allow_extra_entries = true;
+    res->extra_entry_field   = entry_field;
+    return res;
+}
+
+inline std::string as_comma_separated_list(std::vector<std::string> values)
+{
+    std::sort(values.begin(), values.end());
+    std::string res;
+
+    for (std::size_t i = 0; i < values.size(); ++i)
     {
-        if (it != it_begin)
-        {
-            res += ",";
-        }
-        res += std::string{*it};
+        if (i != 0) res += ", ";
+        res += values[i];
     }
 
     return res;
+}
+
+inline std::string scalar_to_string(const Scalar& scalar)
+{
+    return std::visit(
+        [](const auto& value) -> std::string {
+            using T = std::decay_t<decltype(value)>;
+            if constexpr (std::is_same_v<T, std::string>)
+                return "'" + value + "'";
+            else if constexpr (std::is_same_v<T, bool>)
+                return value ? "true" : "false";
+            else
+                return std::to_string(value);
+        },
+        scalar);
+}
+
+inline std::vector<std::string> sorted_names(const std::unordered_set<std::string>& names)
+{
+    std::vector<std::string> result{names.begin(), names.end()};
+    std::sort(result.begin(), result.end());
+    return result;
+}
+
+inline std::vector<std::string> sorted_names(
+    const std::unordered_map<std::string, std::shared_ptr<Schema>>& values)
+{
+    std::vector<std::string> names;
+    names.reserve(values.size());
+    for (const auto& [name, value] : values) names.push_back(name);
+    std::sort(names.begin(), names.end());
+    return names;
 }
 
 inline std::string child_parameter_path(std::string_view parent, std::string_view child)
 {
     if (parent.empty()) return std::string{child};
     return std::string{parent} + "." + std::string{child};
+}
+
+inline void validate_type_definition(const Type& type, std::string_view path);
+
+inline void validate_field_definition(const Field& field,
+                                      std::string_view path,
+                                      bool             allow_unnamed)
+{
+    const std::string field_path =
+        field.m_unnamed ? std::string{path} : child_parameter_path(path, field.m_name);
+
+    if (field.m_unnamed)
+    {
+        if (!allow_unnamed)
+            throw Error("Schema field '" + field_path + "' must have a name");
+        if (!field.m_name.empty())
+            throw Error("An unnamed schema field cannot also have a name");
+        if (field.m_default_value.has_value() || field.m_optional)
+            throw Error("An unnamed field cannot have a default or be optional");
+        if (!has_scalar_leaves_only(field.m_type))
+            throw Error("Unnamed fields are only valid for scalar map entries or array elements");
+    }
+    else if (field.m_name.empty())
+    {
+        throw Error("Schema field names cannot be empty");
+    }
+
+    const auto leaf_kind = scalar_leaf_kind(field.m_type);
+    const auto check_bound = [&](const std::optional<Scalar>& bound,
+                                 std::string_view                 bound_name) {
+        if (!bound.has_value()) return;
+        if (!leaf_kind.has_value() || !is_numeric_kind(*leaf_kind))
+        {
+            throw Error("Schema field '" + field_path + "' has a " + std::string{bound_name} +
+                        " bound but is not numeric");
+        }
+
+        if (!is_same_kind(*leaf_kind, raw_single_to_kind(*bound)))
+        {
+            throw Error("Schema field '" + field_path + "' has a " + std::string{bound_name} +
+                        " bound with the wrong scalar type");
+        }
+    };
+
+    check_bound(field.m_min, "minimum");
+    check_bound(field.m_max, "maximum");
+
+    if (field.m_min_elements.has_value())
+    {
+        if (!field.m_type.holds<ArrayType>())
+            throw Error("Schema field '" + field_path + "' has a minimum array length constraint");
+        if (field.m_min_elements.value() < 0)
+            throw Error("Schema field '" + field_path + "' has a negative minimum array length");
+    }
+
+    if (field.m_max_elements.has_value())
+    {
+        if (!field.m_type.holds<ArrayType>())
+            throw Error("Schema field '" + field_path + "' has a maximum array length constraint");
+        if (field.m_max_elements.value() < 0)
+            throw Error("Schema field '" + field_path + "' has a negative maximum array length");
+    }
+
+    if (field.m_min_elements.has_value() && field.m_max_elements.has_value() &&
+        field.m_min_elements.value() > field.m_max_elements.value())
+    {
+        throw Error("Schema field '" + field_path +
+                    "' has a minimum length greater than its maximum length");
+    }
+
+    if (field.m_allowed_values.has_value())
+    {
+        if (!leaf_kind.has_value())
+            throw Error("Schema field '" + field_path + "' has allowed values but is not scalar");
+
+        for (const auto& allowed : field.m_allowed_values.value())
+        {
+            if (!is_same_kind(*leaf_kind, raw_single_to_kind(allowed)))
+                throw Error("Schema field '" + field_path +
+                            "' has an allowed value with the wrong scalar type");
+        }
+    }
+
+    validate_type_definition(field.m_type, field_path);
+
+    if (field.m_array_element_field)
+    {
+        if (!field.m_type.holds<ArrayType>())
+            throw Error("Schema field '" + field_path +
+                        "' has an array element field but is not an array");
+        validate_field_definition(*field.m_array_element_field,
+                                  field_path + " <array element>",
+                                  true);
+    }
+
+    if (field.m_default_value.has_value())
+    {
+        validate_value_against_field(
+            field, field.m_default_value.value(), field_path + " (default)");
+    }
+}
+
+inline void validate_schema_definition(const Schema& schema, std::string_view path)
+{
+    std::unordered_set<std::string> names;
+
+    for (const auto& validator : schema.validators)
+    {
+        if (!validator)
+            throw Error("Schema at '" + std::string{path} + "' has an empty validator");
+    }
+
+    for (const auto& field : schema.fields)
+    {
+        if (!names.insert(field.m_name).second)
+        {
+            throw Error("Schema has duplicate field '" +
+                        child_parameter_path(path, field.m_name) + "'");
+        }
+
+        validate_field_definition(field, path, false);
+    }
+
+    if (!schema.allow_extra_entries &&
+        (schema.extra_entry_type.has_value() || schema.extra_entry_field.has_value()))
+    {
+        throw Error("Schema at '" + std::string{path} +
+                    "' has an entry specification but does not allow extra entries");
+    }
+
+    if (schema.extra_entry_field.has_value())
+    {
+        validate_field_definition(*schema.extra_entry_field,
+                                  child_parameter_path(path, "<map entry>"),
+                                  true);
+    }
+    else if (schema.extra_entry_type.has_value())
+    {
+        validate_type_definition(schema.extra_entry_type.value(),
+                                 child_parameter_path(path, "<map entry>"));
+    }
+}
+
+inline void validate_type_definition(const Type& type, std::string_view path)
+{
+    type.visit([&](const auto& value) {
+        using T = std::decay_t<decltype(value)>;
+
+        if constexpr (std::is_same_v<T, ArrayType>)
+        {
+            validate_type_definition(*value.element_type, path);
+        }
+        else if constexpr (std::is_same_v<T, TableType>)
+        {
+            validate_schema_definition(*value.schema, path);
+        }
+        else if constexpr (std::is_same_v<T, TaggedTableType>)
+        {
+            for (const auto& tag : sorted_names(value.alternatives))
+            {
+                validate_schema_definition(
+                    *value.alternatives.at(tag), child_parameter_path(path, tag));
+            }
+        }
+    });
+}
+
+inline void Schema::validate() const
+{
+    validate_schema_definition(*this, "");
 }
 
 inline TableValue normalize_table_against_schema(const TableValue& raw_values,
@@ -1320,20 +1698,16 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values,
         const std::string field_path = child_parameter_path(path, desc.m_name);
         const auto        it              = raw_values.find(desc.m_name);
 
-        Value value = [&]() -> Value {
-            if (it != raw_values.end())
-            {
-                return it->second;
-            }
-
-            if (desc.m_default_value.has_value())
-            {
-                return desc.m_default_value.value();
-            }
-
+        Value value;
+        if (it != raw_values.end())
+            value = it->second;
+        else if (desc.m_default_value.has_value())
+            value = desc.m_default_value.value();
+        else if (desc.m_optional)
+            continue;
+        else
             throw Error("Missing required parameter '" + field_path +
-                                     "' of type `" + parameter_type_name(desc.m_type) + "`");
-        }();
+                        "' of type `" + parameter_type_name(desc.m_type) + "`");
 
         try
         {
@@ -1348,22 +1722,38 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values,
         }
     }
 
-    for (const auto& [name, value] : raw_values)
+    std::vector<std::string> raw_names;
+    raw_names.reserve(raw_values.size());
+    for (const auto& [name, value] : raw_values) raw_names.push_back(name);
+    std::sort(raw_names.begin(), raw_names.end());
+
+    for (const auto& name : raw_names)
     {
         if (known_names.contains(name))
         {
             continue;
         }
 
+        const auto& value = raw_values.at(name);
+
         if (!schema.allow_extra_entries)
         {
             throw Error(
                 "Unknown parameter '" + child_parameter_path(path, name) +
                 "'. Known parameters are: [" +
-                as_comma_separated_list(known_names.begin(), known_names.end()) + "]");
+                as_comma_separated_list(sorted_names(known_names)) + "]");
         }
 
-        if (schema.extra_entry_type.has_value())
+        if (schema.extra_entry_field.has_value())
+        {
+            const auto entry_path = child_parameter_path(path, name);
+            validate_value_against_field(*schema.extra_entry_field, value, entry_path);
+            values_out.emplace(
+                name,
+                normalize_value_against_type(
+                    value, schema.extra_entry_field->m_type, entry_path));
+        }
+        else if (schema.extra_entry_type.has_value())
         {
             values_out.emplace(
                 name,
@@ -1376,6 +1766,21 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values,
         }
     }
 
+    for (const auto& validator : schema.validators)
+    {
+        try
+        {
+            validator(values_out, path);
+        }
+        catch (...)
+        {
+            std::throw_with_nested(Error("Error while validating table '" +
+                                        (path.empty() ? std::string{"<root>"}
+                                                      : std::string{path}) +
+                                        "'"));
+        }
+    }
+
     return values_out;
 }
 
@@ -1385,6 +1790,7 @@ inline TableValue normalize_config_values(const TableValue& raw_values,
 {
     try
     {
+        schema.validate();
         return normalize_value_against_type(raw_values, Type::table(schema), path)
             .get<TableValue>();
     }
