@@ -14,6 +14,35 @@ std::string write_from_other_translation_unit(const Config& parameters);
 
 namespace
 {
+struct SerializableEntry
+{
+    int count;
+
+    static Schema schema()
+    {
+        return {Field::Int("count").min(1),
+                Field::String("label").default_value(Scalar{std::string{"entry"}})};
+    }
+
+    Config to_config() const
+    {
+        return {make_table({{"count", count}}), schema()};
+    }
+};
+
+struct SerializableGroup
+{
+    std::vector<SerializableEntry> entries;
+    std::map<std::string, SerializableEntry> named;
+
+    Config to_config() const
+    {
+        return {make_table({{"entries", entries}, {"named", named}}),
+                Schema{Field::Array("entries", SerializableEntry::schema()),
+                       Field::Map("named", SerializableEntry::schema())}};
+    }
+};
+
 struct TemporaryDirectory
 {
     std::filesystem::path path = std::filesystem::temp_directory_path() /
@@ -161,6 +190,40 @@ TEST_CASE("TOML file output creates and overwrites files for raw and validated v
 
     write_toml_file(TableValue{}, filename);
     CHECK(file_to_raw_parameters(filename).empty());
+}
+
+TEST_CASE("TOML writers accept domain objects and include nested defaults")
+{
+    const SerializableGroup group{{{2}, {3}}, {{"preset", {4}}}};
+    const auto expected = toml::parse(R"toml(
+entries = [{count = 2, label = "entry"}, {count = 3, label = "entry"}]
+named = {preset = {count = 4, label = "entry"}}
+)toml");
+
+    CHECK(to_toml(group) == expected);
+    CHECK(toml::parse(to_toml_string(group)) == expected);
+
+    TemporaryDirectory directory;
+    const auto filename = (directory.path / "group.toml").string();
+    write_toml_file(group, filename);
+    CHECK(toml::parse_file(filename) == expected);
+}
+
+TEST_CASE("Invalid domain objects fail before a TOML file is created or overwritten")
+{
+    const SerializableGroup invalid{{{2}, {0}}, {}};
+    CHECK_THROWS_AS(to_toml(invalid), Error);
+    CHECK_THROWS_AS(to_toml_string(invalid), Error);
+
+    TemporaryDirectory directory;
+    const auto filename = (directory.path / "group.toml").string();
+    CHECK_THROWS_AS(write_toml_file(invalid, filename), Error);
+    CHECK_FALSE(std::filesystem::exists(filename));
+
+    const auto original = make_table({{"keep", "original"}});
+    write_toml_file(original, filename);
+    CHECK_THROWS_AS(write_toml_file(invalid, filename), Error);
+    CHECK(toml::parse_file(filename) == to_toml(original));
 }
 
 TEST_CASE("TOML file output reports open failures with filename and nested I/O error")

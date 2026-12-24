@@ -30,6 +30,11 @@ struct Entry
     {
         return {parameters.get_single<int>("value")};
     }
+
+    Config to_config() const
+    {
+        return {make_table({{"value", value}}), schema()};
+    }
 };
 }  // namespace
 
@@ -388,6 +393,88 @@ TEST_CASE("Value helpers construct tables and nested scalar arrays")
           std::vector<std::vector<int>>{{0, 1, 2}, {3, 4, 5}});
     CHECK_THROWS_AS(
         get_nested_array<int>(make_array(std::vector<int>{0, 1}), "exponents"), Error);
+}
+
+TEST_CASE("Value helpers serialize objects and configs inside arrays and maps")
+{
+    const Schema child_schema{Field::Int("count").default_value(5)};
+    const Config child({}, child_schema);
+    const std::vector<Entry> entries{{2}, {3}};
+    const std::array<Entry, 2> fixed{{{4}, {5}}};
+    const std::map<std::string, Entry, std::greater<>> ordered{{"first", {6}}};
+    const std::unordered_map<std::string, Entry> named{{"second", {7}}};
+    const auto raw = make_table({
+        {"entry", Entry{1}},
+        {"child", child},
+        {"entries", entries},
+        {"fixed", fixed},
+        {"ordered", ordered},
+        {"named", named}});
+
+    const Config config(raw, Schema{
+        Field::Table("entry", Entry::schema()),
+        Field::Table("child", child_schema),
+        Field::Array("entries", Entry::schema()),
+        Field::Array("fixed", Entry::schema()),
+        Field::Map("ordered", Entry::schema()),
+        Field::Map("named", Entry::schema())});
+
+    CHECK(config.get_single<Entry>("entry").value == 1);
+    CHECK(config.get_table("child").get_single<int>("count") == 5);
+    const auto restored_entries = config.get_array<Entry>("entries");
+    REQUIRE(restored_entries.size() == 2);
+    CHECK(restored_entries[0].value == 2);
+    CHECK(restored_entries[1].value == 3);
+    const auto restored_fixed = config.get_array<Entry>("fixed");
+    REQUIRE(restored_fixed.size() == 2);
+    CHECK(restored_fixed[0].value == 4);
+    CHECK(restored_fixed[1].value == 5);
+    CHECK(config.get_map<Entry>("ordered").at("first").value == 6);
+    CHECK(config.get_map<Entry>("named").at("second").value == 7);
+
+    auto exported = to_value(config);
+    exported.get<TableValue>().at("child").get<TableValue>().at("count") = to_value(9);
+    CHECK(config.get_table("child").get_single<int>("count") == 5);
+    CHECK(child.get_single<int>("count") == 5);
+}
+
+TEST_CASE("Value helpers convert mixed nested containers and preserve empty shapes")
+{
+    const std::vector<std::map<std::string, std::array<Entry, 2>>> groups{
+        {{"pair", {{{1}, {2}}}}}};
+    const auto grouped = make_array(groups);
+    const auto& pair = grouped.get<ArrayValue>().at(0).get<TableValue>().at("pair");
+    REQUIRE(pair.get<ArrayValue>().size() == 2);
+    CHECK(get_single<int>(pair.get<ArrayValue>()[0].get<TableValue>().at("value"), "value") == 1);
+    CHECK(get_single<int>(pair.get<ArrayValue>()[1].get<TableValue>().at("value"), "value") == 2);
+
+    const std::array<std::unordered_map<std::string, std::vector<int>>, 2> rows{
+        std::unordered_map<std::string, std::vector<int>>{{"values", {3, 4}}},
+        std::unordered_map<std::string, std::vector<int>>{{"values", {}}}};
+    const auto row_values = make_array(rows);
+    CHECK(get_array<int>(row_values.get<ArrayValue>()[0].get<TableValue>().at("values"),
+                         "values") == std::vector<int>{3, 4});
+    CHECK(row_values.get<ArrayValue>()[1].get<TableValue>().at("values").get<ArrayValue>().empty());
+
+    const auto matrix = to_value(std::vector<std::array<int, 2>>{{1, 2}, {3, 4}});
+    CHECK(get_nested_array<int>(matrix, "matrix") ==
+          std::vector<std::vector<int>>{{1, 2}, {3, 4}});
+
+    const auto configs = to_value(std::vector<Config>{Entry{5}.to_config()});
+    CHECK(get_single<int>(configs.get<ArrayValue>()[0].get<TableValue>().at("value"), "value") == 5);
+    CHECK(to_value(std::map<std::string, Entry>{}).get<TableValue>().empty());
+    CHECK(to_value(std::unordered_map<std::string, Entry>{}).get<TableValue>().empty());
+}
+
+TEST_CASE("Recursive serialization preserves validation and integer range checks")
+{
+    CHECK_THROWS_AS(to_value(Entry{0}), Error);
+    CHECK_THROWS_AS(make_array(std::vector<Entry>{{1}, {0}}), Error);
+    const std::map<std::string, std::vector<Entry>> invalid{{"entries", {{1}, {0}}}};
+    CHECK_THROWS_AS(make_table({{"group", invalid}}), Error);
+    const std::unordered_map<std::string, unsigned long long> too_large{
+        {"value", std::numeric_limits<unsigned long long>::max()}};
+    CHECK_THROWS_AS(to_value(too_large), Error);
 }
 
 TEST_CASE("Float maps reject non-finite scalar and array entries")

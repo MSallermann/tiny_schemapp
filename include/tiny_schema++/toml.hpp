@@ -116,6 +116,11 @@ inline toml::table to_toml(const Config &parameters) {
   return to_toml(parameters.values());
 }
 
+template <ConvertibleToConfig T>
+toml::table to_toml(const T &value) {
+  return to_toml(value.to_config());
+}
+
 inline std::string to_toml_string(const TableValue &values) {
   std::ostringstream output;
   output.exceptions(std::ios::failbit | std::ios::badbit);
@@ -125,6 +130,11 @@ inline std::string to_toml_string(const TableValue &values) {
 
 inline std::string to_toml_string(const Config &parameters) {
   return to_toml_string(parameters.values());
+}
+
+template <ConvertibleToConfig T>
+std::string to_toml_string(const T &value) {
+  return to_toml_string(value.to_config());
 }
 
 // Creates or overwrites the file. I/O failures (including close) are reported;
@@ -148,6 +158,11 @@ inline void write_toml_file(const TableValue &values,
 inline void write_toml_file(const Config &parameters,
                             std::string_view filename) {
   write_toml_file(parameters.values(), filename);
+}
+
+template <ConvertibleToConfig T>
+void write_toml_file(const T &value, std::string_view filename) {
+  write_toml_file(value.to_config(), filename);
 }
 
 } // namespace tiny_schema

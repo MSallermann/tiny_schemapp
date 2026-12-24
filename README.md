@@ -78,7 +78,9 @@ amplitude = 0.01
 #include <tiny_schema++/tiny_schema.hpp>
 
 #include <iostream>
+#include <map>
 #include <string>
+#include <vector>
 using namespace tiny_schema;
 
 struct Move
@@ -101,8 +103,7 @@ struct Move
 
     Config to_config() const
     {
-        return {TableValue{{"kind", Value{Scalar{kind}}},
-                           {"amplitude", Value{Scalar{amplitude}}}},
+        return {make_table({{"kind", kind}, {"amplitude", amplitude}}),
                 schema()};
     }
 };
@@ -182,6 +183,25 @@ const auto table = make_table({
     {"shape", std::array{3, 3}}});
 ```
 
+Conversion also accepts `Config` and objects providing
+`Config to_config() const`. It recurses through `std::vector`, `std::array`,
+`std::map<std::string, T>`, and `std::unordered_map<std::string, T>`, so nested
+objects can be serialized without writing container loops:
+
+```cpp
+const std::vector<Move> moves{{"translate", 0.1}, {"pivot", 0.5}};
+const std::map<std::string, Move> presets{{"gentle", {"translate", 0.01}}};
+
+const auto table = make_table({
+    {"moves", moves},
+    {"presets", presets}});
+```
+
+Containers can be mixed and nested, such as a vector of maps of `Move` objects.
+Each object's `to_config()` supplies its field mapping, validation, and defaults.
+Converting a `Config` copies its normalized values. Array order is preserved;
+map keys become table keys, whose order is not preserved.
+
 Use `make_table_value` when the table is itself nested in a `Value`; it avoids
 an explicit `Value{...}` conversion:
 
@@ -212,8 +232,8 @@ not change the original.
 
 ## Write a configuration
 
-The output helpers accept either a `TableValue` or a
-`Config`. Using `config` and `raw` from the example above:
+The output helpers accept a `TableValue`, a `Config`, or an object providing
+`Config to_config() const`. Using `config` and `raw` from the example above:
 
 ```cpp
 // Save the effective configuration, including defaults in nested tables.
@@ -226,9 +246,11 @@ write_toml_file(raw, "copy.toml");
 const std::string text = to_toml_string(config);
 const toml::table document = to_toml(config);
 
-// Domain objects can expose the same output path through to_config().
+// Domain objects use to_config() automatically, including its validation.
 const Move move{"translate", 0.1};
-write_toml_file(move.to_config(), "move.toml");
+write_toml_file(move, "move.toml");
+const std::string move_text = to_toml_string(move);
+const toml::table move_document = to_toml(move);
 ```
 
 | Helper | Result |
@@ -243,7 +265,9 @@ and original table-key order are not retained. Writing raw values does not
 perform schema validation; write a validated configuration to include checked
 values and defaults.
 
-File writing finishes serialization before opening the destination. It does not
+File writing finishes serialization, including any `to_config()` validation,
+before opening the destination. A conversion or validation failure therefore
+leaves an existing file untouched. File writing does not
 create parent directories and is not atomic: an I/O failure can leave a partial
 file. File errors include the filename and nest the underlying exception.
 

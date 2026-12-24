@@ -5,12 +5,14 @@
 #include <array>
 #include <algorithm>
 #include <bit>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -1279,8 +1281,18 @@ inline Field Field::Map(const std::string& name, const Field& entry_field)
 // Convert ordinary C++ values into the format-independent representation used by the schema
 // layer. Keeping this conversion here lets domain serializers build tables without repeating
 // Scalar/ArrayValue plumbing for every field.
+struct Config;
+
+template <typename T>
+concept ConvertibleToConfig = requires(const T& value)
+{
+    { value.to_config() } -> std::same_as<Config>;
+};
+
 inline Value to_value(const Value& value) { return value; }
 inline Value to_value(const Scalar& value) { return Value{value}; }
+inline Value to_value(const TableValue& values) { return Value{values}; }
+inline Value to_value(const Config& value);
 inline Value to_value(const char* value) { return Value{Scalar{std::string{value}}}; }
 inline Value to_value(std::string_view value) { return Value{Scalar{std::string{value}}}; }
 inline Value to_value(const std::string& value) { return Value{Scalar{value}}; }
@@ -1296,6 +1308,26 @@ Value to_value(T value)
         throw Error("Integral value is outside tiny_schema's supported int range");
     return Value{Scalar{static_cast<int>(value)}};
 }
+
+template <ConvertibleToConfig T>
+Value to_value(const T& value)
+{
+    return to_value(value.to_config());
+}
+
+// Declare every container overload before defining them so recursive conversion works for
+// mixed nesting too, such as a vector of maps or an array of vectors.
+template <typename T>
+Value to_value(const std::vector<T>& values);
+
+template <typename T, std::size_t N>
+Value to_value(const std::array<T, N>& values);
+
+template <typename T, typename Compare, typename Allocator>
+Value to_value(const std::map<std::string, T, Compare, Allocator>& values);
+
+template <typename T, typename Hash, typename Equal, typename Allocator>
+Value to_value(const std::unordered_map<std::string, T, Hash, Equal, Allocator>& values);
 
 template <typename T>
 Value to_value(const std::vector<T>& values)
@@ -1315,9 +1347,22 @@ Value to_value(const std::array<T, N>& values)
     return Value{std::move(result)};
 }
 
-inline Value to_value(const TableValue& values)
+template <typename T, typename Compare, typename Allocator>
+Value to_value(const std::map<std::string, T, Compare, Allocator>& values)
 {
-    return Value{values};
+    TableValue result;
+    result.reserve(values.size());
+    for (const auto& [key, value] : values) result.emplace(key, to_value(value));
+    return Value{std::move(result)};
+}
+
+template <typename T, typename Hash, typename Equal, typename Allocator>
+Value to_value(const std::unordered_map<std::string, T, Hash, Equal, Allocator>& values)
+{
+    TableValue result;
+    result.reserve(values.size());
+    for (const auto& [key, value] : values) result.emplace(key, to_value(value));
+    return Value{std::move(result)};
 }
 
 struct TableEntry
@@ -1811,8 +1856,6 @@ concept HasSchema = requires(Schema schema)
     ->std::same_as<Schema>;
 };
 
-struct Config;
-
 template <typename T>
 concept ConstructibleFromConfig = requires(const Config& config)
 {
@@ -2009,5 +2052,10 @@ struct Config
     // private constructor, that circumvents validation
     Config(const TableValue& raw_values) : values_(raw_values) {}
 };
+
+inline Value to_value(const Config& value)
+{
+    return to_value(value.values());
+}
 
 }  // namespace tiny_schema
