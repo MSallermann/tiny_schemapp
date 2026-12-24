@@ -8,6 +8,8 @@
 
 #include <tiny_schema++/tiny_schema.hpp>
 
+#include "../examples/simulation_settings.hpp"
+
 using namespace tiny_schema;
 
 std::string write_from_other_translation_unit(const Config& parameters);
@@ -42,6 +44,41 @@ struct SerializableGroup
                        Field::Map("named", SerializableEntry::schema())}};
     }
 };
+
+// Loading requires neither to_config() nor a default constructor.
+struct LoadOnlySettings
+{
+    int value;
+
+    explicit LoadOnlySettings(int value) : value(value) {}
+
+    static Schema schema()
+    {
+        return {Field::Int("value").min(1).default_value(7)};
+    }
+
+    static LoadOnlySettings from_config(const Config& config)
+    {
+        return LoadOnlySettings{config.get_single<int>("value")};
+    }
+};
+
+struct FailingSettings
+{
+    static Schema schema() { return {}; }
+
+    static FailingSettings from_config(const Config&)
+    {
+        throw std::runtime_error("domain construction failed");
+    }
+};
+
+template <typename T>
+concept CanLoadToml = requires { load_toml<T>("input.toml"); };
+
+static_assert(CanLoadToml<LoadOnlySettings>);
+static_assert(!CanLoadToml<int>);
+static_assert(!CanLoadToml<SerializableGroup>);
 
 struct TemporaryDirectory
 {
@@ -127,11 +164,12 @@ TEST_CASE("TOML output round-trips all raw shapes and escaped keys and strings")
 
 TEST_CASE("TOML output preserves numeric boundaries and floating-point precision")
 {
-    for (const int value : {std::numeric_limits<int>::min(), 0, std::numeric_limits<int>::max()})
+    for (const std::int64_t value : {std::numeric_limits<std::int64_t>::min(), INT64_C(0),
+                                     INT64_C(5000000000), std::numeric_limits<std::int64_t>::max()})
     {
         const TableValue raw{{"value", Scalar{value}}};
         const auto restored = toml_to_raw_parameters(toml::parse(to_toml_string(raw)));
-        CHECK(get_single<int>(restored.at("value"), "value") == value);
+        CHECK(get_single<std::int64_t>(restored.at("value"), "value") == value);
     }
     for (const auto bits : {UINT64_C(0), UINT64_C(0x8000000000000000),
                             UINT64_C(0x3ff0000000000001), UINT64_C(0x3fb999999999999a),
@@ -224,6 +262,125 @@ TEST_CASE("Invalid domain objects fail before a TOML file is created or overwrit
     write_toml_file(original, filename);
     CHECK_THROWS_AS(write_toml_file(invalid, filename), Error);
     CHECK(toml::parse_file(filename) == to_toml(original));
+}
+
+TEST_CASE("Typed TOML loading validates and defaults before constructing an object")
+{
+    TemporaryDirectory directory;
+    const auto filename = (directory.path / "settings.toml").string();
+    write_toml_file(TableValue{}, filename);
+    CHECK(load_toml<LoadOnlySettings>(filename).value == 7);
+
+    write_toml_file(make_table({{"value", 9}}), filename);
+    CHECK(load_toml<LoadOnlySettings>(filename).value == 9);
+}
+
+TEST_CASE("Typed TOML loading reports filename and preserves underlying failures")
+{
+    TemporaryDirectory directory;
+    const auto filename = (directory.path / "settings.toml").string();
+    std::string input;
+    std::string reason;
+    bool create_file = true;
+
+    SUBCASE("missing file") { create_file = false; reason = "parse"; }
+    SUBCASE("malformed TOML") { input = "value = ["; reason = "parse"; }
+    SUBCASE("unsupported TOML value") { input = "value = 2026-12-24"; reason = "Unsupported scalar"; }
+    SUBCASE("integer overflow") { input = "value = 9223372036854775808"; reason = "parse"; }
+    SUBCASE("wrong scalar type") { input = "value = 1.0"; reason = "expected Int"; }
+    SUBCASE("failed constraint") { input = "value = 0"; reason = "minimum"; }
+    SUBCASE("unknown field") { input = "typo = 1"; reason = "typo"; }
+
+    if (create_file)
+    {
+        std::ofstream output(filename);
+        output.exceptions(std::ios::failbit | std::ios::badbit);
+        output << input;
+        output.close();
+    }
+
+    try
+    {
+        (void)load_toml<LoadOnlySettings>(filename);
+        FAIL("Expected loading to fail");
+    }
+    catch (const Error& error)
+    {
+        CHECK(std::string{error.what()}.find(filename) != std::string::npos);
+        CHECK(format_error(error).find(reason) != std::string::npos);
+        CHECK_THROWS_AS(std::rethrow_if_nested(error), std::exception);
+    }
+}
+
+TEST_CASE("Typed TOML loading preserves domain construction errors")
+{
+    TemporaryDirectory directory;
+    const auto filename = (directory.path / "settings.toml").string();
+    write_toml_file(TableValue{}, filename);
+    try
+    {
+        (void)load_toml<FailingSettings>(filename);
+        FAIL("Expected domain construction to fail");
+    }
+    catch (const Error& error)
+    {
+        CHECK(std::string{error.what()}.find(filename) != std::string::npos);
+        CHECK(format_error(error).find("domain construction failed") != std::string::npos);
+        CHECK_THROWS_WITH_AS(std::rethrow_if_nested(error), "domain construction failed",
+                             std::runtime_error);
+    }
+}
+
+TEST_CASE("Simulation settings round-trip through the documented typed workflow")
+{
+    using simulation_example::SimulationSettings;
+    const auto input = std::string{TINY_SCHEMA_EXAMPLE_INPUT_DIR} + "/simulation.toml";
+    auto settings = load_toml<SimulationSettings>(input);
+    CHECK(settings.steps == INT64_C(5000000000));
+    CHECK(settings.seed == INT64_C(4294967296));
+    CHECK(settings.temperature == 300.0);
+    CHECK(settings.output.file == "trajectory.xyz");
+    CHECK(settings.output.every == 100);
+    REQUIRE(settings.moves.size() == 2);
+    CHECK(settings.moves[0].kind == "translate");
+    CHECK(settings.moves[0].amplitude == 0.1);
+    CHECK(settings.presets.at("standard").amplitude == 0.1);
+    CHECK(settings.box == std::vector<std::vector<double>>{
+        {10.0, 0.0, 0.0}, {0.0, 10.0, 0.0}, {0.0, 0.0, 10.0}});
+    CHECK_FALSE(settings.initial_state_file.has_value());
+
+    // Both mappings must preserve every effective field, not just those asserted above.
+    const Config normalized(file_to_raw_parameters(input), SimulationSettings::schema());
+    CHECK(to_toml(settings) == to_toml(normalized));
+
+    SUBCASE("optional field absent") {}
+    SUBCASE("optional field present") { settings.initial_state_file = "initial.xyz"; }
+    SUBCASE("optional field present but empty") { settings.initial_state_file = ""; }
+
+    TemporaryDirectory directory;
+    const auto saved = (directory.path / "effective.toml").string();
+    write_toml_file(settings, saved);
+    const auto restored = load_toml<SimulationSettings>(saved);
+    CHECK(restored == settings);
+    CHECK(file_to_raw_parameters(saved).contains("initial_state_file") ==
+          settings.initial_state_file.has_value());
+    CHECK(to_toml_string(restored) == to_toml_string(settings));
+}
+
+TEST_CASE("Simulation example enforces tensor shape, version, and cross-field rules")
+{
+    using simulation_example::SimulationSettings;
+    const auto input = std::string{TINY_SCHEMA_EXAMPLE_INPUT_DIR} + "/simulation.toml";
+    auto raw = file_to_raw_parameters(input);
+    SUBCASE("wrong tensor extent") { raw.at("box").get<ArrayValue>()[1].get<ArrayValue>().pop_back(); }
+    SUBCASE("unsupported version") { raw.at("config_version") = to_value(2); }
+    SUBCASE("missing version") { raw.erase("config_version"); }
+    SUBCASE("output interval exceeds steps") { raw.at("steps") = to_value(1); }
+
+    TemporaryDirectory directory;
+    const auto filename = (directory.path / "invalid.toml").string();
+    write_toml_file(raw, filename);
+    CHECK_THROWS_AS(load_toml<SimulationSettings>(filename), Error);
 }
 
 TEST_CASE("TOML file output reports open failures with filename and nested I/O error")

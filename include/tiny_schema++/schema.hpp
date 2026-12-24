@@ -96,7 +96,7 @@ struct FloatKind
 
 struct IntKind
 {
-    using value_t                          = int;
+    using value_t                          = std::int64_t;
     static constexpr std::string_view name = "Int";
 };
 
@@ -124,8 +124,9 @@ struct KindOf<double>
     using type = FloatKind;
 };
 
-template <>
-struct KindOf<int>
+template <typename T>
+    requires(std::is_integral_v<T> && !std::is_same_v<T, bool>)
+struct KindOf<T>
 {
     using type = IntKind;
 };
@@ -244,7 +245,7 @@ struct Type
 struct Value;
 
 // These are the containers
-using Scalar = std::variant<double, int, bool, std::string>;
+using Scalar = std::variant<double, std::int64_t, bool, std::string>;
 using ArrayValue  = std::vector<Value>;
 using TableValue  = std::unordered_map<std::string, Value>;
 
@@ -774,9 +775,10 @@ T get_single_as(const Scalar& value, std::string_view name)
         }
         return static_cast<T>(source);
     }
-    else if constexpr (std::is_integral_v<T> && !std::is_same_v<T, int> && !std::is_same_v<T, bool>)
+    else if constexpr (std::is_integral_v<T> && !std::is_same_v<T, std::int64_t> &&
+                       !std::is_same_v<T, bool>)
     {
-        const int source = get_single_as<int>(value, name);
+        const auto source = get_single_as<std::int64_t>(value, name);
         if (!std::in_range<T>(source))
         {
             throw Error("Value for '" + std::string{name} +
@@ -1058,7 +1060,7 @@ inline void validate_min_value(const Field& desc,
                 [&](const auto& x) {
                     using T = std::decay_t<decltype(x)>;
 
-                    if constexpr (!std::is_same_v<T, double> && !std::is_same_v<T, int>)
+                    if constexpr (!std::is_same_v<T, double> && !std::is_same_v<T, std::int64_t>)
                     {
                         throw Error("Validation error for '" + std::string{leaf_path} +
                                                  "': min is only valid for numeric parameters");
@@ -1098,7 +1100,7 @@ inline void validate_max_value(const Field& desc,
                 [&](const auto& x) {
                     using T = std::decay_t<decltype(x)>;
 
-                    if constexpr (std::is_same_v<T, double> || std::is_same_v<T, int>)
+                    if constexpr (std::is_same_v<T, double> || std::is_same_v<T, std::int64_t>)
                     {
                         const T max_ = get_single_as<T>(max_raw, std::string{path} + "_max");
 
@@ -1304,9 +1306,9 @@ template <typename T>
     requires(std::is_integral_v<T> && !std::is_same_v<T, bool>)
 Value to_value(T value)
 {
-    if (!std::in_range<int>(value))
-        throw Error("Integral value is outside tiny_schema's supported int range");
-    return Value{Scalar{static_cast<int>(value)}};
+    if (!std::in_range<std::int64_t>(value))
+        throw Error("Integral value is outside tiny_schema's supported signed 64-bit range");
+    return Value{Scalar{static_cast<std::int64_t>(value)}};
 }
 
 template <ConvertibleToConfig T>

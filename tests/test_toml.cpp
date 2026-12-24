@@ -101,21 +101,25 @@ TEST_CASE("TOML integers preserve supported boundaries and reject overflow")
         CHECK(get_single<int>(raw.at("value"), "value") == value);
     }
 
-    for (std::int64_t value : {std::int64_t{std::numeric_limits<int>::max()} + 1,
-                               std::int64_t{std::numeric_limits<int>::min()} - 1,
-                               std::numeric_limits<std::int64_t>::max(),
-                               std::numeric_limits<std::int64_t>::min()})
+    for (const std::int64_t value : {INT64_C(5000000000), INT64_C(-5000000000),
+                                     std::numeric_limits<std::int64_t>::max(),
+                                     std::numeric_limits<std::int64_t>::min()})
     {
         CAPTURE(value);
         const auto text = std::to_string(value);
-        CHECK_THROWS_WITH_AS(toml_to_raw_parameters(toml::parse("value = " + text)),
-                             "Integer value for parameter 'value' is outside the supported int range",
-                             Error);
-        CHECK_THROWS_AS(toml_to_raw_parameters(toml::parse("values = [1, " + text + "]")),
-                        Error);
-        CHECK_THROWS_AS(toml_to_raw_parameters(toml::parse("[child]\nvalue = " + text)),
-                        Error);
+        const auto raw = toml_to_raw_parameters(toml::parse(
+            "value = " + text + "\nvalues = [1, " + text + "]\n[child]\nvalue = " + text));
+        const Config config(raw, {
+            Field::Int("value"), Field::Int("values").array(),
+            Field::Table("child", {Field::Int("value")})});
+        CHECK(config.get_single<std::int64_t>("value") == value);
+        CHECK(config.get_array<std::int64_t>("values") == std::vector<std::int64_t>{1, value});
+        CHECK(config.get_table("child").get_single<std::int64_t>("value") == value);
+        CHECK_THROWS_AS(config.get_single<std::int32_t>("value"), Error);
     }
+
+    CHECK_THROWS_AS((void)toml::parse("value = 9223372036854775808"), toml::parse_error);
+    CHECK_THROWS_AS((void)toml::parse("value = -9223372036854775809"), toml::parse_error);
 }
 
 TEST_CASE("TOML non-finite map entries fail schema validation")

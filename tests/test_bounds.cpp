@@ -36,13 +36,22 @@ TEST_CASE("Exclusive integer bounds compare directly even at integer limits")
     for (int value : {1, 2})
         CHECK_NOTHROW(Config({{"value", scalar(value)}}, schema));
 
-    const int low = std::numeric_limits<int>::min();
-    const int high = std::numeric_limits<int>::max();
+    const auto low = std::numeric_limits<std::int64_t>::min();
+    const auto high = std::numeric_limits<std::int64_t>::max();
     const Schema above_max{Field::Int("value").greater_than(high)};
     const Schema below_min{Field::Int("value").less_than(low)};
     CHECK_THROWS_AS(Config({{"value", scalar(high)}}, above_max),
                     std::runtime_error);
     CHECK_THROWS_AS(Config({{"value", scalar(low)}}, below_min), std::runtime_error);
+
+    const Schema bounded{Field::Int("value").min(low).max(high)};
+    CHECK_NOTHROW(Config({{"value", scalar(low)}}, bounded));
+    CHECK_NOTHROW(Config({{"value", scalar(high)}}, bounded));
+    const Schema inside{Field::Int("value").greater_than(low).less_than(high)};
+    CHECK_NOTHROW(Config({{"value", scalar(low + 1)}}, inside));
+    CHECK_NOTHROW(Config({{"value", scalar(high - 1)}}, inside));
+    CHECK_THROWS_AS(Config({{"value", scalar(low)}}, inside), Error);
+    CHECK_THROWS_AS(Config({{"value", scalar(high)}}, inside), Error);
 }
 
 TEST_CASE("Inclusive bounds stay inclusive and the last bound setter wins")

@@ -230,6 +230,24 @@ schema and validation API.
 `Config` therefore produces an independent value tree; changing the copy does
 not change the original.
 
+## Load a domain object
+
+If a type provides `static Schema schema()` and
+`static T from_config(const Config&)`, load it directly with `load_toml<T>`:
+
+```cpp
+const auto move = load_toml<Move>("move.toml");
+```
+
+The helper parses the file, applies the schema and all defaults, then calls
+`from_config`. It does not require `to_config()` or a default constructor.
+It uses the filename as the root validation path. Parse, validation, and
+construction failures are wrapped in `tiny_schema::Error` with the filename;
+`format_error(error)` includes the underlying cause.
+
+The lower-level `file_to_raw_parameters` and `Config` APIs remain available when
+you want to inspect or modify raw values before validation.
+
 ## Write a configuration
 
 The output helpers accept a `TableValue`, a `Config`, or an object providing
@@ -270,6 +288,62 @@ before opening the destination. A conversion or validation failure therefore
 leaves an existing file untouched. File writing does not
 create parent directories and is not atomic: an I/O failure can leave a partial
 file. File errors include the filename and nest the underlying exception.
+
+## Example: numerical-code settings
+
+The complete example in [examples/simulation_settings.hpp](examples/simulation_settings.hpp)
+defines a `SimulationSettings` type with iteration count and seed, a fixed 3×3
+box tensor, nested output settings, arrays and maps of moves, and an optional
+initial-state filename. Its schema checks that the output interval does not
+exceed the number of steps. Both loading and saving validate the settings.
+
+The executable [examples/simulation.cpp](examples/simulation.cpp) demonstrates
+the whole workflow:
+
+```cpp
+using simulation_example::SimulationSettings;
+const auto settings = load_toml<SimulationSettings>("examples/simulation.toml");
+write_toml_file(settings, "effective.toml");
+const auto restored = load_toml<SimulationSettings>("effective.toml");
+// restored == settings, including defaults and optional-field presence.
+```
+
+Build and run it from the repository root:
+
+```sh
+cmake -S . -B build -DTINY_SCHEMA_BUILD_EXAMPLES=ON
+cmake --build build
+./build/tiny_schema_simulation examples/simulation.toml effective.toml
+```
+
+The example only handles configuration; it does not run a simulation. The tests
+use the same settings definition and input file to check load/save/load equality,
+default insertion, absent and present optional fields, and invalid settings.
+
+### Archiving reproducible runs
+
+Save the **effective settings used by the numerical code**, after applying any
+application-level overrides or resolving automatic choices. In particular,
+archive the actual random seed, not just a request to choose one automatically.
+The example requires an explicit seed and writes all schema defaults back out.
+
+For files that must remain useful across software releases:
+
+- Give the application's configuration format a version. The example requires
+  `config_version = 1` and rejects missing or unsupported versions. Changing field
+  meanings or units may require a new version even if their types stay the same.
+- Record the code revision/build information of the program actually running,
+  alongside its settings and results. Do not mistake a revision copied from an
+  old input file for the current executable's revision.
+- Archive external input files, or record identifiers that let you retrieve the
+  exact inputs. Saving a filename does not save that file's contents. Document
+  units and how relative paths are resolved in the application.
+
+These are application conventions, not special tiny_schema fields. Version
+migrations, if needed, should be explicit application code that transforms raw
+values before validating them against the current schema. Tiny_schema does not
+automatically migrate old files, save simulation state, or guarantee identical
+results across different numerical libraries, hardware, or parallel execution.
 
 ## Schema API
 
@@ -316,8 +390,20 @@ For fixed dimensions, use `Field::Tensor("matrix", {2, 2})` instead. Add a
 third `.array()` for a three-dimensional array, or a third extent to `Tensor`.
 
 `Single` has four convenient constructors: `Float`, `Int`, `Bool`, and `String`,
-stored as `double`, `int`, `bool`, and `std::string`. Scalar types are strict:
+stored as `double`, `std::int64_t`, `bool`, and `std::string`. Scalar types are strict:
 use `300.0` for a float.
+
+`Field::Int` accepts the full signed 64-bit range. Ordinary integer literals work
+in defaults and bounds, and `get_single<int>()` still works when the value fits.
+Use `get_single<std::int64_t>()` for large counts or seeds. Unsigned C++ inputs
+passed through `to_value` or `make_table` must not exceed `INT64_MAX`; larger
+values throw rather than wrap or become floats. This does not support the full
+`uint64_t` seed range: applications needing that range must choose an explicit
+encoding, such as a string, and validate it themselves.
+
+Compatibility note: the integer alternative of `Scalar` is now `std::int64_t`,
+not `int`. Code using `std::get<int>(scalar)` or `std::holds_alternative<int>`
+directly must use `std::int64_t` instead, or use the checked accessors.
 
 Tables and maps both use TOML tables. A `Table` normally accepts only the field
 names declared in its schema; a `Map` accepts arbitrary entry names and validates
@@ -437,7 +523,7 @@ Underlying TOML parser and stream exceptions remain available as nested
 exceptions.
 TOML date/time values are not supported by the raw value model.
 
-TOML integers outside the supported `int` range are rejected with an exception.
+TOML integers outside the signed 64-bit range are rejected by the parser.
 Float fields and typed float map entries reject NaN and infinity, including
 entries in arrays and defaults. Accessors check the destination range before
 narrowing numeric values, so an otherwise valid `double` that is too large for
@@ -475,7 +561,8 @@ ctest --test-dir build --output-on-failure
 ```
 
 Tests reuse or fetch doctest v2.4.11. The suite includes the original schema
-tests, TOML loading and writing, round trips through nested values, file I/O
-failures, and linking the headers from multiple translation units.
+tests, typed TOML loading and writing, signed 64-bit boundaries, round trips
+through nested values and the simulation example, file I/O failures, and linking
+the headers from multiple translation units.
 For offline builds, point `FETCHCONTENT_SOURCE_DIR_TOMLPLUSPLUS` and
 `FETCHCONTENT_SOURCE_DIR_DOCTEST` at existing dependency source directories.

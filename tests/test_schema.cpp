@@ -340,6 +340,69 @@ TEST_CASE("Integral access checks the requested target range")
     CHECK_THROWS_AS(get_single_as<unsigned>(Scalar{-1}, "value"), std::runtime_error);
 }
 
+TEST_CASE("Signed 64-bit integers preserve defaults, constraints, and typed extraction")
+{
+    static_assert(std::is_same_v<IntKind::value_t, std::int64_t>);
+    static_assert(std::is_same_v<KindOf_t<int>, IntKind>);
+    static_assert(std::is_same_v<KindOf_t<std::int64_t>, IntKind>);
+    CHECK(std::holds_alternative<std::int64_t>(Scalar{42}));
+    CHECK(std::holds_alternative<bool>(Scalar{true}));
+
+    constexpr std::int64_t large = INT64_C(5000000000);
+    const auto high = std::numeric_limits<std::int64_t>::max();
+    const auto low = std::numeric_limits<std::int64_t>::min();
+    const Schema schema{
+        Field::Int("count").min(large).max(high).default_value(large),
+        Field::Int("choice").allowed_values({low, high}).default_value(high),
+        Field::Array("levels", Field::Int(nullptr).min(large)),
+        Field::Map("seeds", Field::Int(nullptr).min(0))};
+    const Config config(make_table({
+        {"levels", std::vector<std::int64_t>{large, high}},
+        {"seeds", std::map<std::string, std::int64_t>{{"first", high}}}}), schema);
+
+    CHECK(config.get_single<std::int64_t>("count") == large);
+    CHECK(config.get_single<std::int64_t>("choice") == high);
+    CHECK(config.get_array<std::int64_t>("levels") == std::vector<std::int64_t>{large, high});
+    CHECK(config.get_map<std::uint64_t>("seeds").at("first") == static_cast<std::uint64_t>(high));
+    CHECK_THROWS_AS(config.get_single<std::int32_t>("count"), Error);
+    CHECK_THROWS_AS(config.get_array<std::int32_t>("levels"), Error);
+    CHECK_THROWS_AS(config.get_map<std::uint32_t>("seeds"), Error);
+    CHECK_THROWS_AS(config.get_single<double>("count"), Error);
+
+    auto invalid = config.values();
+    invalid.at("count") = to_value(large - 1);
+    CHECK_THROWS_AS(Config(invalid, schema), Error);
+    invalid = config.values();
+    invalid.at("choice") = to_value(large);
+    CHECK_THROWS_AS(Config(invalid, schema), Error);
+    invalid = config.values();
+    invalid.at("levels").get<ArrayValue>()[0] = to_value(large - 1);
+    CHECK_THROWS_AS(Config(invalid, schema), Error);
+    invalid = config.values();
+    invalid.at("seeds").get<TableValue>().at("first") = to_value(-1);
+    CHECK_THROWS_AS(Config(invalid, schema), Error);
+}
+
+TEST_CASE("Integer conversion rejects overflow without changing scalar types")
+{
+    const auto low = std::numeric_limits<std::int64_t>::min();
+    const auto high = std::numeric_limits<std::int64_t>::max();
+    CHECK(get_single<std::int64_t>(to_value(low), "value") == low);
+    CHECK(get_single<std::int64_t>(to_value(high), "value") == high);
+    CHECK(get_single<std::int64_t>(to_value(static_cast<std::uint64_t>(high)), "value") == high);
+    CHECK(get_single<std::uint64_t>(to_value(0), "value") == 0);
+    CHECK_THROWS_AS(to_value(static_cast<std::uint64_t>(high) + 1), Error);
+    CHECK_THROWS_AS(to_value(std::numeric_limits<std::uint64_t>::max()), Error);
+    CHECK_THROWS_AS(get_single<std::uint64_t>(to_value(low), "value"), Error);
+    CHECK_THROWS_AS(get_single<bool>(to_value(1), "value"), Error);
+    CHECK_THROWS_AS(get_single<std::int64_t>(to_value(true), "value"), Error);
+
+    for (const int value : {std::numeric_limits<int>::min(), 0, std::numeric_limits<int>::max()})
+        CHECK(get_single<int>(to_value(value), "value") == value);
+    CHECK_THROWS_AS(get_single<std::int32_t>(to_value(INT64_C(2147483648)), "value"), Error);
+    CHECK_THROWS_AS(get_single<std::int32_t>(to_value(INT64_C(-2147483649)), "value"), Error);
+}
+
 TEST_CASE("Nested validation failures propagate through table schemas")
 {
     const Schema child{Field::Int("count").min(1)};

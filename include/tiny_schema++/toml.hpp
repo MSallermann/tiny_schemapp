@@ -17,14 +17,8 @@ inline Scalar toml_node_to_raw_single(const toml::node &node,
                                                   const std::string &key) {
   if (node.is_floating_point())
     return *node.value<double>();
-  if (node.is_integer()) {
-    const auto value = node.value<int>();
-    if (!value) {
-      throw Error("Integer value for parameter '" + key +
-                               "' is outside the supported int range");
-    }
-    return *value;
-  }
+  if (node.is_integer())
+    return *node.value<std::int64_t>();
   if (node.is_boolean())
     return *node.value<bool>();
   if (node.is_string())
@@ -73,6 +67,20 @@ file_to_raw_parameters(const std::string_view filename) {
   } catch (...) {
     std::throw_with_nested(Error("Error when trying to parse " +
                                               std::string{filename}));
+  }
+}
+
+// Load a domain object through the same schema and construction protocol used by Config.
+template <typename T>
+  requires HasSchema<T> && ConstructibleFromConfig<T>
+T load_toml(std::string_view filename) {
+  try {
+    const Config config(file_to_raw_parameters(filename), T::schema(),
+                        std::string{filename});
+    return T::from_config(config);
+  } catch (...) {
+    std::throw_with_nested(Error("Error when loading configuration from " +
+                                 std::string{filename}));
   }
 }
 

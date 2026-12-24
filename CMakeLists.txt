@@ -20,6 +20,12 @@ target_compile_features(tiny_schema INTERFACE cxx_std_20)
 target_include_directories(tiny_schema INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(tiny_schema INTERFACE tomlplusplus::tomlplusplus)
 
+option(TINY_SCHEMA_BUILD_EXAMPLES "Build tiny_schema examples" OFF)
+if(TINY_SCHEMA_BUILD_EXAMPLES)
+    add_executable(tiny_schema_simulation examples/simulation.cpp)
+    target_link_libraries(tiny_schema_simulation PRIVATE tiny_schema::tiny_schema)
+endif()
+
 option(TINY_SCHEMA_BUILD_TESTS "Build tiny_schema tests" OFF)
 if(TINY_SCHEMA_BUILD_TESTS)
     enable_testing()
@@ -48,6 +54,7 @@ if(TINY_SCHEMA_BUILD_TESTS)
     )
     target_compile_definitions(tiny_schema_tests PRIVATE
         TINY_SCHEMA_TEST_INPUT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests"
+        TINY_SCHEMA_EXAMPLE_INPUT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/examples"
     )
     target_link_libraries(tiny_schema_tests PRIVATE tiny_schema::tiny_schema doctest::doctest)
     add_test(NAME tiny_schema COMMAND tiny_schema_tests)
