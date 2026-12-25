@@ -213,6 +213,16 @@ struct Field
         return *this;
     }
 
+    Field& default_value(std::string value)
+    {
+        return default_value(Scalar{std::move(value)});
+    }
+
+    Field& default_value(const char* value)
+    {
+        return default_value(std::string{value});
+    }
+
     Field& default_value(const Value& default_value)
     {
         m_default_value = default_value;
@@ -283,6 +293,24 @@ struct Field
             throw Error(
                 "`allowed_values` is not valid for table-valued parameter '" + m_name + "'");
         this->m_allowed_values = std::vector<Scalar>{values};
+        return *this;
+    }
+
+    Field& allowed_values(std::initializer_list<const char*> values)
+    {
+        std::vector<Scalar> converted;
+        converted.reserve(values.size());
+        for (const char* value : values)
+            converted.emplace_back(std::string{value});
+        return allowed_values(std::move(converted));
+    }
+
+    Field& allowed_values(std::vector<Scalar> values)
+    {
+        if (!has_scalar_leaves_only(m_type))
+            throw Error("`allowed_values` is not valid for table-valued parameter '" + m_name +
+                                        "'");
+        this->m_allowed_values = std::move(values);
         return *this;
     }
 

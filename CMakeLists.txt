@@ -26,6 +26,17 @@ if(TINY_SCHEMA_BUILD_EXAMPLES)
     target_link_libraries(tiny_schema_simulation PRIVATE tiny_schema::tiny_schema)
 endif()
 
+option(TINY_SCHEMA_BUILD_SINGLE_HEADER_TEST "Build the generated single-header smoke test" OFF)
+if(TINY_SCHEMA_BUILD_SINGLE_HEADER_TEST)
+    enable_testing()
+    add_executable(tiny_schema_single_header_test tests/test_single_header.cpp)
+    target_compile_features(tiny_schema_single_header_test PRIVATE cxx_std_20)
+    target_include_directories(tiny_schema_single_header_test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/single_include")
+    target_link_libraries(tiny_schema_single_header_test PRIVATE tomlplusplus::tomlplusplus)
+    add_test(NAME tiny_schema_single_header COMMAND tiny_schema_single_header_test)
+endif()
+
 option(TINY_SCHEMA_BUILD_TESTS "Build tiny_schema tests" OFF)
 if(TINY_SCHEMA_BUILD_TESTS)
     enable_testing()

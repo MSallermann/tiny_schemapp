@@ -15,11 +15,13 @@ int main(int argc, char** argv)
 
     try
     {
-        const auto settings = tiny_schema::load_toml<simulation_example::SimulationSettings>(argv[1]);
+        const auto settings =
+            tiny_schema::toml::load<simulation_example::SimulationSettings>(argv[1]);
 
         // Pass settings to the numerical code; archive all effective values alongside its results.
-        tiny_schema::write_toml_file(settings, argv[2]);
-        const auto restored = tiny_schema::load_toml<simulation_example::SimulationSettings>(argv[2]);
+        tiny_schema::toml::write_file(settings, argv[2]);
+        const auto restored =
+            tiny_schema::toml::load<simulation_example::SimulationSettings>(argv[2]);
         if (restored != settings)
             throw tiny_schema::Error("The saved settings did not round-trip");
 

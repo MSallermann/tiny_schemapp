@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: GCC
+            os: ubuntu-latest
+            compiler: gcc
+            cc: gcc
+            cxx: g++
+          - name: Clang
+            os: ubuntu-latest
+            compiler: clang
+            cc: clang
+            cxx: clang++
+          - name: MSVC
+            os: windows-latest
+            compiler: msvc
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Install Clang
+        if: matrix.compiler == 'clang'
+        run: sudo apt-get update && sudo apt-get install --yes clang
+
+      - name: Check single-header distribution
+        run: python scripts/amalgamate.py --check
+
+      - name: Configure GCC or Clang
+        if: matrix.compiler != 'msvc'
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: >-
+          cmake -S . -B build
+          -DTINY_SCHEMA_BUILD_TESTS=ON
+          -DTINY_SCHEMA_BUILD_EXAMPLES=ON
+          -DTINY_SCHEMA_BUILD_SINGLE_HEADER_TEST=ON
+          -DCMAKE_BUILD_TYPE=Debug
+
+      - name: Configure MSVC
+        if: matrix.compiler == 'msvc'
+        run: >-
+          cmake -S . -B build -A x64
+          -DTINY_SCHEMA_BUILD_TESTS=ON
+          -DTINY_SCHEMA_BUILD_EXAMPLES=ON
+          -DTINY_SCHEMA_BUILD_SINGLE_HEADER_TEST=ON
+
+      - name: Build
+        run: cmake --build build --config Debug --parallel
+
+      - name: Test
+        run: ctest --test-dir build --build-config Debug --output-on-failure

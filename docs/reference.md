@@ -20,6 +20,7 @@ Unless shown otherwise, C++ snippets use `<tiny_schema++/tiny_schema.hpp>` and
 - [TOML I/O](#toml-io)
 - [Errors](#errors)
 - [Archiving reproducible runs](#archiving-reproducible-runs)
+- [Single-header distribution](#single-header-distribution)
 - [Build and tests](#build-and-tests)
 
 ## Headers and value model
@@ -344,7 +345,7 @@ struct Entry
 };
 ```
 
-`load_toml<T>(filename)` requires `static Schema schema()` and
+`tiny_schema::toml::load<T>(filename)` requires `static Schema schema()` and
 `static T from_config(const Config&)`. It parses and validates with the filename
 as the root diagnostic path, then calls `from_config`. Neither a default
 constructor nor `to_config()` is required for loading.
@@ -417,18 +418,21 @@ and empty maps remain tables. Map iteration order is not retained.
 
 ## TOML I/O
 
+The TOML-facing helpers live in `tiny_schema::toml`. The underlying toml++
+types and parser remain in the global `::toml` namespace.
+
 ### Loading
 
 | Helper | Result |
 | --- | --- |
-| `file_to_raw_parameters(filename)` | Parse a file into a `TableValue`, without schema validation. |
-| `toml_to_raw_parameters(table)` | Convert a `toml::table` to a `TableValue`. |
-| `load_toml<T>(filename)` | Parse, validate using `T::schema()`, and construct `T`. |
+| `tiny_schema::toml::from_file(filename)` | Parse a file into a `TableValue`, without schema validation. |
+| `tiny_schema::toml::to_raw_parameters(table)` | Convert a `toml::table` to a `TableValue`. |
+| `tiny_schema::toml::load<T>(filename)` | Parse, validate using `T::schema()`, and construct `T`. |
 
 For TOML already in memory:
 
 ```cpp
-const auto raw = toml_to_raw_parameters(toml::parse("steps = 1000"));
+const auto raw = tiny_schema::toml::to_raw_parameters(::toml::parse("steps = 1000"));
 const Config config(raw, {Field::Int("steps").min(1)}, "input text");
 ```
 
@@ -442,9 +446,9 @@ The output helpers accept a `TableValue`, a `Config`, or an object providing
 
 | Helper | Result |
 | --- | --- |
-| `to_toml(values)` | An independent `toml::table` to inspect or modify. |
-| `to_toml_string(values)` | A formatted TOML string. |
-| `write_toml_file(values, filename)` | Create or overwrite a file; throw on open, write, or close failure. |
+| `tiny_schema::toml::to_table(values)` | An independent `toml::table` to inspect or modify. |
+| `tiny_schema::toml::to_string(values)` | A formatted TOML string. |
+| `tiny_schema::toml::write_file(values, filename)` | Create or overwrite a file; throw on open, write, or close failure. |
 
 Writing raw values does not perform schema validation. Writing a `Config`
 includes its normalized values and defaults, including those in nested tables.
@@ -470,7 +474,7 @@ exceptions; `format_error` prints the full chain:
 ```cpp
 try
 {
-    const auto config = load_toml<Entry>("entry.toml");
+    const auto config = tiny_schema::toml::load<Entry>("entry.toml");
     std::cout << config.value << '\n';
 }
 catch (const std::exception& error)
@@ -480,7 +484,7 @@ catch (const std::exception& error)
 ```
 
 Underlying TOML parser and stream exceptions remain available as nested causes
-when wrapped by the file helpers. If you call `toml::parse` yourself, it reports
+when wrapped by the file helpers. If you call `::toml::parse` yourself, it reports
 its own parse exception directly.
 
 ## Archiving reproducible runs
@@ -507,6 +511,23 @@ migrations should be explicit application code that transforms raw values before
 validating them against the current schema. Tiny_schema does not automatically
 migrate old files, save simulation state, or guarantee identical results across
 different numerical libraries, hardware, or parallel execution.
+
+## Single-header distribution
+
+The repository maintains a generated single-header distribution at
+`single_include/tiny_schema.hpp`. It expands the public umbrella header and all
+project-local headers while leaving the external `<toml++/toml.hpp>` dependency
+as an ordinary include.
+
+Regenerate it after changing a modular header:
+
+```sh
+python scripts/amalgamate.py
+python scripts/amalgamate.py --check
+```
+
+CI checks that the committed single header is current and compiles it separately
+from the modular headers.
 
 ## Build and tests
 
@@ -536,10 +557,11 @@ ctest --test-dir build --output-on-failure
 ./build/tiny_schema_simulation examples/simulation.toml effective.toml
 ```
 
-Both build options default to `OFF`. Tests reuse or fetch doctest v2.4.11 and
-cover validation, signed 64-bit boundaries, typed loading and writing, nested
-round trips, the simulation example, file I/O failures, and use from multiple
-translation units.
+All three build options default to `OFF`. Tests reuse or fetch doctest v2.4.11
+and cover validation, signed 64-bit boundaries, typed loading and writing,
+nested round trips, the simulation example, file I/O failures, and use from
+multiple translation units. `TINY_SCHEMA_BUILD_SINGLE_HEADER_TEST` compiles
+the generated single-header distribution independently.
 
 For offline builds, configure with local dependency source directories:
 

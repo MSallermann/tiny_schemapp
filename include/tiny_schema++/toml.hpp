@@ -10,11 +10,15 @@
 
 #include "schema.hpp"
 
-namespace tiny_schema {
-inline TableValue toml_to_raw_parameters(const toml::table &tbl);
+namespace tiny_schema
+{
+namespace toml
+{
+inline TableValue to_raw_parameters(const ::toml::table& tbl);
 
-inline Scalar toml_node_to_raw_single(const toml::node &node,
-                                                  const std::string &key) {
+inline Scalar node_to_raw_single(const ::toml::node& node,
+                                 const std::string& key)
+{
   if (node.is_floating_point())
     return *node.value<double>();
   if (node.is_integer())
@@ -24,14 +28,13 @@ inline Scalar toml_node_to_raw_single(const toml::node &node,
   if (node.is_string())
     return *node.value<std::string>();
 
-  throw Error("Unsupported scalar value for parameter '" + key +
-                           "'");
+  throw Error("Unsupported scalar value for parameter '" + key + "'");
 }
 
-inline Value toml_node_to_raw_value(const toml::node &node,
-                                                const std::string &key) {
+inline Value node_to_raw_value(const ::toml::node& node, const std::string& key)
+{
   if (const auto *tbl = node.as_table()) {
-    return toml_to_raw_parameters(*tbl);
+    return to_raw_parameters(*tbl);
   }
 
   if (const auto *arr = node.as_array()) {
@@ -39,31 +42,32 @@ inline Value toml_node_to_raw_value(const toml::node &node,
     values.reserve(arr->size());
 
     for (const auto &elem : *arr) {
-      values.push_back(toml_node_to_raw_value(elem, key));
+      values.push_back(node_to_raw_value(elem, key));
     }
 
     return Value{std::move(values)};
   }
 
-  return Value{toml_node_to_raw_single(node, key)};
+  return Value{node_to_raw_single(node, key)};
 }
 
-inline TableValue toml_to_raw_parameters(const toml::table &tbl) {
+inline TableValue to_raw_parameters(const ::toml::table& tbl)
+{
   TableValue values{};
 
   for (const auto &[name, node] : tbl) {
     const auto key = std::string{name.str()};
-    values.emplace(key, toml_node_to_raw_value(node, key));
+    values.emplace(key, node_to_raw_value(node, key));
   }
 
   return values;
 }
 
-inline TableValue
-file_to_raw_parameters(const std::string_view filename) {
+inline TableValue from_file(const std::string_view filename)
+{
   try {
-    auto tbl = toml::parse_file(filename);
-    return toml_to_raw_parameters(tbl);
+    auto tbl = ::toml::parse_file(filename);
+    return to_raw_parameters(tbl);
   } catch (...) {
     std::throw_with_nested(Error("Error when trying to parse " +
                                               std::string{filename}));
@@ -73,9 +77,10 @@ file_to_raw_parameters(const std::string_view filename) {
 // Load a domain object through the same schema and construction protocol used by Config.
 template <typename T>
   requires HasSchema<T> && ConstructibleFromConfig<T>
-T load_toml(std::string_view filename) {
+T load(std::string_view filename)
+{
   try {
-    const Config config(file_to_raw_parameters(filename), T::schema(),
+    const Config config(from_file(filename), T::schema(),
                         std::string{filename});
     return T::from_config(config);
   } catch (...) {
@@ -85,16 +90,18 @@ T load_toml(std::string_view filename) {
 }
 
 // Convert values to an independent TOML tree. Tables also represent named maps.
-inline toml::table to_toml(const TableValue &values);
+inline ::toml::table to_table(const TableValue& values);
 
-namespace detail {
-inline toml::array raw_array_to_toml(const ArrayValue &values) {
-  toml::array result;
+namespace detail
+{
+inline ::toml::array raw_array_to_table(const ArrayValue& values)
+{
+  ::toml::array result;
   for (const auto &value : values) {
     if (value.holds<TableValue>()) {
-      result.push_back(to_toml(value.get<TableValue>()));
+      result.push_back(to_table(value.get<TableValue>()));
     } else if (value.holds<ArrayValue>()) {
-      result.push_back(raw_array_to_toml(value.get<ArrayValue>()));
+      result.push_back(raw_array_to_table(value.get<ArrayValue>()));
     } else {
       std::visit([&](const auto &scalar) { result.push_back(scalar); },
                  value.get<Scalar>());
@@ -102,15 +109,18 @@ inline toml::array raw_array_to_toml(const ArrayValue &values) {
   }
   return result;
 }
-} // namespace detail
+}  // namespace detail
 
-inline toml::table to_toml(const TableValue &values) {
-  toml::table result;
-  for (const auto &[name, value] : values) {
+inline ::toml::table to_table(const TableValue& values)
+{
+  ::toml::table result;
+  for (const auto& entry : values) {
+    const auto& name = entry.first;
+    const auto& value = entry.second;
     if (value.holds<TableValue>()) {
-      result.insert(name, to_toml(value.get<TableValue>()));
+      result.insert(name, to_table(value.get<TableValue>()));
     } else if (value.holds<ArrayValue>()) {
-      result.insert(name, detail::raw_array_to_toml(value.get<ArrayValue>()));
+      result.insert(name, detail::raw_array_to_table(value.get<ArrayValue>()));
     } else {
       std::visit([&](const auto &scalar) { result.insert(name, scalar); },
                  value.get<Scalar>());
@@ -120,38 +130,43 @@ inline toml::table to_toml(const TableValue &values) {
 }
 
 // Normalized values include defaults, including those in nested tables.
-inline toml::table to_toml(const Config &parameters) {
-  return to_toml(parameters.values());
+inline ::toml::table to_table(const Config& parameters)
+{
+  return to_table(parameters.values());
 }
 
 template <ConvertibleToConfig T>
-toml::table to_toml(const T &value) {
-  return to_toml(value.to_config());
+::toml::table to_table(const T& value)
+{
+  return to_table(value.to_config());
 }
 
-inline std::string to_toml_string(const TableValue &values) {
+inline std::string to_string(const TableValue& values)
+{
   std::ostringstream output;
   output.exceptions(std::ios::failbit | std::ios::badbit);
-  output << toml::toml_formatter{to_toml(values)};
+  output << ::toml::toml_formatter{to_table(values)};
   return output.str();
 }
 
-inline std::string to_toml_string(const Config &parameters) {
-  return to_toml_string(parameters.values());
+inline std::string to_string(const Config& parameters)
+{
+  return to_string(parameters.values());
 }
 
 template <ConvertibleToConfig T>
-std::string to_toml_string(const T &value) {
-  return to_toml_string(value.to_config());
+std::string to_string(const T& value)
+{
+  return to_string(value.to_config());
 }
 
 // Creates or overwrites the file. I/O failures (including close) are reported;
 // writing is not atomic, so an I/O failure may leave a partial file.
-inline void write_toml_file(const TableValue &values,
-                            std::string_view filename) {
+inline void write_file(const TableValue& values, std::string_view filename)
+{
   try {
     // Finish conversion before opening/truncating the destination.
-    const auto text = to_toml_string(values);
+    const auto text = to_string(values);
     std::ofstream output;
     output.exceptions(std::ios::failbit | std::ios::badbit);
     output.open(std::string{filename}, std::ios::out | std::ios::binary | std::ios::trunc);
@@ -163,14 +178,16 @@ inline void write_toml_file(const TableValue &values,
   }
 }
 
-inline void write_toml_file(const Config &parameters,
-                            std::string_view filename) {
-  write_toml_file(parameters.values(), filename);
+inline void write_file(const Config& parameters, std::string_view filename)
+{
+  write_file(parameters.values(), filename);
 }
 
 template <ConvertibleToConfig T>
-void write_toml_file(const T &value, std::string_view filename) {
-  write_toml_file(value.to_config(), filename);
+void write_file(const T& value, std::string_view filename)
+{
+  write_file(value.to_config(), filename);
 }
 
-} // namespace tiny_schema
+}  // namespace toml
+}  // namespace tiny_schema

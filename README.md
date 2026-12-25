@@ -55,12 +55,12 @@ int main()
             Field::Int("steps").min(1),
             Field::Float("temperature").greater_than(0.0).default_value(300.0)};
 
-        const Config config(file_to_raw_parameters("input.toml"), schema, "input.toml");
+        const Config config(tiny_schema::toml::from_file("input.toml"), schema, "input.toml");
         const auto steps = config.get_single<std::int64_t>("steps");
         const auto temperature = config.get_single<double>("temperature");
 
         std::cout << steps << " steps at " << temperature << " K\n";
-        write_toml_file(config, "effective.toml");
+        tiny_schema::toml::write_file(config, "effective.toml");
     }
     catch (const std::exception& error)
     {
@@ -123,7 +123,7 @@ schema.add_validator([](const TableValue& values, std::string_view path) {
         throw Error("output.every must not exceed steps at '" + std::string{path} + "'");
 });
 
-const Config config(file_to_raw_parameters("input.toml"), schema, "input.toml");
+const Config config(tiny_schema::toml::from_file("input.toml"), schema, "input.toml");
 const auto box = config.get_tensor<double, 2>("box");
 const auto output = config.get_table("output");
 std::cout << "Using " << config.get_single<std::int64_t>("steps")
@@ -194,12 +194,12 @@ struct Settings
 Then the application code becomes:
 
 ```cpp
-const auto settings = load_toml<Settings>("input.toml");
+const auto settings = tiny_schema::toml::load<Settings>("input.toml");
 // Pass settings to your numerical code.
-write_toml_file(settings, "effective.toml");
+tiny_schema::toml::write_file(settings, "effective.toml");
 ```
 
-`load_toml<T>` applies `T::schema()` before calling `T::from_config()`.
+`tiny_schema::toml::load<T>` applies `T::schema()` before calling `T::from_config()`.
 The writer calls `to_config()`. `make_table` handles ordinary C++ values and
 recurses through containers and other objects with `to_config()`.
 
