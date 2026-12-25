@@ -94,7 +94,7 @@ names. A table normally rejects keys that are not declared in its schema.
 | `Field::Float("temperature")` | One scalar. |
 | `Field::Table("output", child_schema)` | A fixed group of named fields. |
 | `Field::String("labels").array()` | An ordered array of scalar values. |
-| `Field::Table("entries", child_schema).array()` | An ordered array of tables. |
+g| `Field::Table("entries", child_schema).array()` | An ordered array of tables. |
 | `Field::Map("presets", child_schema)` | Arbitrary names, each mapping to a table with the same schema. |
 | `Field::Float("matrix").array().array()` | Nested scalar arrays. |
 | `Field::Float("box").tensor({3, 3})` | Rectangular nested scalar arrays with exact extents. |

@@ -90,6 +90,73 @@ temperature = 300.0
 Saving this effective configuration records the default you actually used,
 even if that default changes in a later version of your code.
 
+### A more representative schema
+
+For a numerical code, the schema can describe the whole input contract in one
+place:
+
+```cpp
+Schema schema{
+    Field::Int("config_version").allowed_values({1}),
+    Field::Int("steps").min(1),
+    Field::Int("seed").min(0),
+    Field::Float("temperature").greater_than(0.0).default_value(300.0),
+    Field::Float("box").tensor({3, 3}),
+    Field::Table("output", {
+        Field::String("file").default_value("trajectory.xyz"),
+        Field::Int("every").min(1).default_value(100)}),
+    Field::Table("moves", {
+        Field::String("kind").allowed_values({"translate", "rotate"}),
+        Field::Float("amplitude").greater_than(0.0).default_value(0.1)})
+        .array()
+        .min_elements(1),
+    Field::Map("presets", Schema{
+        Field::String("kind").allowed_values({"translate", "rotate"}),
+        Field::Float("amplitude").greater_than(0.0).default_value(0.1)}),
+    Field::String("initial_state_file").optional()};
+
+schema.add_validator([](const TableValue& values, std::string_view path) {
+    const auto steps = get_single<std::int64_t>(values.at("steps"), path);
+    const auto& output = values.at("output").get<TableValue>();
+    const auto every = get_single<std::int64_t>(output.at("every"), path);
+    if (every > steps)
+        throw Error("output.every must not exceed steps at '" + std::string{path} + "'");
+});
+
+const Config config(file_to_raw_parameters("input.toml"), schema, "input.toml");
+const auto box = config.get_tensor<double, 2>("box");
+const auto output = config.get_table("output");
+std::cout << "Using " << config.get_single<std::int64_t>("steps")
+          << " steps and output interval "
+          << output.get_single<std::int64_t>("every") << " with a "
+          << box.shape()[0] << "x" << box.shape()[1] << " box\n";
+```
+
+The matching TOML can contain arrays of tables and named map entries:
+
+```toml
+config_version = 1
+steps = 1000
+seed = 42
+box = [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]]
+
+[output]
+every = 100
+
+[[moves]]
+kind = "translate"
+amplitude = 0.1
+
+[presets.gentle]
+kind = "translate"
+amplitude = 0.01
+```
+
+The omitted temperature and output filename receive defaults, while the
+optional `initial_state_file` is simply absent. The tensor accessor provides
+shape-aware indexing; structured arrays and maps can be read into domain types
+with `get_array<T>()` and `get_map<T>()`.
+
 ## Use your own settings type
 
 Keep configuration handling at the boundary of your numerical code. A settings
