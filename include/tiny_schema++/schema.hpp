@@ -157,6 +157,22 @@ struct ArrayType
 {
     std::shared_ptr<Type> element_type;
     std::optional<std::size_t> exact_elements = std::nullopt;
+    bool rectangular = false;
+};
+
+/** @brief An exact or dynamic tensor dimension. */
+struct Extent
+{
+    struct DynamicTag
+    {
+    };
+
+    inline static constexpr DynamicTag Dynamic{};
+
+    std::optional<std::size_t> size;
+
+    constexpr Extent(std::size_t extent) : size(extent) {}
+    constexpr Extent(DynamicTag) : size(std::nullopt) {}
 };
 
 // We have to forward declare `Schema` here, because
@@ -205,9 +221,13 @@ struct Type
         return Type{SingleType{kind}};
     }
 
-    static Type array(Type element, std::optional<std::size_t> exact_elements = std::nullopt)
+    static Type array(Type element,
+                      std::optional<std::size_t> exact_elements = std::nullopt,
+                      bool rectangular = false)
     {
-        return Type{ArrayType{std::make_shared<Type>(std::move(element)), exact_elements}};
+        return Type{ArrayType{std::make_shared<Type>(std::move(element)),
+                              exact_elements,
+                              rectangular}};
     }
 
     static Type table(const Schema& schema)
@@ -621,30 +641,63 @@ struct Field
         return *this;
     }
 
-    Field& array(std::optional<std::size_t> exact_elements = std::nullopt)
+    Field& array(std::optional<std::size_t> exact_elements = std::nullopt,
+                 bool rectangular = false)
     {
-        m_type = Type::array(m_type, exact_elements);
+        m_type = Type::array(m_type, exact_elements, rectangular);
         return *this;
     }
 
-    /** @brief Describe a nested scalar array with exact extents at every dimension. */
+    /** @brief Convert a scalar field into a rectangular tensor field. */
+    Field& tensor(std::initializer_list<Extent> extents)
+    {
+        return tensor(std::vector<Extent>{extents});
+    }
+
+    Field& tensor(const std::vector<std::size_t>& extents)
+    {
+        std::vector<Extent> tensor_extents;
+        tensor_extents.reserve(extents.size());
+        for (const auto extent : extents) tensor_extents.emplace_back(extent);
+        return tensor(tensor_extents);
+    }
+
+    Field& tensor(const std::vector<Extent>& extents)
+    {
+        if (extents.empty()) throw Error("A tensor field needs at least one extent");
+        if (!m_type.holds<SingleType>())
+            throw Error("The fluent `tensor` modifier can only be used on a scalar field");
+
+        std::vector<Extent> reversed(extents);
+        std::reverse(reversed.begin(), reversed.end());
+        for (const auto& extent : reversed) array(extent.size, true);
+        return *this;
+    }
+
+    /** @brief Describe a rectangular nested scalar array with exact or dynamic extents. */
     static Field Tensor(const std::string& name,
-                        std::initializer_list<std::size_t> extents,
+                        std::initializer_list<Extent> extents,
                         const SingleParameterKind& kind = FloatKind{})
     {
-        return Tensor(name, std::vector<std::size_t>{extents}, kind);
+        return Tensor(name, std::vector<Extent>{extents}, kind);
     }
 
     static Field Tensor(const std::string& name,
                         const std::vector<std::size_t>& extents,
                         const SingleParameterKind& kind = FloatKind{})
     {
-        if (extents.empty()) throw Error("A tensor field needs at least one extent");
+        std::vector<Extent> tensor_extents;
+        tensor_extents.reserve(extents.size());
+        for (const auto extent : extents) tensor_extents.emplace_back(extent);
+        return Tensor(name, tensor_extents, kind);
+    }
 
+    static Field Tensor(const std::string& name,
+                        const std::vector<Extent>& extents,
+                        const SingleParameterKind& kind = FloatKind{})
+    {
         Field field = Field::Single(name, kind);
-        std::vector<std::size_t> reversed(extents);
-        std::reverse(reversed.begin(), reversed.end());
-        for (const auto extent : reversed) field.array(extent);
+        field.tensor(extents);
         return field;
     }
 
@@ -879,6 +932,108 @@ std::vector<T> get_flat_array(const Value& value, std::string_view name)
     return output;
 }
 
+/** @brief Owning, row-major access to a rectangular nested scalar array. */
+template <typename T, std::size_t Rank>
+class Tensor
+{
+    static_assert(Rank > 0, "A tensor must have at least one dimension");
+
+public:
+    using shape_type = std::array<std::size_t, Rank>;
+
+    Tensor(shape_type shape, std::vector<T> values)
+        : shape_(std::move(shape)), values_(std::move(values))
+    {
+    }
+
+    const shape_type& shape() const { return shape_; }
+
+    const std::vector<T>& data() const { return values_; }
+
+    template <typename... Indices>
+        requires(sizeof...(Indices) == Rank &&
+                 (std::is_integral_v<std::remove_cvref_t<Indices>> && ...))
+    T operator()(Indices... indices) const
+    {
+        const std::array<std::size_t, Rank> coordinates{checked_index(indices)...};
+        std::size_t offset = 0;
+        for (std::size_t dimension = 0; dimension < Rank; ++dimension)
+        {
+            if (coordinates[dimension] >= shape_[dimension])
+                throw Error("Tensor index is out of bounds");
+            offset = offset * shape_[dimension] + coordinates[dimension];
+        }
+        return values_.at(offset);
+    }
+
+private:
+    template <typename Index>
+    static std::size_t checked_index(Index index)
+    {
+        if constexpr (std::is_signed_v<Index>)
+        {
+            if (index < 0) throw Error("Tensor indices cannot be negative");
+        }
+        return static_cast<std::size_t>(index);
+    }
+
+    shape_type shape_;
+    std::vector<T> values_;
+};
+
+/** @brief Read a rectangular nested scalar array as an owning row-major tensor. */
+template <typename T, std::size_t Rank>
+Tensor<T, Rank> get_tensor(const Value& value, std::string_view name)
+{
+    static_assert(Rank > 0, "A tensor must have at least one dimension");
+
+    using shape_type = typename Tensor<T, Rank>::shape_type;
+    std::array<std::optional<std::size_t>, Rank> dimensions{};
+    std::vector<T> data;
+
+    auto visit = [&](const Value& current,
+                     std::size_t depth,
+                     const std::string& path,
+                     auto&& self) -> void {
+        if (depth == Rank)
+        {
+            if (current.holds<ArrayValue>())
+                throw Error("Expected a scalar at '" + path + "'");
+            data.push_back(get_single<T>(current, path));
+            return;
+        }
+
+        if (!current.holds<ArrayValue>())
+        {
+            throw Error("Expected an array at '" + path + "' while reading a " +
+                        std::to_string(Rank) + "D tensor");
+        }
+
+        const auto& entries = current.get<ArrayValue>();
+        if (!dimensions[depth].has_value())
+            dimensions[depth] = entries.size();
+        else if (*dimensions[depth] != entries.size())
+            throw Error("Tensor dimension " + std::to_string(depth) + " at '" + path +
+                        "' is not rectangular");
+
+        for (std::size_t index = 0; index < entries.size(); ++index)
+        {
+            self(entries[index],
+                 depth + 1,
+                 path + "[" + std::to_string(index) + "]",
+                 self);
+        }
+    };
+
+    visit(value, 0, std::string{name}, visit);
+
+    shape_type shape{};
+    for (std::size_t dimension = 0; dimension < Rank; ++dimension)
+        shape[dimension] = dimensions[dimension].value_or(0);
+
+    return Tensor<T, Rank>{shape, std::move(data)};
+}
+
 inline void validate_single_against_kind(const SingleParameterKind& expected,
                                          const Scalar&  scalar,
                                          std::string_view           path)
@@ -926,6 +1081,24 @@ inline void validate_value_against_type(const Type&     parameter_type,
                 throw Error("Validation error for '" + std::string{path} +
                             "': expected " + std::to_string(t.exact_elements.value()) +
                             " elements, got " + std::to_string(arr.size()));
+            }
+
+            if (t.rectangular && t.element_type->template holds<ArrayType>())
+            {
+                std::optional<std::size_t> expected_nested_elements;
+                for (std::size_t i = 0; i < arr.size(); ++i)
+                {
+                    if (!arr[i].holds<ArrayValue>()) continue;
+
+                    const auto nested_elements = arr[i].get<ArrayValue>().size();
+                    if (!expected_nested_elements.has_value())
+                        expected_nested_elements = nested_elements;
+                    else if (*expected_nested_elements != nested_elements)
+                    {
+                        throw Error("Validation error for '" + std::string{path} +
+                                    "': nested arrays are not rectangular");
+                    }
+                }
             }
 
             for (std::size_t i = 0; i < arr.size(); ++i)
@@ -1994,6 +2167,12 @@ struct Config
     std::vector<T> get_flat_array(std::string_view name) const
     {
         return tiny_schema::get_flat_array<T>(at(name), name);
+    }
+
+    template <typename T, std::size_t Rank>
+    Tensor<T, Rank> get_tensor(std::string_view name) const
+    {
+        return tiny_schema::get_tensor<T, Rank>(at(name), name);
     }
 
     template <typename T>

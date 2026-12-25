@@ -192,27 +192,29 @@ value; it does not introduce another TOML key.
 
 ### Nested arrays and tensors
 
-Call `.array()` once for each nesting level:
+Use the fluent `.tensor()` modifier when the value is rectangular numerical data:
 
 ```cpp
 const Schema schema{
-    Field::Float("matrix").array().array()};
+    Field::Float("matrix").tensor({Extent::Dynamic, Extent::Dynamic})};
 ```
 
 ```toml
 matrix = [[1.0, 2.0], [3.0, 4.0]]
 ```
 
-Read the rows with:
+Read it with shape-aware indexing:
 
 ```cpp
-const auto matrix = get_nested_array<double>(config.at("matrix"), "matrix");
+const auto matrix = config.get_tensor<double, 2>("matrix");
+const auto value = matrix(1, 0);  // 3.0
+const auto rows = matrix.shape()[0];
 ```
 
-For exactly two rows of two values, replace the field with
-`Field::Tensor("matrix", {2, 2})`. Use `config.get_flat_array<double>("matrix")`
-when your numerical code wants row-major storage. A third `.array()` or tensor
-extent describes a third dimension.
+`Extent::Dynamic` accepts any length in that dimension; numeric extents enforce
+exact lengths. Both forms require rectangular data. `matrix.data()` returns the
+underlying row-major `std::vector<double>`. Add another tensor extent and use
+`get_tensor<double, 3>()` for a 3D array, for example `tensor(1, 0, 2)`.
 
 Arrays and maps can also contain structured settings types. See the
 [domain-type examples](docs/reference.md#domain-types) and

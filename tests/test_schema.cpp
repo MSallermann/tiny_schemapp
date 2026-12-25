@@ -458,6 +458,37 @@ TEST_CASE("Value helpers construct tables and nested scalar arrays")
         get_nested_array<int>(make_array(std::vector<int>{0, 1}), "exponents"), Error);
 }
 
+TEST_CASE("Config provides rectangular tensor access")
+{
+    const Schema schema{Field::Int("grid").tensor({Extent::Dynamic, 2, 2})};
+    const auto raw = make_table({
+        {"grid", std::vector<std::vector<std::vector<int>>>{{{1, 2}, {3, 4}},
+                                                              {{5, 6}, {7, 8}},
+                                                              {{9, 10}, {11, 12}}}}});
+    const Config config(raw, schema);
+
+    const auto grid = config.get_tensor<int, 3>("grid");
+    CHECK(grid.shape() == std::array<std::size_t, 3>{3, 2, 2});
+    CHECK(grid(0, 0, 0) == 1);
+    CHECK(grid(1, 0, 1) == 6);
+    CHECK(grid(2, 1, 1) == 12);
+    CHECK(grid.data() == std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
+    CHECK_THROWS_AS(grid(3, 0, 0), Error);
+    CHECK_THROWS_AS(grid(-1, 0, 0), Error);
+    CHECK_THROWS_AS((config.get_tensor<int, 2>("grid")), Error);
+
+    const auto jagged_raw = make_table({
+        {"grid", std::vector<std::vector<std::vector<int>>>{{{1, 2}}, {{3}}}}});
+    CHECK_THROWS_AS(Config(jagged_raw, schema), Error);
+
+    const auto mixed_raw = make_table({
+        {"grid", make_array(std::vector<Value>{Value{Scalar{std::int64_t{1}}},
+                                                 Value{Scalar{std::int64_t{2}}},
+                                                 Value{Scalar{std::string{"bla"}}}})}});
+    const Schema vector_schema{Field::Tensor("grid", {Extent::Dynamic}, IntKind{})};
+    CHECK_THROWS_AS(Config(mixed_raw, vector_schema), Error);
+}
+
 TEST_CASE("Value helpers serialize objects and configs inside arrays and maps")
 {
     const Schema child_schema{Field::Int("count").default_value(5)};

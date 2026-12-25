@@ -97,7 +97,8 @@ names. A table normally rejects keys that are not declared in its schema.
 | `Field::Array("entries", child_schema)` | An ordered array of tables. |
 | `Field::Map("presets", child_schema)` | Arbitrary names, each mapping to a table with the same schema. |
 | `Field::Float("matrix").array().array()` | Nested scalar arrays. |
-| `Field::Tensor("box", {3, 3})` | Nested scalar arrays with exact extents. |
+| `Field::Tensor("box", {3, 3})` | Rectangular nested scalar arrays with exact extents. |
+| `Field::Tensor("matrix", {Extent::Dynamic, 3})` | Rectangular nested scalar arrays with one dynamic extent. |
 
 `Field::Single(name, kind)` is the general scalar constructor. The available
 kinds are `FloatKind{}`, `IntKind{}`, `BoolKind{}`, and `StringKind{}`.
@@ -170,25 +171,42 @@ value; see the [simulation example](../examples/simulation_settings.hpp).
 
 ## Nested arrays and tensors
 
-Call `.array()` once per nesting level. This example constructs and reads an
-array of float rows without a parser:
+`Field::Tensor` describes rectangular nested scalar arrays. Numeric extents are
+exact; `Extent::Dynamic` accepts any length in that dimension. This example
+constructs and reads a 3D array without a parser:
 
 ```cpp
-const Schema schema{Field::Float("matrix").array().array()};
+const Schema schema{
+    Field::Tensor("grid", {Extent::Dynamic, 2, 2}, IntKind{})};
 const auto raw = make_table({
-    {"matrix", std::vector<std::vector<double>>{{1.0, 2.0}, {3.0, 4.0}}}});
+    {"grid", std::vector<std::vector<std::vector<int>>>{
+        {{1, 2}, {3, 4}}, {{5, 6}, {7, 8}}}}});
 const Config config(raw, schema);
-const auto rows = get_nested_array<double>(config.at("matrix"), "matrix");
+const auto grid = config.get_tensor<int, 3>("grid");
+const auto value = grid(1, 0, 1);  // 6
 ```
 
-`get_nested_array<T>` reads two array levels into `std::vector<std::vector<T>>`.
-It does not itself enforce equal row lengths. `get_flat_array<T>(value, path)`
-and `config.get_flat_array<T>(name)` flatten scalar leaves in row-major order.
+The same declaration can use the fluent form, which takes its scalar kind from
+the field constructor:
 
-`Field::Tensor("matrix", {2, 2})` enforces exact extents at every dimension and
-defaults to float elements. Pass a third argument to choose another scalar kind,
-for example `Field::Tensor("indices", {2, 3}, IntKind{})`. A third extent adds
-a third array level. The extent list must be nonempty.
+```cpp
+Field::Int("grid").tensor({Extent::Dynamic, 2, 2});
+```
+
+`Tensor<T, Rank>` owns the converted values. Use `shape()` for the dimensions,
+`operator()` for checked multidimensional indexing, and `data()` for the flat
+row-major `std::vector<T>`. The schema rejects jagged arrays and scalar values
+of the wrong kind, such as a string inside an integer tensor.
+
+For exactly two rows of two values, use `Field::Tensor("matrix", {2, 2})`;
+it defaults to float elements. Pass a third argument to choose another scalar
+kind, for example `Field::Tensor("indices", {2, 3}, IntKind{})`. A third extent
+adds a third array level. The extent list must be nonempty.
+
+The older low-level helpers remain available: `get_nested_array<T>` reads two
+array levels into nested vectors, while `get_flat_array<T>` flattens scalar
+leaves in row-major order. Prefer `get_tensor<T, Rank>` when the data has a
+known rank and should be accessed as a tensor.
 
 ## Constrained array and map entries
 
@@ -291,10 +309,12 @@ These methods are called on a `Config`:
 | `get_array<T>(name)` | A `std::vector<T>`, preserving element order. |
 | `get_map<T>(name)` | A `std::unordered_map<std::string, T>`. |
 | `get_flat_array<T>(name)` | A flattened `std::vector<T>` of scalar leaves in row-major order. |
+| `get_tensor<T, Rank>(name)` | A rectangular `Tensor<T, Rank>` with `shape()`, `data()`, and checked `operator()`. |
 
 The free functions `get_single<T>(value, path)`, `get_array<T>(value, path)`,
-`get_nested_array<T>(value, path)`, and `get_flat_array<T>(value, path)` read raw
-`Value` objects with type/range checks. They do not apply a schema or its defaults.
+`get_nested_array<T>(value, path)`, `get_flat_array<T>(value, path)`, and
+`get_tensor<T, Rank>(value, path)` read raw `Value` objects with type/range
+checks. They do not apply a schema or its defaults.
 Use `std::string`, not `const char*`, when reading strings.
 
 ## Domain types
