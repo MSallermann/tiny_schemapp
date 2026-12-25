@@ -65,7 +65,7 @@ TEST_CASE("Schema normalizes defaults and nested values")
 TEST_CASE("Schema constructs arrays and maps of structured values")
 {
     const Schema schema{
-        Field::Array("entries", Entry::schema()),
+        Field::Table("entries", Entry::schema()).array(),
         Field::Map("named", Entry::schema())};
     const TableValue raw{
         {"entries",
@@ -418,7 +418,7 @@ TEST_CASE("Tagged tables select payload schemas and insert defaults")
         "surface", "kind",
         std::unordered_map<std::string, Schema>{
             {"none", Schema{}},
-            {"constant", Schema{Field::Tensor("value", {2, 2})}},
+            {"constant", Schema{Field::Float("value").tensor({2, 2})}},
             {"polynomial", Schema{Field::Float("coefficient").default_value(1.0)}}})};
 
     const auto raw = make_table({
@@ -454,6 +454,9 @@ TEST_CASE("Value helpers construct tables and nested scalar arrays")
         make_array(std::vector<std::vector<int>>{{0, 1, 2}, {3, 4, 5}});
     CHECK(get_nested_array<int>(matrix, "exponents") ==
           std::vector<std::vector<int>>{{0, 1, 2}, {3, 4, 5}});
+    const auto tensor = get_tensor<int, 2>(matrix, "exponents");
+    CHECK(tensor.shape() == std::array<std::size_t, 2>{2, 3});
+    CHECK(tensor(1, 2) == 5);
     CHECK_THROWS_AS(
         get_nested_array<int>(make_array(std::vector<int>{0, 1}), "exponents"), Error);
 }
@@ -485,7 +488,7 @@ TEST_CASE("Config provides rectangular tensor access")
         {"grid", make_array(std::vector<Value>{Value{Scalar{std::int64_t{1}}},
                                                  Value{Scalar{std::int64_t{2}}},
                                                  Value{Scalar{std::string{"bla"}}}})}});
-    const Schema vector_schema{Field::Tensor("grid", {Extent::Dynamic}, IntKind{})};
+    const Schema vector_schema{Field::Int("grid").tensor({Extent::Dynamic})};
     CHECK_THROWS_AS(Config(mixed_raw, vector_schema), Error);
 }
 
@@ -508,8 +511,8 @@ TEST_CASE("Value helpers serialize objects and configs inside arrays and maps")
     const Config config(raw, Schema{
         Field::Table("entry", Entry::schema()),
         Field::Table("child", child_schema),
-        Field::Array("entries", Entry::schema()),
-        Field::Array("fixed", Entry::schema()),
+        Field::Table("entries", Entry::schema()).array(),
+        Field::Table("fixed", Entry::schema()).array(),
         Field::Map("ordered", Entry::schema()),
         Field::Map("named", Entry::schema())});
 

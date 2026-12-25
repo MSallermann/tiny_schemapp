@@ -86,9 +86,9 @@ struct SimulationSettings
             Field::Int("steps").min(1),
             Field::Int("seed").min(0),
             Field::Float("temperature").greater_than(0.0).default_value(300.0),
-            Field::Tensor("box", {3, 3}),
+            Field::Float("box").tensor({3, 3}),
             Field::Table("output", OutputSettings::schema()),
-            Field::Array("moves", MoveSettings::schema()).min_elements(1),
+            Field::Table("moves", MoveSettings::schema()).array().min_elements(1),
             Field::Map("presets", MoveSettings::schema()),
             Field::String("initial_state_file").optional()};
         result.add_validator([](const TableValue& values, std::string_view path) {

@@ -40,7 +40,7 @@ struct SerializableGroup
     Config to_config() const
     {
         return {make_table({{"entries", entries}, {"named", named}}),
-                Schema{Field::Array("entries", SerializableEntry::schema()),
+                Schema{Field::Table("entries", SerializableEntry::schema()).array(),
                        Field::Map("named", SerializableEntry::schema())}};
     }
 };
@@ -191,7 +191,7 @@ TEST_CASE("Validated TOML output includes defaults throughout nested containers"
         Field::Bool("enabled").default_value(true),
         Field::String("labels").array().default_empty(),
         Field::Table("child", child_schema),
-        Field::Array("entries", child_schema),
+        Field::Table("entries", child_schema).array(),
         Field::Map("named", child_schema)};
     const auto raw = toml_to_raw_parameters(toml::parse(R"(
 child = {}

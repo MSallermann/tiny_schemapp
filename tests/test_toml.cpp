@@ -36,7 +36,7 @@ Schema example_schema()
             "child", {Field::Int("count"),
                       Field::String("label").default_value(
                           Scalar{std::string{"default"}})}),
-        Field::Array("entries", Item::schema()),
+        Field::Table("entries", Item::schema()).array(),
         Field::Map("named", Item::schema())};
 }
 }  // namespace
@@ -78,8 +78,10 @@ matrix = [[1, 2], [3, 4]]
     CHECK(p.get_single<int>("integer") == 42);
     CHECK(p.get_single<double>("float") == doctest::Approx(42.0));
     CHECK(p.get_single<std::string>("text") == "hello");
-    const auto& row = p.at("matrix").get<ArrayValue>().at(1);
-    CHECK(get_array<int>(row, "matrix[1]") == std::vector<int>{3, 4});
+    const auto matrix = p.get_tensor<int, 2>("matrix");
+    CHECK(matrix.shape() == std::array<std::size_t, 2>{2, 2});
+    CHECK(matrix(1, 0) == 3);
+    CHECK(matrix(1, 1) == 4);
     CHECK_THROWS_AS(p.get_single<double>("integer"), Error);
 }
 

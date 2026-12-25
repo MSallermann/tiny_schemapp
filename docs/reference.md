@@ -94,11 +94,11 @@ names. A table normally rejects keys that are not declared in its schema.
 | `Field::Float("temperature")` | One scalar. |
 | `Field::Table("output", child_schema)` | A fixed group of named fields. |
 | `Field::String("labels").array()` | An ordered array of scalar values. |
-| `Field::Array("entries", child_schema)` | An ordered array of tables. |
+| `Field::Table("entries", child_schema).array()` | An ordered array of tables. |
 | `Field::Map("presets", child_schema)` | Arbitrary names, each mapping to a table with the same schema. |
 | `Field::Float("matrix").array().array()` | Nested scalar arrays. |
-| `Field::Tensor("box", {3, 3})` | Rectangular nested scalar arrays with exact extents. |
-| `Field::Tensor("matrix", {Extent::Dynamic, 3})` | Rectangular nested scalar arrays with one dynamic extent. |
+| `Field::Float("box").tensor({3, 3})` | Rectangular nested scalar arrays with exact extents. |
+| `Field::Float("matrix").tensor({Extent::Dynamic, 3})` | Rectangular nested scalar arrays with one dynamic extent. |
 
 `Field::Single(name, kind)` is the general scalar constructor. The available
 kinds are `FloatKind{}`, `IntKind{}`, `BoolKind{}`, and `StringKind{}`.
@@ -171,13 +171,13 @@ value; see the [simulation example](../examples/simulation_settings.hpp).
 
 ## Nested arrays and tensors
 
-`Field::Tensor` describes rectangular nested scalar arrays. Numeric extents are
-exact; `Extent::Dynamic` accepts any length in that dimension. This example
-constructs and reads a 3D array without a parser:
+The fluent `.tensor()` modifier describes rectangular nested scalar arrays.
+Numeric extents are exact; `Extent::Dynamic` accepts any length in that
+dimension. This example constructs and reads a 3D array without a parser:
 
 ```cpp
 const Schema schema{
-    Field::Tensor("grid", {Extent::Dynamic, 2, 2}, IntKind{})};
+    Field::Int("grid").tensor({Extent::Dynamic, 2, 2})};
 const auto raw = make_table({
     {"grid", std::vector<std::vector<std::vector<int>>>{
         {{1, 2}, {3, 4}}, {{5, 6}, {7, 8}}}}});
@@ -198,10 +198,11 @@ Field::Int("grid").tensor({Extent::Dynamic, 2, 2});
 row-major `std::vector<T>`. The schema rejects jagged arrays and scalar values
 of the wrong kind, such as a string inside an integer tensor.
 
-For exactly two rows of two values, use `Field::Tensor("matrix", {2, 2})`;
-it defaults to float elements. Pass a third argument to choose another scalar
-kind, for example `Field::Tensor("indices", {2, 3}, IntKind{})`. A third extent
-adds a third array level. The extent list must be nonempty.
+For exactly two rows of two values, use `Field::Float("matrix").tensor({2, 2})`.
+Use `Field::Int("indices").tensor({2, 3})` for integer elements. The static
+`Field::Tensor` factory remains available when the scalar kind is supplied as a
+separate argument. A third extent adds a third array level. The extent list
+must be nonempty.
 
 The older low-level helpers remain available: `get_nested_array<T>` reads two
 array levels into nested vectors, while `get_flat_array<T>` flattens scalar
@@ -356,7 +357,7 @@ construction. For example:
 ```cpp
 const Schema schema{
     Field::Table("entry", Entry::schema()),
-    Field::Array("entries", Entry::schema()),
+    Field::Table("entries", Entry::schema()).array(),
     Field::Map("presets", Entry::schema())};
 const Config config(make_table({
     {"entry", Entry{1}},
