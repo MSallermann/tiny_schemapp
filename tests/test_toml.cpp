@@ -30,16 +30,13 @@ struct Item
 
 Schema example_schema()
 {
-    return {
-        Field::Float("temperature").min(0.0),
-        Field::Bool("enabled"),
-        Field::Int("indices").array().min_elements(1),
-        Field::Table(
-            "child", {Field::Int("count"),
-                      Field::String("label").default_value(
-                          Scalar{std::string{"default"}})}),
-        Field::Table("entries", Item::schema()).array(),
-        Field::Map("named", Item::schema())};
+    return {Field::Float("temperature").min(0.0),
+            Field::Bool("enabled"),
+            Field::Int("indices").array().min_elements(1),
+            Field::Table("child", {Field::Int("count"), Field::String("label").default_value(
+                                                            Scalar{std::string{"default"}})}),
+            Field::Table("entries", Item::schema()).array(),
+            Field::Map("named", Item::schema())};
 }
 }  // namespace
 
@@ -70,11 +67,8 @@ float = 42.0
 text = "hello"
 matrix = [[1, 2], [3, 4]]
 )"));
-    const Schema schema{
-        Field::Int("integer"),
-        Field::Float("float"),
-        Field::String("text"),
-        Field::Int("matrix").array().array()};
+    const Schema schema{Field::Int("integer"), Field::Float("float"), Field::String("text"),
+                        Field::Int("matrix").array().array()};
     const Config p(raw, schema);
 
     CHECK(p.get_single<int>("integer") == 42);
@@ -89,54 +83,48 @@ matrix = [[1, 2], [3, 4]]
 
 TEST_CASE("TOML loading reports parse and unsupported-type errors")
 {
-    CHECK_THROWS_AS(schema_toml::from_file(
-                        std::string{TINY_SCHEMA_TEST_INPUT_DIR} + "/missing.toml"),
-                    Error);
+    CHECK_THROWS_AS(
+        schema_toml::from_file(std::string{TINY_SCHEMA_TEST_INPUT_DIR} + "/missing.toml"), Error);
     CHECK_THROWS_AS((void)::toml::parse("value = ["), ::toml::parse_error);
-    CHECK_THROWS_AS(schema_toml::to_raw_parameters(::toml::parse("date = 2026-12-22")),
-                    Error);
+    CHECK_THROWS_AS(schema_toml::to_raw_parameters(::toml::parse("date = 2026-12-22")), Error);
 }
 
 TEST_CASE("TOML integers preserve supported boundaries and reject overflow")
 {
     for (int value : {std::numeric_limits<int>::min(), -1, 0, std::numeric_limits<int>::max()})
     {
-        const auto raw = schema_toml::to_raw_parameters(
-            ::toml::parse("value = " + std::to_string(value)));
+        const auto raw =
+            schema_toml::to_raw_parameters(::toml::parse("value = " + std::to_string(value)));
         CHECK(get_single<int>(raw.at("value"), "value") == value);
     }
 
-    for (const std::int64_t value : {INT64_C(5000000000), INT64_C(-5000000000),
-                                     std::numeric_limits<std::int64_t>::max(),
-                                     std::numeric_limits<std::int64_t>::min()})
+    for (const std::int64_t value :
+         {INT64_C(5000000000), INT64_C(-5000000000), std::numeric_limits<std::int64_t>::max(),
+          std::numeric_limits<std::int64_t>::min()})
     {
         CAPTURE(value);
         const auto text = std::to_string(value);
         const auto raw = schema_toml::to_raw_parameters(::toml::parse(
             "value = " + text + "\nvalues = [1, " + text + "]\n[child]\nvalue = " + text));
-        const Config config(raw, {
-            Field::Int("value"), Field::Int("values").array(),
-            Field::Table("child", {Field::Int("value")})});
+        const Config config(raw, {Field::Int("value"), Field::Int("values").array(),
+                                  Field::Table("child", {Field::Int("value")})});
         CHECK(config.get_single<std::int64_t>("value") == value);
         CHECK(config.get_array<std::int64_t>("values") == std::vector<std::int64_t>{1, value});
         CHECK(config.get_table("child").get_single<std::int64_t>("value") == value);
         CHECK_THROWS_AS(config.get_single<std::int32_t>("value"), Error);
     }
 
-    CHECK_THROWS_AS((void)::toml::parse("value = 9223372036854775808"),
-                    ::toml::parse_error);
-    CHECK_THROWS_AS((void)::toml::parse("value = -9223372036854775809"),
-                    ::toml::parse_error);
+    CHECK_THROWS_AS((void)::toml::parse("value = 9223372036854775808"), ::toml::parse_error);
+    CHECK_THROWS_AS((void)::toml::parse("value = -9223372036854775809"), ::toml::parse_error);
 }
 
 TEST_CASE("TOML non-finite map entries fail schema validation")
 {
-    const Schema schema{
-        Field::Map("weights", Type::single(FloatKind{}))};
+    const Schema schema{Field::Map("weights", Type::single(FloatKind{}))};
     for (const auto* value : {"nan", "inf", "-inf"})
     {
-        const auto raw = schema_toml::to_raw_parameters(
-            ::toml::parse(std::string{"[weights]\nbad = "} + value));
+        const auto raw =
+            schema_toml::to_raw_parameters(::toml::parse(std::string{"[weights]\nbad = "} + value));
         CHECK_THROWS_AS(Config(raw, schema), std::runtime_error);
     }
 }

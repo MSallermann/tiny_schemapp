@@ -28,69 +28,11 @@ The target supplies C++20, the headers, and the toml++ dependency. CMake reuses
 an available toml++ target or package, otherwise downloads it. See
 [build details](docs/reference.md#build-and-tests) for offline builds and other layouts.
 
-### Load, validate, and save
+#### Single header
 
-Create `input.toml`:
+There is also a generated single header version of the library, including the TOML parsing and serialization, under `single_include/tiny_schema.hpp`.
 
-```toml
-steps = 1000
-# temperature is omitted; the schema supplies its default.
-```
-
-Create `main.cpp`:
-
-```cpp
-#include <tiny_schema++/tiny_schema.hpp>
-
-#include <cstdint>
-#include <iostream>
-
-using namespace tiny_schema;
-
-int main()
-{
-    try
-    {
-        const Schema schema{
-            Field::Int("steps").min(1),
-            Field::Float("temperature").greater_than(0.0).default_value(300.0)};
-
-        const Config config(tiny_schema::toml::from_file("input.toml"), schema, "input.toml");
-        const auto steps = config.get_single<std::int64_t>("steps");
-        const auto temperature = config.get_single<double>("temperature");
-
-        std::cout << steps << " steps at " << temperature << " K\n";
-        tiny_schema::toml::write_file(config, "effective.toml");
-    }
-    catch (const std::exception& error)
-    {
-        std::cerr << format_error(error) << '\n';
-        return 1;
-    }
-}
-```
-
-Build and run from your project directory:
-
-```sh
-cmake -S . -B build
-cmake --build build
-./build/simulation
-```
-
-`Config` rejects missing required fields, unknown keys, incorrect types, and
-constraint violations. Once constructed, it contains the checked values,
-including defaults. The program writes `effective.toml`:
-
-```toml
-steps = 1000
-temperature = 300.0
-```
-
-Saving this effective configuration records the default you actually used,
-even if that default changes in a later version of your code.
-
-### A more representative schema
+### An example schema
 
 For a numerical code, the schema can describe the whole input contract in one
 place:

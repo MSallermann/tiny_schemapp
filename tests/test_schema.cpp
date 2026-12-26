@@ -40,17 +40,13 @@ struct Entry
 
 TEST_CASE("Schema normalizes defaults and nested values")
 {
-    const Schema child_schema{
-        Field::Int("count").min(1),
-        Field::String("label").default_value(Scalar{std::string{"x"}})};
-    const Schema schema{
-        Field::Float("temperature"),
-        Field::Int("indices").array().default_empty(),
-        Field::Table("child", child_schema)};
+    const Schema child_schema{Field::Int("count").min(1),
+                              Field::String("label").default_value(Scalar{std::string{"x"}})};
+    const Schema schema{Field::Float("temperature"), Field::Int("indices").array().default_empty(),
+                        Field::Table("child", child_schema)};
 
-    const TableValue raw{
-        {"temperature", scalar(300.0)},
-        {"child", TableValue{{"count", scalar(2)}}}};
+    const TableValue raw{{"temperature", scalar(300.0)},
+                         {"child", TableValue{{"count", scalar(2)}}}};
 
     const Config parameters(raw, schema, "simulation");
 
@@ -64,20 +60,16 @@ TEST_CASE("Schema normalizes defaults and nested values")
 
 TEST_CASE("Schema constructs arrays and maps of structured values")
 {
-    const Schema schema{
-        Field::Table("entries", Entry::schema()).array(),
-        Field::Map("named", Entry::schema())};
+    const Schema schema{Field::Table("entries", Entry::schema()).array(),
+                        Field::Map("named", Entry::schema())};
     const TableValue raw{
-        {"entries",
-         ArrayValue{TableValue{{"value", scalar(2)}},
-                           TableValue{{"value", scalar(3)}}}},
-        {"named",
-         TableValue{{"first", TableValue{{"value", scalar(4)}}},
-                           {"second", TableValue{{"value", scalar(5)}}}}}};
+        {"entries", ArrayValue{TableValue{{"value", scalar(2)}}, TableValue{{"value", scalar(3)}}}},
+        {"named", TableValue{{"first", TableValue{{"value", scalar(4)}}},
+                             {"second", TableValue{{"value", scalar(5)}}}}}};
 
     const Config parameters(raw, schema);
     const auto entries = parameters.get_array<Entry>("entries");
-    const auto named   = parameters.get_map<Entry>("named");
+    const auto named = parameters.get_map<Entry>("named");
 
     REQUIRE(entries.size() == 2);
     CHECK(entries[0].value == 2);
@@ -91,9 +83,8 @@ TEST_CASE("Schema rejects missing, unknown, and incorrectly typed values")
     const Schema schema{Field::Int("count")};
 
     CHECK_THROWS_AS(Config({}, schema), std::runtime_error);
-    CHECK_THROWS_AS(
-        Config({{"count", scalar(1)}, {"extra", scalar(true)}}, schema),
-        std::runtime_error);
+    CHECK_THROWS_AS(Config({{"count", scalar(1)}, {"extra", scalar(true)}}, schema),
+                    std::runtime_error);
     CHECK_THROWS_AS(Config({{"count", scalar(1.0)}}, schema), std::runtime_error);
 }
 
@@ -148,14 +139,12 @@ TEST_CASE("Schema enforces scalar and array constraints")
 {
     const Schema schema{
         Field::Float("bounded").min(0.0).max(1.0),
-        Field::String("mode").allowed_values(
-            {Scalar{std::string{"a"}}, Scalar{std::string{"b"}}}),
+        Field::String("mode").allowed_values({Scalar{std::string{"a"}}, Scalar{std::string{"b"}}}),
         Field::Int("items").array().min_elements(2).max_elements(3)};
 
-    const auto valid = TableValue{
-        {"bounded", scalar(0.5)},
-        {"mode", scalar(std::string{"a"})},
-        {"items", ArrayValue{scalar(1), scalar(2)}}};
+    const auto valid = TableValue{{"bounded", scalar(0.5)},
+                                  {"mode", scalar(std::string{"a"})},
+                                  {"items", ArrayValue{scalar(1), scalar(2)}}};
     CHECK_NOTHROW(Config(valid, schema));
 
     auto below = valid;
@@ -175,20 +164,18 @@ TEST_CASE("Schema rejects non-finite floating-point values")
 {
     const Schema schema{Field::Float("value")};
 
-    for (const double value : {std::numeric_limits<double>::quiet_NaN(),
-                               std::numeric_limits<double>::infinity(),
-                               -std::numeric_limits<double>::infinity()})
+    for (const double value :
+         {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity(),
+          -std::numeric_limits<double>::infinity()})
     {
         CAPTURE(value);
-        CHECK_THROWS_AS(Config({{"value", scalar(value)}}, schema),
-                        std::runtime_error);
+        CHECK_THROWS_AS(Config({{"value", scalar(value)}}, schema), std::runtime_error);
     }
 }
 
 TEST_CASE("Schema rejects duplicate fields")
 {
-    const Schema schema{
-        Field::Int("duplicate"), Field::Int("duplicate")};
+    const Schema schema{Field::Int("duplicate"), Field::Int("duplicate")};
 
     CHECK_THROWS_AS(Config({}, schema, "root"), std::runtime_error);
 }
@@ -198,18 +185,16 @@ TEST_CASE("Schema rejects constraints that do not apply to the parameter type")
     const Schema child{Field::Int("value")};
 
     CHECK_THROWS_AS(Field::Table("table", child).min(0), Error);
-    CHECK_THROWS_AS(Field::Array("tables", child).allowed_values({}),
-                    Error);
+    CHECK_THROWS_AS(Field::Array("tables", child).allowed_values({}), Error);
     CHECK_THROWS_AS(Field::Int("scalar").min_elements(1), Error);
 }
 
 TEST_CASE("Optional fields may be absent and remain visible when supplied")
 {
     const Schema child{Field::Int("count")};
-    const Schema schema{
-        Field::Int("seed").optional(),
-        Field::Int("defaulted").optional().default_value(5),
-        Field::Table("child", child).optional()};
+    const Schema schema{Field::Int("seed").optional(),
+                        Field::Int("defaulted").optional().default_value(5),
+                        Field::Table("child", child).optional()};
 
     const Config absent({}, schema);
     CHECK_FALSE(absent.contains("seed"));
@@ -217,9 +202,8 @@ TEST_CASE("Optional fields may be absent and remain visible when supplied")
     CHECK(absent.get_single<int>("defaulted") == 5);
     CHECK_FALSE(absent.contains("child"));
 
-    const Config present(
-        { {"seed", scalar(7)}, {"child", TableValue{{"count", scalar(2)}}} },
-        schema);
+    const Config present({{"seed", scalar(7)}, {"child", TableValue{{"count", scalar(2)}}}},
+                         schema);
     CHECK(present.contains("seed"));
     CHECK(present.get_single<int>("seed") == 7);
     CHECK(present.get_table("child").get_single<int>("count") == 2);
@@ -227,26 +211,23 @@ TEST_CASE("Optional fields may be absent and remain visible when supplied")
 
 TEST_CASE("Schema validators run on normalized nested tables")
 {
-    Schema range{
-        Field::Int("start"),
-        Field::Int("end")};
-    range.add_validator([](const TableValue& values, std::string_view path) {
-        const auto start = get_single<int>(values.at("start"), std::string{path} + ".start");
-        const auto end   = get_single<int>(values.at("end"), std::string{path} + ".end");
-        if (start >= end)
-            throw Error("Expected start to be less than end at '" + std::string{path} + "'");
-    });
+    Schema range{Field::Int("start"), Field::Int("end")};
+    range.add_validator(
+        [](const TableValue& values, std::string_view path)
+        {
+            const auto start = get_single<int>(values.at("start"), std::string{path} + ".start");
+            const auto end = get_single<int>(values.at("end"), std::string{path} + ".end");
+            if (start >= end)
+                throw Error("Expected start to be less than end at '" + std::string{path} + "'");
+        });
 
     const Schema schema{Field::Table("range", range)};
-    CHECK_NOTHROW(Config({{"range", TableValue{{"start", scalar(1)}, {"end", scalar(2)}}}},
-                         schema,
-                         "root"));
+    CHECK_NOTHROW(
+        Config({{"range", TableValue{{"start", scalar(1)}, {"end", scalar(2)}}}}, schema, "root"));
 
     try
     {
-        Config({{"range", TableValue{{"start", scalar(2)}, {"end", scalar(1)}}}},
-               schema,
-               "root");
+        Config({{"range", TableValue{{"start", scalar(2)}, {"end", scalar(1)}}}}, schema, "root");
         FAIL("Expected the nested validator to reject the range");
     }
     catch (const Error& error)
@@ -258,23 +239,18 @@ TEST_CASE("Schema validators run on normalized nested tables")
 
 TEST_CASE("Unnamed fields constrain map values")
 {
-    const Schema schema{
-        Field::Map("weights", Field::Float(nullptr).min(0.0).max(1.0))};
+    const Schema schema{Field::Map("weights", Field::Float(nullptr).min(0.0).max(1.0))};
 
     CHECK_NOTHROW(Config(
-        {{"weights", TableValue{{"first", scalar(0.25)}, {"second", scalar(1.0)}}}},
-        schema));
-    CHECK_THROWS_AS(Config(
-                        {{"weights", TableValue{{"bad", scalar(-0.1)}}}}, schema),
-                    Error);
+        {{"weights", TableValue{{"first", scalar(0.25)}, {"second", scalar(1.0)}}}}, schema));
+    CHECK_THROWS_AS(Config({{"weights", TableValue{{"bad", scalar(-0.1)}}}}, schema), Error);
     CHECK_THROWS_AS(Field::Map("weights", Field::Float("value").min(0.0)), Error);
     CHECK_THROWS_AS(Config({}, Schema{Field::Float(nullptr)}), Error);
 
-    const Schema array_schema{
-        Field::Array("values", Field::Float(nullptr).min(0.0).max(1.0))};
+    const Schema array_schema{Field::Array("values", Field::Float(nullptr).min(0.0).max(1.0))};
     CHECK_NOTHROW(Config({{"values", ArrayValue{scalar(0.0), scalar(1.0)}}}, array_schema));
-    CHECK_THROWS_AS(
-        Config({{"values", ArrayValue{scalar(0.0), scalar(-0.1)}}}, array_schema), Error);
+    CHECK_THROWS_AS(Config({{"values", ArrayValue{scalar(0.0), scalar(-0.1)}}}, array_schema),
+                    Error);
     CHECK_THROWS_AS(Field::Array("values", Field::Float("value")), Error);
 }
 
@@ -285,8 +261,7 @@ TEST_CASE("Schema validation catches invalid constraints and defaults")
     CHECK_THROWS_AS(Config({}, Schema{Field::Int("items").array().min_elements(3).max_elements(2)}),
                     Error);
     CHECK_THROWS_AS(
-        Config({{"count", scalar(2)}}, Schema{Field::Int("count").min(1).default_value(0)}),
-        Error);
+        Config({{"count", scalar(2)}}, Schema{Field::Int("count").min(1).default_value(0)}), Error);
 }
 
 TEST_CASE("Copies of validated values do not share mutable containers")
@@ -309,8 +284,7 @@ TEST_CASE("Diagnostics list names and allowed values deterministically")
     try
     {
         Config({{"alpha", scalar(1)}, {"zeta", scalar(2)}, {"extra", scalar(true)}},
-               Schema{Field::Int("zeta"), Field::Int("alpha")},
-               "root");
+               Schema{Field::Int("zeta"), Field::Int("alpha")}, "root");
         FAIL("Expected the unknown field to be rejected");
     }
     catch (const Error& error)
@@ -327,16 +301,14 @@ TEST_CASE("Diagnostics list names and allowed values deterministically")
     }
     catch (const Error& error)
     {
-        CHECK(std::string{error.what()}.find("expected one of ['a', 'b']") !=
-              std::string::npos);
+        CHECK(std::string{error.what()}.find("expected one of ['a', 'b']") != std::string::npos);
     }
 }
 
 TEST_CASE("Integral access checks the requested target range")
 {
     CHECK(get_single_as<std::int8_t>(Scalar{127}, "value") == 127);
-    CHECK_THROWS_AS(get_single_as<std::int8_t>(Scalar{128}, "value"),
-                    std::runtime_error);
+    CHECK_THROWS_AS(get_single_as<std::int8_t>(Scalar{128}, "value"), std::runtime_error);
     CHECK_THROWS_AS(get_single_as<unsigned>(Scalar{-1}, "value"), std::runtime_error);
 }
 
@@ -351,14 +323,14 @@ TEST_CASE("Signed 64-bit integers preserve defaults, constraints, and typed extr
     constexpr std::int64_t large = INT64_C(5000000000);
     const auto high = std::numeric_limits<std::int64_t>::max();
     const auto low = std::numeric_limits<std::int64_t>::min();
-    const Schema schema{
-        Field::Int("count").min(large).max(high).default_value(large),
-        Field::Int("choice").allowed_values({low, high}).default_value(high),
-        Field::Array("levels", Field::Int(nullptr).min(large)),
-        Field::Map("seeds", Field::Int(nullptr).min(0))};
-    const Config config(make_table({
-        {"levels", std::vector<std::int64_t>{large, high}},
-        {"seeds", std::map<std::string, std::int64_t>{{"first", high}}}}), schema);
+    const Schema schema{Field::Int("count").min(large).max(high).default_value(large),
+                        Field::Int("choice").allowed_values({low, high}).default_value(high),
+                        Field::Array("levels", Field::Int(nullptr).min(large)),
+                        Field::Map("seeds", Field::Int(nullptr).min(0))};
+    const Config config(
+        make_table({{"levels", std::vector<std::int64_t>{large, high}},
+                    {"seeds", std::map<std::string, std::int64_t>{{"first", high}}}}),
+        schema);
 
     CHECK(config.get_single<std::int64_t>("count") == large);
     CHECK(config.get_single<std::int64_t>("choice") == high);
@@ -414,34 +386,33 @@ TEST_CASE("Nested validation failures propagate through table schemas")
 
 TEST_CASE("Tagged tables select payload schemas and insert defaults")
 {
-    const auto schema = Schema{Field::Tagged(
-        "surface", "kind",
-        std::unordered_map<std::string, Schema>{
-            {"none", Schema{}},
-            {"constant", Schema{Field::Float("value").tensor({2, 2})}},
-            {"polynomial", Schema{Field::Float("coefficient").default_value(1.0)}}})};
+    const auto schema = Schema{
+        Field::Tagged("surface", "kind",
+                      std::unordered_map<std::string, Schema>{
+                          {"none", Schema{}},
+                          {"constant", Schema{Field::Float("value").tensor({2, 2})}},
+                          {"polynomial", Schema{Field::Float("coefficient").default_value(1.0)}}})};
 
-    const auto raw = make_table({
-        {"surface", make_table({{"kind", "constant"},
-                                 {"value", std::array{std::array{1.0, 2.0},
-                                                       std::array{3.0, 4.0}}}})}});
+    const auto raw = make_table(
+        {{"surface",
+          make_table({{"kind", "constant"},
+                      {"value", std::array{std::array{1.0, 2.0}, std::array{3.0, 4.0}}}})}});
     const Config config(raw, schema);
     const auto surface = config.get_table("surface");
     CHECK(surface.get_single<std::string>("kind") == "constant");
     CHECK(surface.get_flat_array<double>("value") == std::vector<double>{1.0, 2.0, 3.0, 4.0});
 
-    const auto with_default = make_table({
-        {"surface", make_table({{"kind", "polynomial"}})}});
+    const auto with_default = make_table({{"surface", make_table({{"kind", "polynomial"}})}});
     CHECK(Config(with_default, schema).get_table("surface").get_single<double>("coefficient") ==
           doctest::Approx(1.0));
 
-    CHECK_THROWS_AS(Config(make_table({
-                         {"surface", make_table({{"kind", "constant"},
-                                                  {"value", std::array{std::array{1.0, 2.0},
+    CHECK_THROWS_AS(
+        Config(make_table({{"surface", make_table({{"kind", "constant"},
+                                                   {"value", std::array{std::array{1.0, 2.0},
                                                                         std::array{3.0, 4.0},
                                                                         std::array{5.0, 6.0}}}})}}),
-                              schema),
-                    Error);
+               schema),
+        Error);
 }
 
 TEST_CASE("Value helpers construct tables and nested scalar arrays")
@@ -450,24 +421,21 @@ TEST_CASE("Value helpers construct tables and nested scalar arrays")
     REQUIRE(table.holds<TableValue>());
     CHECK(get_single<std::string>(table.get<TableValue>().at("kind"), "kind") == "constant");
 
-    const auto matrix =
-        make_array(std::vector<std::vector<int>>{{0, 1, 2}, {3, 4, 5}});
+    const auto matrix = make_array(std::vector<std::vector<int>>{{0, 1, 2}, {3, 4, 5}});
     CHECK(get_nested_array<int>(matrix, "exponents") ==
           std::vector<std::vector<int>>{{0, 1, 2}, {3, 4, 5}});
     const auto tensor = get_tensor<int, 2>(matrix, "exponents");
     CHECK(tensor.shape() == std::array<std::size_t, 2>{2, 3});
     CHECK(tensor(1, 2) == 5);
-    CHECK_THROWS_AS(
-        get_nested_array<int>(make_array(std::vector<int>{0, 1}), "exponents"), Error);
+    CHECK_THROWS_AS(get_nested_array<int>(make_array(std::vector<int>{0, 1}), "exponents"), Error);
 }
 
 TEST_CASE("Config provides rectangular tensor access")
 {
     const Schema schema{Field::Int("grid").tensor({Extent::Dynamic, 2, 2})};
-    const auto raw = make_table({
-        {"grid", std::vector<std::vector<std::vector<int>>>{{{1, 2}, {3, 4}},
-                                                              {{5, 6}, {7, 8}},
-                                                              {{9, 10}, {11, 12}}}}});
+    const auto raw =
+        make_table({{"grid", std::vector<std::vector<std::vector<int>>>{
+                                 {{1, 2}, {3, 4}}, {{5, 6}, {7, 8}}, {{9, 10}, {11, 12}}}}});
     const Config config(raw, schema);
 
     const auto grid = config.get_tensor<int, 3>("grid");
@@ -480,14 +448,14 @@ TEST_CASE("Config provides rectangular tensor access")
     CHECK_THROWS_AS(grid(-1, 0, 0), Error);
     CHECK_THROWS_AS((config.get_tensor<int, 2>("grid")), Error);
 
-    const auto jagged_raw = make_table({
-        {"grid", std::vector<std::vector<std::vector<int>>>{{{1, 2}}, {{3}}}}});
+    const auto jagged_raw =
+        make_table({{"grid", std::vector<std::vector<std::vector<int>>>{{{1, 2}}, {{3}}}}});
     CHECK_THROWS_AS(Config(jagged_raw, schema), Error);
 
-    const auto mixed_raw = make_table({
-        {"grid", make_array(std::vector<Value>{Value{Scalar{std::int64_t{1}}},
-                                                 Value{Scalar{std::int64_t{2}}},
-                                                 Value{Scalar{std::string{"bla"}}}})}});
+    const auto mixed_raw =
+        make_table({{"grid", make_array(std::vector<Value>{Value{Scalar{std::int64_t{1}}},
+                                                           Value{Scalar{std::int64_t{2}}},
+                                                           Value{Scalar{std::string{"bla"}}}})}});
     const Schema vector_schema{Field::Int("grid").tensor({Extent::Dynamic})};
     CHECK_THROWS_AS(Config(mixed_raw, vector_schema), Error);
 }
@@ -500,21 +468,18 @@ TEST_CASE("Value helpers serialize objects and configs inside arrays and maps")
     const std::array<Entry, 2> fixed{{{4}, {5}}};
     const std::map<std::string, Entry, std::greater<>> ordered{{"first", {6}}};
     const std::unordered_map<std::string, Entry> named{{"second", {7}}};
-    const auto raw = make_table({
-        {"entry", Entry{1}},
-        {"child", child},
-        {"entries", entries},
-        {"fixed", fixed},
-        {"ordered", ordered},
-        {"named", named}});
+    const auto raw = make_table({{"entry", Entry{1}},
+                                 {"child", child},
+                                 {"entries", entries},
+                                 {"fixed", fixed},
+                                 {"ordered", ordered},
+                                 {"named", named}});
 
-    const Config config(raw, Schema{
-        Field::Table("entry", Entry::schema()),
-        Field::Table("child", child_schema),
-        Field::Table("entries", Entry::schema()).array(),
-        Field::Table("fixed", Entry::schema()).array(),
-        Field::Map("ordered", Entry::schema()),
-        Field::Map("named", Entry::schema())});
+    const Config config(
+        raw, Schema{Field::Table("entry", Entry::schema()), Field::Table("child", child_schema),
+                    Field::Table("entries", Entry::schema()).array(),
+                    Field::Table("fixed", Entry::schema()).array(),
+                    Field::Map("ordered", Entry::schema()), Field::Map("named", Entry::schema())});
 
     CHECK(config.get_single<Entry>("entry").value == 1);
     CHECK(config.get_table("child").get_single<int>("count") == 5);
@@ -537,8 +502,7 @@ TEST_CASE("Value helpers serialize objects and configs inside arrays and maps")
 
 TEST_CASE("Value helpers convert mixed nested containers and preserve empty shapes")
 {
-    const std::vector<std::map<std::string, std::array<Entry, 2>>> groups{
-        {{"pair", {{{1}, {2}}}}}};
+    const std::vector<std::map<std::string, std::array<Entry, 2>>> groups{{{"pair", {{{1}, {2}}}}}};
     const auto grouped = make_array(groups);
     const auto& pair = grouped.get<ArrayValue>().at(0).get<TableValue>().at("pair");
     REQUIRE(pair.get<ArrayValue>().size() == 2);
@@ -554,11 +518,11 @@ TEST_CASE("Value helpers convert mixed nested containers and preserve empty shap
     CHECK(row_values.get<ArrayValue>()[1].get<TableValue>().at("values").get<ArrayValue>().empty());
 
     const auto matrix = to_value(std::vector<std::array<int, 2>>{{1, 2}, {3, 4}});
-    CHECK(get_nested_array<int>(matrix, "matrix") ==
-          std::vector<std::vector<int>>{{1, 2}, {3, 4}});
+    CHECK(get_nested_array<int>(matrix, "matrix") == std::vector<std::vector<int>>{{1, 2}, {3, 4}});
 
     const auto configs = to_value(std::vector<Config>{Entry{5}.to_config()});
-    CHECK(get_single<int>(configs.get<ArrayValue>()[0].get<TableValue>().at("value"), "value") == 5);
+    CHECK(get_single<int>(configs.get<ArrayValue>()[0].get<TableValue>().at("value"), "value") ==
+          5);
     CHECK(to_value(std::map<std::string, Entry>{}).get<TableValue>().empty());
     CHECK(to_value(std::unordered_map<std::string, Entry>{}).get<TableValue>().empty());
 }
@@ -578,33 +542,26 @@ TEST_CASE("Float maps reject non-finite scalar and array entries")
 {
     const auto float_type = Type::single(FloatKind{});
     const Schema scalar_map{Field::Map("weights", float_type)};
-    const Schema array_map{
-        Field::Map("weights", Type::array(float_type))};
+    const Schema array_map{Field::Map("weights", Type::array(float_type))};
 
     CHECK_NOTHROW(Config(
-        {{"weights", TableValue{{"first", scalar(-1.5)}, {"second", scalar(0.0)}}}},
-        scalar_map));
-    CHECK_NOTHROW(Config(
-        {{"weights", TableValue{{"first", ArrayValue{scalar(1.0)}}}}},
-        array_map));
+        {{"weights", TableValue{{"first", scalar(-1.5)}, {"second", scalar(0.0)}}}}, scalar_map));
+    CHECK_NOTHROW(Config({{"weights", TableValue{{"first", ArrayValue{scalar(1.0)}}}}}, array_map));
 
-    for (double value : {std::numeric_limits<double>::quiet_NaN(),
-                         std::numeric_limits<double>::infinity(),
-                         -std::numeric_limits<double>::infinity()})
+    for (double value :
+         {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity(),
+          -std::numeric_limits<double>::infinity()})
     {
         CAPTURE(value);
-        CHECK_THROWS_AS(Config(
-                            {{"weights", TableValue{{"bad", scalar(value)}}}}, scalar_map),
+        CHECK_THROWS_AS(Config({{"weights", TableValue{{"bad", scalar(value)}}}}, scalar_map),
                         std::runtime_error);
-        CHECK_THROWS_AS(Config(
-                            {{"weights", TableValue{
-                                             {"bad", ArrayValue{scalar(1.0), scalar(value)}}}}},
-                            array_map),
-                        std::runtime_error);
+        CHECK_THROWS_AS(
+            Config({{"weights", TableValue{{"bad", ArrayValue{scalar(1.0), scalar(value)}}}}},
+                   array_map),
+            std::runtime_error);
 
-        const Schema default_map{
-            Field::Map("weights", float_type).default_value(
-                Value{TableValue{{"bad", scalar(value)}}})};
+        const Schema default_map{Field::Map("weights", float_type)
+                                     .default_value(Value{TableValue{{"bad", scalar(value)}}})};
         CHECK_THROWS_AS(Config({}, default_map), std::runtime_error);
     }
 }
@@ -620,8 +577,8 @@ TEST_CASE("Floating-point access checks narrowing without rejecting valid bounda
     }
 
     for (double value : {std::nextafter(limit, std::numeric_limits<double>::infinity()),
-                         std::nextafter(-limit, -std::numeric_limits<double>::infinity()),
-                         1e100, -1e100, std::numeric_limits<double>::max()})
+                         std::nextafter(-limit, -std::numeric_limits<double>::infinity()), 1e100,
+                         -1e100, std::numeric_limits<double>::max()})
     {
         CAPTURE(value);
         const Config p({{"value", scalar(value)}}, schema);
@@ -633,13 +590,11 @@ TEST_CASE("Floating-point access checks narrowing without rejecting valid bounda
 
 TEST_CASE("Floating-point array and map access also check narrowing")
 {
-    const Schema schema{
-        Field::Float("values").array(),
-        Field::Map("weights", Type::single(FloatKind{}))};
-    const Config p(
-        {{"values", ArrayValue{scalar(1.0), scalar(1e100)}},
-         {"weights", TableValue{{"large", scalar(-1e100)}}}},
-        schema);
+    const Schema schema{Field::Float("values").array(),
+                        Field::Map("weights", Type::single(FloatKind{}))};
+    const Config p({{"values", ArrayValue{scalar(1.0), scalar(1e100)}},
+                    {"weights", TableValue{{"large", scalar(-1e100)}}}},
+                   schema);
 
     CHECK_THROWS_AS(p.get_array<float>("values"), std::runtime_error);
     CHECK_THROWS_AS(p.get_map<float>("weights"), std::runtime_error);

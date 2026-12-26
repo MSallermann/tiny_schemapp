@@ -1,0 +1,16 @@
+repos:
+  - repo: https://github.com/pre-commit/mirrors-clang-format
+    rev: v19.1.7
+    hooks:
+      - id: clang-format
+        args: [--style=file, -i]
+        exclude: ^single_include/
+
+  - repo: local
+    hooks:
+      - id: single-header
+        name: Update single-header distribution
+        entry: sh .githooks/pre-commit
+        language: system
+        files: ^(include/|scripts/amalgamate\.py|single_include/tiny_schema\.hpp$)
+        pass_filenames: false

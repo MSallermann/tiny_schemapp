@@ -67,7 +67,10 @@ struct LoadOnlySettings
 
 struct FailingSettings
 {
-    static Schema schema() { return {}; }
+    static Schema schema()
+    {
+        return {};
+    }
 
     static FailingSettings from_config(const Config&)
     {
@@ -84,9 +87,10 @@ static_assert(!CanLoadToml<SerializableGroup>);
 
 struct TemporaryDirectory
 {
-    std::filesystem::path path = std::filesystem::temp_directory_path() /
-        ("tiny-schemapp-writing-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::path path =
+        std::filesystem::temp_directory_path() /
+        ("tiny-schemapp-writing-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
 
     TemporaryDirectory()
     {
@@ -136,7 +140,7 @@ amplitude = 0.01
 kind = "translate"
 amplitude = 1.0
 )toml";
-} // namespace
+}  // namespace
 
 TEST_CASE("TOML output round-trips all raw shapes and escaped keys and strings")
 {
@@ -157,8 +161,7 @@ TEST_CASE("TOML output round-trips all raw shapes and escaped keys and strings")
     modified.insert_or_assign("integer", 7);
     CHECK(get_single<int>(raw.at("integer"), "integer") == 42);
 
-    const TableValue with_nul{
-        {"text", Scalar{std::string{"a\0b", 3}}}};
+    const TableValue with_nul{{"text", Scalar{std::string{"a\0b", 3}}}};
     CHECK(::toml::parse(schema_toml::to_string(with_nul))["text"].value<std::string>() ==
           std::string{"a\0b", 3});
     CHECK(::toml::parse(schema_toml::to_string(TableValue{})).empty());
@@ -170,18 +173,18 @@ TEST_CASE("TOML output preserves numeric boundaries and floating-point precision
                                      INT64_C(5000000000), std::numeric_limits<std::int64_t>::max()})
     {
         const TableValue raw{{"value", Scalar{value}}};
-        const auto restored = schema_toml::to_raw_parameters(
-            ::toml::parse(schema_toml::to_string(raw)));
+        const auto restored =
+            schema_toml::to_raw_parameters(::toml::parse(schema_toml::to_string(raw)));
         CHECK(get_single<std::int64_t>(restored.at("value"), "value") == value);
     }
-    for (const auto bits : {UINT64_C(0), UINT64_C(0x8000000000000000),
-                            UINT64_C(0x3ff0000000000001), UINT64_C(0x3fb999999999999a),
-                            UINT64_C(0x0010000000000000), UINT64_C(0x7fefffffffffffff)})
+    for (const auto bits :
+         {UINT64_C(0), UINT64_C(0x8000000000000000), UINT64_C(0x3ff0000000000001),
+          UINT64_C(0x3fb999999999999a), UINT64_C(0x0010000000000000), UINT64_C(0x7fefffffffffffff)})
     {
         CAPTURE(bits);
         const TableValue raw{{"value", Scalar{std::bit_cast<double>(bits)}}};
-        const auto restored = schema_toml::to_raw_parameters(
-            ::toml::parse(schema_toml::to_string(raw)));
+        const auto restored =
+            schema_toml::to_raw_parameters(::toml::parse(schema_toml::to_string(raw)));
         const auto value = get_single<double>(restored.at("value"), "value");
         CHECK(std::bit_cast<std::uint64_t>(value) == bits);
     }
@@ -189,13 +192,10 @@ TEST_CASE("TOML output preserves numeric boundaries and floating-point precision
 
 TEST_CASE("Validated TOML output includes defaults throughout nested containers")
 {
-    const Schema child_schema{
-        Field::Int("count").default_value(5)};
+    const Schema child_schema{Field::Int("count").default_value(5)};
     const Schema schema{
-        Field::Bool("enabled").default_value(true),
-        Field::String("labels").array().default_empty(),
-        Field::Table("child", child_schema),
-        Field::Table("entries", child_schema).array(),
+        Field::Bool("enabled").default_value(true), Field::String("labels").array().default_empty(),
+        Field::Table("child", child_schema), Field::Table("entries", child_schema).array(),
         Field::Map("named", child_schema)};
     const auto raw = schema_toml::to_raw_parameters(::toml::parse(R"(
 child = {}
@@ -211,8 +211,8 @@ named = {first = {}, second = {count = 7}}
     CHECK(tree["named"]["first"]["count"].value<int>() == 5);
     CHECK_FALSE(schema_toml::to_table(raw).contains("enabled"));
 
-    const auto restored_raw = schema_toml::to_raw_parameters(
-        ::toml::parse(schema_toml::to_string(config)));
+    const auto restored_raw =
+        schema_toml::to_raw_parameters(::toml::parse(schema_toml::to_string(config)));
     const Config restored(restored_raw, schema);
     CHECK(schema_toml::to_table(restored) == tree);
     CHECK(::toml::parse(write_from_other_translation_unit(config)) == tree);
@@ -224,14 +224,12 @@ TEST_CASE("TOML file output creates and overwrites files for raw and validated v
     const auto filename = (directory.path / "output.toml").string();
     const auto raw = schema_toml::to_raw_parameters(::toml::parse(nested_input));
     schema_toml::write_file(raw, filename);
-    CHECK(schema_toml::to_table(schema_toml::from_file(filename)) ==
-          schema_toml::to_table(raw));
+    CHECK(schema_toml::to_table(schema_toml::from_file(filename)) == schema_toml::to_table(raw));
 
     const Schema schema{Field::Int("steps").default_value(10)};
     const Config config({}, schema);
     schema_toml::write_file(config, filename);
-    CHECK(schema_toml::to_table(schema_toml::from_file(filename)) ==
-          schema_toml::to_table(config));
+    CHECK(schema_toml::to_table(schema_toml::from_file(filename)) == schema_toml::to_table(config));
 
     schema_toml::write_file(TableValue{}, filename);
     CHECK(schema_toml::from_file(filename).empty());
@@ -290,13 +288,41 @@ TEST_CASE("Typed TOML loading reports filename and preserves underlying failures
     std::string reason;
     bool create_file = true;
 
-    SUBCASE("missing file") { create_file = false; reason = "parse"; }
-    SUBCASE("malformed TOML") { input = "value = ["; reason = "parse"; }
-    SUBCASE("unsupported TOML value") { input = "value = 2026-12-24"; reason = "Unsupported scalar"; }
-    SUBCASE("integer overflow") { input = "value = 9223372036854775808"; reason = "parse"; }
-    SUBCASE("wrong scalar type") { input = "value = 1.0"; reason = "expected Int"; }
-    SUBCASE("failed constraint") { input = "value = 0"; reason = "minimum"; }
-    SUBCASE("unknown field") { input = "typo = 1"; reason = "typo"; }
+    SUBCASE("missing file")
+    {
+        create_file = false;
+        reason = "parse";
+    }
+    SUBCASE("malformed TOML")
+    {
+        input = "value = [";
+        reason = "parse";
+    }
+    SUBCASE("unsupported TOML value")
+    {
+        input = "value = 2026-12-24";
+        reason = "Unsupported scalar";
+    }
+    SUBCASE("integer overflow")
+    {
+        input = "value = 9223372036854775808";
+        reason = "parse";
+    }
+    SUBCASE("wrong scalar type")
+    {
+        input = "value = 1.0";
+        reason = "expected Int";
+    }
+    SUBCASE("failed constraint")
+    {
+        input = "value = 0";
+        reason = "minimum";
+    }
+    SUBCASE("unknown field")
+    {
+        input = "typo = 1";
+        reason = "typo";
+    }
 
     if (create_file)
     {
@@ -352,8 +378,8 @@ TEST_CASE("Simulation settings round-trip through the documented typed workflow"
     CHECK(settings.moves[0].kind == "translate");
     CHECK(settings.moves[0].amplitude == 0.1);
     CHECK(settings.presets.at("standard").amplitude == 0.1);
-    CHECK(settings.box == std::vector<std::vector<double>>{
-        {10.0, -10.0, 0.0}, {0.0, 10.0, 0.0}, {0.0, 0.0, 10.0}});
+    CHECK(settings.box ==
+          std::vector<std::vector<double>>{{10.0, -10.0, 0.0}, {0.0, 10.0, 0.0}, {0.0, 0.0, 10.0}});
     CHECK_FALSE(settings.initial_state_file.has_value());
 
     // Both mappings must preserve every effective field, not just those asserted above.
@@ -361,8 +387,14 @@ TEST_CASE("Simulation settings round-trip through the documented typed workflow"
     CHECK(schema_toml::to_table(settings) == schema_toml::to_table(normalized));
 
     SUBCASE("optional field absent") {}
-    SUBCASE("optional field present") { settings.initial_state_file = "initial.xyz"; }
-    SUBCASE("optional field present but empty") { settings.initial_state_file = ""; }
+    SUBCASE("optional field present")
+    {
+        settings.initial_state_file = "initial.xyz";
+    }
+    SUBCASE("optional field present but empty")
+    {
+        settings.initial_state_file = "";
+    }
 
     TemporaryDirectory directory;
     const auto saved = (directory.path / "effective.toml").string();
@@ -379,10 +411,22 @@ TEST_CASE("Simulation example enforces tensor shape, version, and cross-field ru
     using simulation_example::SimulationSettings;
     const auto input = std::string{TINY_SCHEMA_EXAMPLE_INPUT_DIR} + "/simulation.toml";
     auto raw = schema_toml::from_file(input);
-    SUBCASE("wrong tensor extent") { raw.at("box").get<ArrayValue>()[1].get<ArrayValue>().pop_back(); }
-    SUBCASE("unsupported version") { raw.at("config_version") = to_value(2); }
-    SUBCASE("missing version") { raw.erase("config_version"); }
-    SUBCASE("output interval exceeds steps") { raw.at("steps") = to_value(1); }
+    SUBCASE("wrong tensor extent")
+    {
+        raw.at("box").get<ArrayValue>()[1].get<ArrayValue>().pop_back();
+    }
+    SUBCASE("unsupported version")
+    {
+        raw.at("config_version") = to_value(2);
+    }
+    SUBCASE("missing version")
+    {
+        raw.erase("config_version");
+    }
+    SUBCASE("output interval exceeds steps")
+    {
+        raw.at("steps") = to_value(1);
+    }
 
     TemporaryDirectory directory;
     const auto filename = (directory.path / "invalid.toml").string();
@@ -404,8 +448,7 @@ TEST_CASE("TOML file output reports open failures with filename and nested I/O e
         CHECK(std::string{error.what()} == "Error when trying to write " + filename);
         CHECK_THROWS_AS(std::rethrow_if_nested(error), std::ios_base::failure);
     }
-    CHECK_THROWS_AS(schema_toml::write_file(TableValue{}, directory.path.string()),
-                    Error);
+    CHECK_THROWS_AS(schema_toml::write_file(TableValue{}, directory.path.string()), Error);
 }
 
 #ifdef __linux__

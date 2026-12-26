@@ -17,7 +17,7 @@ T get_single_as(const Scalar& value, std::string_view name)
         if (source < std::numeric_limits<T>::lowest() || source > std::numeric_limits<T>::max())
         {
             throw Error("Value for '" + std::string{name} +
-                                     "' is outside the range of the requested floating-point type.");
+                        "' is outside the range of the requested floating-point type.");
         }
         return static_cast<T>(source);
     }
@@ -28,7 +28,7 @@ T get_single_as(const Scalar& value, std::string_view name)
         if (!std::in_range<T>(source))
         {
             throw Error("Value for '" + std::string{name} +
-                                     "' is outside the range of the requested integral type.");
+                        "' is outside the range of the requested integral type.");
         }
         return static_cast<T>(source);
     }
@@ -41,8 +41,7 @@ T get_single_as(const Scalar& value, std::string_view name)
         return std::get<T>(value);
     }
 
-    throw Error("Tried to use '" + std::string{name} +
-                             "' as an incompatible scalar type.");
+    throw Error("Tried to use '" + std::string{name} + "' as an incompatible scalar type.");
 }
 
 template <typename T>
@@ -50,8 +49,7 @@ T get_single(const Value& value, std::string_view name)
 {
     if (!value.holds<Scalar>())
     {
-        throw Error("Tried to use '" + std::string{name} +
-                                 "' as a scalar, but it is not scalar.");
+        throw Error("Tried to use '" + std::string{name} + "' as a scalar, but it is not scalar.");
     }
 
     return get_single_as<T>(value.get<Scalar>(), name);
@@ -63,7 +61,7 @@ std::vector<T> get_array(const Value& value, std::string_view name)
     if (!value.holds<ArrayValue>())
     {
         throw Error("Tried to use '" + std::string{name} +
-                                 "' as an array, but it is not an array.");
+                    "' as an array, but it is not an array.");
     }
 
     const auto& arr = value.get<ArrayValue>();
@@ -86,8 +84,7 @@ void append_flat_array(const Value& value, std::string_view path, std::vector<T>
     {
         const auto& entries = value.get<ArrayValue>();
         for (std::size_t i = 0; i < entries.size(); ++i)
-            append_flat_array(entries[i],
-                              std::string{path} + "[" + std::to_string(i) + "]",
+            append_flat_array(entries[i], std::string{path} + "[" + std::to_string(i) + "]",
                               output);
         return;
     }
@@ -107,8 +104,7 @@ std::vector<std::vector<T>> get_nested_array(const Value& value, std::string_vie
     result.reserve(outer.size());
     for (std::size_t index = 0; index < outer.size(); ++index)
     {
-        const auto row_name =
-            std::string{name} + "[" + std::to_string(index) + "]";
+        const auto row_name = std::string{name} + "[" + std::to_string(index) + "]";
         result.push_back(get_array<T>(outer[index], row_name));
     }
     return result;
@@ -131,7 +127,7 @@ class Tensor
 {
     static_assert(Rank > 0, "A tensor must have at least one dimension");
 
-public:
+   public:
     using shape_type = std::array<std::size_t, Rank>;
 
     Tensor(shape_type shape, std::vector<T> values)
@@ -139,9 +135,15 @@ public:
     {
     }
 
-    const shape_type& shape() const { return shape_; }
+    const shape_type& shape() const
+    {
+        return shape_;
+    }
 
-    const std::vector<T>& data() const { return values_; }
+    const std::vector<T>& data() const
+    {
+        return values_;
+    }
 
     template <typename... Indices>
         requires(sizeof...(Indices) == Rank &&
@@ -159,13 +161,14 @@ public:
         return values_.at(offset);
     }
 
-private:
+   private:
     template <typename Index>
     static std::size_t checked_index(Index index)
     {
         if constexpr (std::is_signed_v<Index>)
         {
-            if (index < 0) throw Error("Tensor indices cannot be negative");
+            if (index < 0)
+                throw Error("Tensor indices cannot be negative");
         }
         return static_cast<std::size_t>(index);
     }
@@ -184,10 +187,9 @@ Tensor<T, Rank> get_tensor(const Value& value, std::string_view name)
     std::array<std::optional<std::size_t>, Rank> dimensions{};
     std::vector<T> data;
 
-    auto visit = [&](const Value& current,
-                     std::size_t depth,
-                     const std::string& path,
-                     auto&& self) -> void {
+    auto visit = [&](const Value& current, std::size_t depth, const std::string& path,
+                     auto&& self) -> void
+    {
         if (depth == Rank)
         {
             if (current.holds<ArrayValue>())
@@ -211,10 +213,7 @@ Tensor<T, Rank> get_tensor(const Value& value, std::string_view name)
 
         for (std::size_t index = 0; index < entries.size(); ++index)
         {
-            self(entries[index],
-                 depth + 1,
-                 path + "[" + std::to_string(index) + "]",
-                 self);
+            self(entries[index], depth + 1, path + "[" + std::to_string(index) + "]", self);
         }
     };
 

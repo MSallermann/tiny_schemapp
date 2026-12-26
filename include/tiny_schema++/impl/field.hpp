@@ -10,31 +10,25 @@ namespace tiny_schema
 {
 struct Field
 {
-    std::string                                    m_name;
-    Type                                  m_type;
+    std::string m_name;
+    Type m_type;
     // Used by the constrained Array overload; the unnamed field describes each element.
-    std::shared_ptr<Field>              m_array_element_field;
-    bool                                      m_unnamed = false;
-    bool                                      m_optional = false;
-    std::optional<std::string>                     m_label          = std::nullopt;
-    std::optional<Value>               m_default_value  = std::nullopt;
-    std::optional<Scalar>              m_min            = std::nullopt;
-    std::optional<Scalar>              m_max            = std::nullopt;
-    bool                                          m_min_exclusive  = false;
-    bool                                          m_max_exclusive  = false;
-    std::optional<int>                             m_min_elements   = std::nullopt;
-    std::optional<int>                             m_max_elements   = std::nullopt;
+    std::shared_ptr<Field> m_array_element_field;
+    bool m_unnamed = false;
+    bool m_optional = false;
+    std::optional<std::string> m_label = std::nullopt;
+    std::optional<Value> m_default_value = std::nullopt;
+    std::optional<Scalar> m_min = std::nullopt;
+    std::optional<Scalar> m_max = std::nullopt;
+    bool m_min_exclusive = false;
+    bool m_max_exclusive = false;
+    std::optional<int> m_min_elements = std::nullopt;
+    std::optional<int> m_max_elements = std::nullopt;
     std::optional<std::vector<Scalar>> m_allowed_values = std::nullopt;
 
-    Field(std::string name, Type type)
-        : m_name(std::move(name)), m_type(std::move(type))
-    {
-    }
+    Field(std::string name, Type type) : m_name(std::move(name)), m_type(std::move(type)) {}
 
-    Field(std::nullptr_t, Type type)
-        : m_type(std::move(type)), m_unnamed(true)
-    {
-    }
+    Field(std::nullptr_t, Type type) : m_type(std::move(type)), m_unnamed(true) {}
 
     static Field Table(const std::string& name, const Schema& schema)
     {
@@ -50,8 +44,7 @@ struct Field
 
     static Field Map(const std::string& name, const Schema& schema)
     {
-        return Field{
-            name, Type::table(make_open_table_schema(Type::table(schema)))};
+        return Field{name, Type::table(make_open_table_schema(Type::table(schema)))};
     }
 
     static Field Array(const std::string& name, const Type& parameter_type)
@@ -128,8 +121,7 @@ struct Field
         return *this;
     }
 
-    Field& array(std::optional<std::size_t> exact_elements = std::nullopt,
-                 bool rectangular = false)
+    Field& array(std::optional<std::size_t> exact_elements = std::nullopt, bool rectangular = false)
     {
         m_type = Type::array(m_type, exact_elements, rectangular);
         return *this;
@@ -151,7 +143,8 @@ struct Field
 
     Field& tensor(const std::vector<Extent>& extents)
     {
-        if (extents.empty()) throw Error("A tensor field needs at least one extent");
+        if (extents.empty())
+            throw Error("A tensor field needs at least one extent");
         if (!m_type.holds<SingleType>())
             throw Error("The fluent `tensor` modifier can only be used on a scalar field");
 
@@ -162,15 +155,13 @@ struct Field
     }
 
     /** @brief Describe a rectangular nested scalar array with exact or dynamic extents. */
-    static Field Tensor(const std::string& name,
-                        std::initializer_list<Extent> extents,
+    static Field Tensor(const std::string& name, std::initializer_list<Extent> extents,
                         const SingleParameterKind& kind = FloatKind{})
     {
         return Tensor(name, std::vector<Extent>{extents}, kind);
     }
 
-    static Field Tensor(const std::string& name,
-                        const std::vector<std::size_t>& extents,
+    static Field Tensor(const std::string& name, const std::vector<std::size_t>& extents,
                         const SingleParameterKind& kind = FloatKind{})
     {
         std::vector<Extent> tensor_extents;
@@ -179,8 +170,7 @@ struct Field
         return Tensor(name, tensor_extents, kind);
     }
 
-    static Field Tensor(const std::string& name,
-                        const std::vector<Extent>& extents,
+    static Field Tensor(const std::string& name, const std::vector<Extent>& extents,
                         const SingleParameterKind& kind = FloatKind{})
     {
         Field field = Field::Single(name, kind);
@@ -193,8 +183,7 @@ struct Field
      * @details The supplied schemas describe payload fields. The discriminator field is inserted
      * automatically and constrained to the corresponding alternative name.
      */
-    static Field Tagged(const std::string& name,
-                        const std::string& discriminator,
+    static Field Tagged(const std::string& name, const std::string& discriminator,
                         const std::unordered_map<std::string, Schema>& alternatives);
 
     Field& default_empty()
@@ -238,8 +227,7 @@ struct Field
     Field& min(std::optional<Scalar> min)
     {
         if (min.has_value() && !has_scalar_leaves_only(m_type))
-            throw Error("`min` is not valid for table-valued parameter '" + m_name +
-                                        "'");
+            throw Error("`min` is not valid for table-valued parameter '" + m_name + "'");
         this->m_min = std::move(min);
         m_min_exclusive = false;
         return *this;
@@ -248,8 +236,7 @@ struct Field
     Field& max(std::optional<Scalar> max)
     {
         if (max.has_value() && !has_scalar_leaves_only(m_type))
-            throw Error("`max` is not valid for table-valued parameter '" + m_name +
-                                        "'");
+            throw Error("`max` is not valid for table-valued parameter '" + m_name + "'");
         this->m_max = std::move(max);
         m_max_exclusive = false;
         return *this;
@@ -272,8 +259,7 @@ struct Field
     Field& min_elements(std::optional<int> min_elements)
     {
         if (min_elements.has_value() && !m_type.holds<ArrayType>())
-            throw Error("`min_elements` is only valid for array parameter '" +
-                                        m_name + "'");
+            throw Error("`min_elements` is only valid for array parameter '" + m_name + "'");
         this->m_min_elements = min_elements;
         return *this;
     }
@@ -281,8 +267,7 @@ struct Field
     Field& max_elements(std::optional<int> max_elements)
     {
         if (max_elements.has_value() && !m_type.holds<ArrayType>())
-            throw Error("`max_elements` is only valid for array parameter '" +
-                                        m_name + "'");
+            throw Error("`max_elements` is only valid for array parameter '" + m_name + "'");
         this->m_max_elements = max_elements;
         return *this;
     }
@@ -290,8 +275,8 @@ struct Field
     Field& allowed_values(std::initializer_list<Scalar> values)
     {
         if (!has_scalar_leaves_only(m_type))
-            throw Error(
-                "`allowed_values` is not valid for table-valued parameter '" + m_name + "'");
+            throw Error("`allowed_values` is not valid for table-valued parameter '" + m_name +
+                        "'");
         this->m_allowed_values = std::vector<Scalar>{values};
         return *this;
     }
@@ -300,8 +285,7 @@ struct Field
     {
         std::vector<Scalar> converted;
         converted.reserve(values.size());
-        for (const char* value : values)
-            converted.emplace_back(std::string{value});
+        for (const char* value : values) converted.emplace_back(std::string{value});
         return allowed_values(std::move(converted));
     }
 
@@ -309,11 +293,10 @@ struct Field
     {
         if (!has_scalar_leaves_only(m_type))
             throw Error("`allowed_values` is not valid for table-valued parameter '" + m_name +
-                                        "'");
+                        "'");
         this->m_allowed_values = std::move(values);
         return *this;
     }
-
 };
 
 inline Field Field::Array(const std::string& name, const Field& element_field)

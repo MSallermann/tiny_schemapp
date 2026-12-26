@@ -11,8 +11,6 @@ int main()
     const Config config(raw, schema);
     const auto table = tiny_schema::toml::to_table(config);
 
-    return table["count"].value<std::int64_t>() == 1 &&
-                   config.get_single<int>("count") == 1
-               ? 0
-               : 1;
+    return table["count"].value<std::int64_t>() == 1 && config.get_single<int>("count") == 1 ? 0
+                                                                                             : 1;
 }

@@ -14,21 +14,47 @@ namespace tiny_schema
 struct Config;
 
 template <typename T>
-concept ConvertibleToConfig = requires(const T& value)
-{
+concept ConvertibleToConfig = requires(const T& value) {
     { value.to_config() } -> std::same_as<Config>;
 };
 
-inline Value to_value(const Value& value) { return value; }
-inline Value to_value(const Scalar& value) { return Value{value}; }
-inline Value to_value(const TableValue& values) { return Value{values}; }
+inline Value to_value(const Value& value)
+{
+    return value;
+}
+inline Value to_value(const Scalar& value)
+{
+    return Value{value};
+}
+inline Value to_value(const TableValue& values)
+{
+    return Value{values};
+}
 inline Value to_value(const Config& value);
-inline Value to_value(const char* value) { return Value{Scalar{std::string{value}}}; }
-inline Value to_value(std::string_view value) { return Value{Scalar{std::string{value}}}; }
-inline Value to_value(const std::string& value) { return Value{Scalar{value}}; }
-inline Value to_value(bool value) { return Value{Scalar{value}}; }
-inline Value to_value(double value) { return Value{Scalar{value}}; }
-inline Value to_value(float value) { return Value{Scalar{static_cast<double>(value)}}; }
+inline Value to_value(const char* value)
+{
+    return Value{Scalar{std::string{value}}};
+}
+inline Value to_value(std::string_view value)
+{
+    return Value{Scalar{std::string{value}}};
+}
+inline Value to_value(const std::string& value)
+{
+    return Value{Scalar{value}};
+}
+inline Value to_value(bool value)
+{
+    return Value{Scalar{value}};
+}
+inline Value to_value(double value)
+{
+    return Value{Scalar{value}};
+}
+inline Value to_value(float value)
+{
+    return Value{Scalar{static_cast<double>(value)}};
+}
 
 template <typename T>
     requires(std::is_integral_v<T> && !std::is_same_v<T, bool>)
@@ -98,7 +124,7 @@ Value to_value(const std::unordered_map<std::string, T, Hash, Equal, Allocator>&
 struct TableEntry
 {
     std::string key;
-    Value       value;
+    Value value;
 
     template <typename T>
     TableEntry(std::string key, T&& value)
@@ -136,9 +162,9 @@ Value make_array(const std::array<T, N>& values)
 // a map schema before knowing the full type
 inline std::shared_ptr<Schema> make_open_table_schema(const Type& value_type)
 {
-    auto res                 = std::make_shared<Schema>();
+    auto res = std::make_shared<Schema>();
     res->allow_extra_entries = true;
-    res->extra_entry_type    = value_type;
+    res->extra_entry_type = value_type;
     return res;
 }
 
@@ -147,9 +173,9 @@ inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field)
     if (!entry_field.m_unnamed)
         throw Error("A map entry field must be created with nullptr as its name");
 
-    auto res                 = std::make_shared<Schema>();
+    auto res = std::make_shared<Schema>();
     res->allow_extra_entries = true;
-    res->extra_entry_field   = entry_field;
+    res->extra_entry_field = entry_field;
     return res;
 }
 
@@ -160,7 +186,8 @@ inline std::string as_comma_separated_list(std::vector<std::string> values)
 
     for (std::size_t i = 0; i < values.size(); ++i)
     {
-        if (i != 0) res += ", ";
+        if (i != 0)
+            res += ", ";
         res += values[i];
     }
 
@@ -170,7 +197,8 @@ inline std::string as_comma_separated_list(std::vector<std::string> values)
 inline std::string scalar_to_string(const Scalar& scalar)
 {
     return std::visit(
-        [](const auto& value) -> std::string {
+        [](const auto& value) -> std::string
+        {
             using T = std::decay_t<decltype(value)>;
             if constexpr (std::is_same_v<T, std::string>)
                 return "'" + value + "'";
@@ -198,6 +226,5 @@ inline std::vector<std::string> sorted_names(
     std::sort(names.begin(), names.end());
     return names;
 }
-
 
 }  // namespace tiny_schema

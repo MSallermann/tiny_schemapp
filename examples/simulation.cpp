@@ -25,8 +25,8 @@ int main(int argc, char** argv)
         if (restored != settings)
             throw tiny_schema::Error("The saved settings did not round-trip");
 
-        std::cout << "Saved settings for " << settings.steps << " steps with seed "
-                  << settings.seed << " to " << argv[2] << '\n';
+        std::cout << "Saved settings for " << settings.steps << " steps with seed " << settings.seed
+                  << " to " << argv[2] << '\n';
     }
     catch (const std::exception& error)
     {

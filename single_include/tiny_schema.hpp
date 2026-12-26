@@ -46,15 +46,14 @@ namespace tiny_schema
 {
 class Error : public std::runtime_error
 {
-public:
+   public:
     using std::runtime_error::runtime_error;
 };
 
 namespace detail
 {
-inline void append_formatted_error(std::string& output,
-                                   const std::exception& error,
-                                   std::size_t            depth)
+inline void append_formatted_error(std::string& output, const std::exception& error,
+                                   std::size_t depth)
 {
     if (depth != 0)
     {
@@ -107,25 +106,25 @@ inline std::string format_error(const std::exception& error)
 // tagged structs for 'kind -> types'
 struct FloatKind
 {
-    using value_t                          = double;
+    using value_t = double;
     static constexpr std::string_view name = "Float";
 };
 
 struct IntKind
 {
-    using value_t                          = std::int64_t;
+    using value_t = std::int64_t;
     static constexpr std::string_view name = "Int";
 };
 
 struct BoolKind
 {
-    using value_t                          = bool;
+    using value_t = bool;
     static constexpr std::string_view name = "Bool";
 };
 
 struct StringKind
 {
-    using value_t                          = std::string;
+    using value_t = std::string;
     static constexpr std::string_view name = "String";
 };
 
@@ -238,13 +237,11 @@ struct Type
         return Type{SingleType{kind}};
     }
 
-    static Type array(Type element,
-                      std::optional<std::size_t> exact_elements = std::nullopt,
+    static Type array(Type element, std::optional<std::size_t> exact_elements = std::nullopt,
                       bool rectangular = false)
     {
-        return Type{ArrayType{std::make_shared<Type>(std::move(element)),
-                              exact_elements,
-                              rectangular}};
+        return Type{
+            ArrayType{std::make_shared<Type>(std::move(element)), exact_elements, rectangular}};
     }
 
     static Type table(const Schema& schema)
@@ -254,7 +251,8 @@ struct Type
 
     static Type table(std::shared_ptr<Schema> schema)
     {
-        if (!schema) throw Error("A table schema cannot be null");
+        if (!schema)
+            throw Error("A table schema cannot be null");
         return Type{TableType{std::move(schema)}};
     }
 
@@ -262,8 +260,10 @@ struct Type
     static Type tagged(std::string discriminator,
                        std::unordered_map<std::string, std::shared_ptr<Schema>> alternatives)
     {
-        if (discriminator.empty()) throw Error("A tagged table discriminator cannot be empty");
-        if (alternatives.empty()) throw Error("A tagged table needs at least one alternative");
+        if (discriminator.empty())
+            throw Error("A tagged table discriminator cannot be empty");
+        if (alternatives.empty())
+            throw Error("A tagged table needs at least one alternative");
         return Type{TaggedTableType{std::move(discriminator), std::move(alternatives)}};
     }
 
@@ -283,8 +283,8 @@ struct Value;
 
 // These are the containers
 using Scalar = std::variant<double, std::int64_t, bool, std::string>;
-using ArrayValue  = std::vector<Value>;
-using TableValue  = std::unordered_map<std::string, Value>;
+using ArrayValue = std::vector<Value>;
+using TableValue = std::unordered_map<std::string, Value>;
 
 // Since `Value` is an incomplete type at this point, we use pointers
 using ArrayValuePtr = std::shared_ptr<ArrayValue>;
@@ -302,22 +302,17 @@ struct Value
     Value(Value&&) noexcept = default;
     Value& operator=(const Value& other)
     {
-        if (this != &other) value_ = clone_storage(other);
+        if (this != &other)
+            value_ = clone_storage(other);
         return *this;
     }
     Value& operator=(Value&&) noexcept = default;
 
     Value(Scalar single) : value_(std::move(single)) {}
 
-    Value(ArrayValue array)
-        : value_(std::make_shared<ArrayValue>(std::move(array)))
-    {
-    }
+    Value(ArrayValue array) : value_(std::make_shared<ArrayValue>(std::move(array))) {}
 
-    Value(TableValue table)
-        : value_(std::make_shared<TableValue>(std::move(table)))
-    {
-    }
+    Value(TableValue table) : value_(std::make_shared<TableValue>(std::move(table))) {}
 
     template <typename T>
     bool holds() const
@@ -390,34 +385,37 @@ struct Value
 
 inline Value::storage_t Value::clone_storage(const Value& source)
 {
-    return source.visit([](const auto& value) -> storage_t {
-        using T = std::decay_t<decltype(value)>;
+    return source.visit(
+        [](const auto& value) -> storage_t
+        {
+            using T = std::decay_t<decltype(value)>;
 
-        if constexpr (std::is_same_v<T, Scalar>)
-        {
-            return value;
-        }
-        else if constexpr (std::is_same_v<T, ArrayValuePtr>)
-        {
-            ArrayValue copy;
-            copy.reserve(value->size());
-            for (const auto& entry : *value) copy.push_back(entry);
-            return std::make_shared<ArrayValue>(std::move(copy));
-        }
-        else
-        {
-            TableValue copy;
-            copy.reserve(value->size());
-            for (const auto& [key, entry] : *value) copy.emplace(key, entry);
-            return std::make_shared<TableValue>(std::move(copy));
-        }
-    });
+            if constexpr (std::is_same_v<T, Scalar>)
+            {
+                return value;
+            }
+            else if constexpr (std::is_same_v<T, ArrayValuePtr>)
+            {
+                ArrayValue copy;
+                copy.reserve(value->size());
+                for (const auto& entry : *value) copy.push_back(entry);
+                return std::make_shared<ArrayValue>(std::move(copy));
+            }
+            else
+            {
+                TableValue copy;
+                copy.reserve(value->size());
+                for (const auto& [key, entry] : *value) copy.emplace(key, entry);
+                return std::make_shared<TableValue>(std::move(copy));
+            }
+        });
 }
 
 inline SingleParameterKind raw_single_to_kind(const Scalar& raw)
 {
     return std::visit(
-        [](const auto& x) -> SingleParameterKind {
+        [](const auto& x) -> SingleParameterKind
+        {
             using T = std::decay_t<decltype(x)>;
             return KindOf_t<T>{};
         },
@@ -427,7 +425,8 @@ inline SingleParameterKind raw_single_to_kind(const Scalar& raw)
 inline std::string_view single_kind_to_str(const SingleParameterKind& kind)
 {
     return std::visit(
-        [](const auto& x) -> std::string_view {
+        [](const auto& x) -> std::string_view
+        {
             using T = std::decay_t<decltype(x)>;
             return T::name;
         },
@@ -441,49 +440,53 @@ inline bool is_same_kind(const SingleParameterKind& a, const SingleParameterKind
 
 inline std::string parameter_type_name(const Type& type)
 {
-    return type.visit([](const auto& t) -> std::string {
-        using T = std::decay_t<decltype(t)>;
+    return type.visit(
+        [](const auto& t) -> std::string
+        {
+            using T = std::decay_t<decltype(t)>;
 
-        if constexpr (std::is_same_v<T, SingleType>)
-        {
-            return std::string{single_kind_to_str(t.kind)};
-        }
-        else if constexpr (std::is_same_v<T, ArrayType>)
-        {
-            std::string result = "array<" + parameter_type_name(*t.element_type) + ">";
-            if (t.exact_elements.has_value())
-                result += "[" + std::to_string(t.exact_elements.value()) + "]";
-            return result;
-        }
-        else if constexpr (std::is_same_v<T, TableType>)
-        {
-            return "table";
-        }
-        else if constexpr (std::is_same_v<T, TaggedTableType>)
-        {
-            return "tagged table";
-        }
-    });
+            if constexpr (std::is_same_v<T, SingleType>)
+            {
+                return std::string{single_kind_to_str(t.kind)};
+            }
+            else if constexpr (std::is_same_v<T, ArrayType>)
+            {
+                std::string result = "array<" + parameter_type_name(*t.element_type) + ">";
+                if (t.exact_elements.has_value())
+                    result += "[" + std::to_string(t.exact_elements.value()) + "]";
+                return result;
+            }
+            else if constexpr (std::is_same_v<T, TableType>)
+            {
+                return "table";
+            }
+            else if constexpr (std::is_same_v<T, TaggedTableType>)
+            {
+                return "tagged table";
+            }
+        });
 }
 
 inline std::string raw_value_type_name(const Value& value)
 {
-    return value.visit([](const auto& x) -> std::string {
-        using T = std::decay_t<decltype(x)>;
+    return value.visit(
+        [](const auto& x) -> std::string
+        {
+            using T = std::decay_t<decltype(x)>;
 
-        if constexpr (std::is_same_v<T, Scalar>)
-        {
-            return "single<" + std::string(single_kind_to_str(raw_single_to_kind(x))) + ">";
-        }
-        else if constexpr (std::is_same_v<T, ArrayValuePtr>)
-        {
-            return "array";
-        }
-        else if constexpr (std::is_same_v<T, TableValuePtr>)
-        {
-            return "table";
-        }
-    });
+            if constexpr (std::is_same_v<T, Scalar>)
+            {
+                return "single<" + std::string(single_kind_to_str(raw_single_to_kind(x))) + ">";
+            }
+            else if constexpr (std::is_same_v<T, ArrayValuePtr>)
+            {
+                return "array";
+            }
+            else if constexpr (std::is_same_v<T, TableValuePtr>)
+            {
+                return "table";
+            }
+        });
 }
 
 inline std::string raw_parameter_table_to_string(const TableValue& tbl)
@@ -502,21 +505,24 @@ inline std::string raw_parameter_table_to_string(const TableValue& tbl)
 }
 
 inline std::shared_ptr<Schema> make_open_table_schema(
-    const Type& value_type);  // we need this forward declaration to be able to create
-                                       // a map schema before knowing the full type
+    const Type& value_type);  // we need this forward declaration to be able to
+                              // create a map schema before knowing the full type
 struct Field;
 inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field);
 
 inline bool has_scalar_leaves_only(const Type& type)
 {
-    if (type.holds<SingleType>()) return true;
-    if (type.holds<ArrayType>()) return has_scalar_leaves_only(*type.get<ArrayType>().element_type);
+    if (type.holds<SingleType>())
+        return true;
+    if (type.holds<ArrayType>())
+        return has_scalar_leaves_only(*type.get<ArrayType>().element_type);
     return false;
 }
 
 inline std::optional<SingleParameterKind> scalar_leaf_kind(const Type& type)
 {
-    if (type.holds<SingleType>()) return type.get<SingleType>().kind;
+    if (type.holds<SingleType>())
+        return type.get<SingleType>().kind;
     if (type.holds<ArrayType>())
         return scalar_leaf_kind(*type.get<ArrayType>().element_type);
     return std::nullopt;
@@ -524,8 +530,7 @@ inline std::optional<SingleParameterKind> scalar_leaf_kind(const Type& type)
 
 inline bool is_numeric_kind(const SingleParameterKind& kind)
 {
-    return std::holds_alternative<FloatKind>(kind) ||
-           std::holds_alternative<IntKind>(kind);
+    return std::holds_alternative<FloatKind>(kind) || std::holds_alternative<IntKind>(kind);
 }
 
 inline std::string scalar_to_string(const Scalar& scalar);
@@ -550,31 +555,25 @@ namespace tiny_schema
 {
 struct Field
 {
-    std::string                                    m_name;
-    Type                                  m_type;
+    std::string m_name;
+    Type m_type;
     // Used by the constrained Array overload; the unnamed field describes each element.
-    std::shared_ptr<Field>              m_array_element_field;
-    bool                                      m_unnamed = false;
-    bool                                      m_optional = false;
-    std::optional<std::string>                     m_label          = std::nullopt;
-    std::optional<Value>               m_default_value  = std::nullopt;
-    std::optional<Scalar>              m_min            = std::nullopt;
-    std::optional<Scalar>              m_max            = std::nullopt;
-    bool                                          m_min_exclusive  = false;
-    bool                                          m_max_exclusive  = false;
-    std::optional<int>                             m_min_elements   = std::nullopt;
-    std::optional<int>                             m_max_elements   = std::nullopt;
+    std::shared_ptr<Field> m_array_element_field;
+    bool m_unnamed = false;
+    bool m_optional = false;
+    std::optional<std::string> m_label = std::nullopt;
+    std::optional<Value> m_default_value = std::nullopt;
+    std::optional<Scalar> m_min = std::nullopt;
+    std::optional<Scalar> m_max = std::nullopt;
+    bool m_min_exclusive = false;
+    bool m_max_exclusive = false;
+    std::optional<int> m_min_elements = std::nullopt;
+    std::optional<int> m_max_elements = std::nullopt;
     std::optional<std::vector<Scalar>> m_allowed_values = std::nullopt;
 
-    Field(std::string name, Type type)
-        : m_name(std::move(name)), m_type(std::move(type))
-    {
-    }
+    Field(std::string name, Type type) : m_name(std::move(name)), m_type(std::move(type)) {}
 
-    Field(std::nullptr_t, Type type)
-        : m_type(std::move(type)), m_unnamed(true)
-    {
-    }
+    Field(std::nullptr_t, Type type) : m_type(std::move(type)), m_unnamed(true) {}
 
     static Field Table(const std::string& name, const Schema& schema)
     {
@@ -590,8 +589,7 @@ struct Field
 
     static Field Map(const std::string& name, const Schema& schema)
     {
-        return Field{
-            name, Type::table(make_open_table_schema(Type::table(schema)))};
+        return Field{name, Type::table(make_open_table_schema(Type::table(schema)))};
     }
 
     static Field Array(const std::string& name, const Type& parameter_type)
@@ -668,8 +666,7 @@ struct Field
         return *this;
     }
 
-    Field& array(std::optional<std::size_t> exact_elements = std::nullopt,
-                 bool rectangular = false)
+    Field& array(std::optional<std::size_t> exact_elements = std::nullopt, bool rectangular = false)
     {
         m_type = Type::array(m_type, exact_elements, rectangular);
         return *this;
@@ -691,7 +688,8 @@ struct Field
 
     Field& tensor(const std::vector<Extent>& extents)
     {
-        if (extents.empty()) throw Error("A tensor field needs at least one extent");
+        if (extents.empty())
+            throw Error("A tensor field needs at least one extent");
         if (!m_type.holds<SingleType>())
             throw Error("The fluent `tensor` modifier can only be used on a scalar field");
 
@@ -702,15 +700,13 @@ struct Field
     }
 
     /** @brief Describe a rectangular nested scalar array with exact or dynamic extents. */
-    static Field Tensor(const std::string& name,
-                        std::initializer_list<Extent> extents,
+    static Field Tensor(const std::string& name, std::initializer_list<Extent> extents,
                         const SingleParameterKind& kind = FloatKind{})
     {
         return Tensor(name, std::vector<Extent>{extents}, kind);
     }
 
-    static Field Tensor(const std::string& name,
-                        const std::vector<std::size_t>& extents,
+    static Field Tensor(const std::string& name, const std::vector<std::size_t>& extents,
                         const SingleParameterKind& kind = FloatKind{})
     {
         std::vector<Extent> tensor_extents;
@@ -719,8 +715,7 @@ struct Field
         return Tensor(name, tensor_extents, kind);
     }
 
-    static Field Tensor(const std::string& name,
-                        const std::vector<Extent>& extents,
+    static Field Tensor(const std::string& name, const std::vector<Extent>& extents,
                         const SingleParameterKind& kind = FloatKind{})
     {
         Field field = Field::Single(name, kind);
@@ -733,8 +728,7 @@ struct Field
      * @details The supplied schemas describe payload fields. The discriminator field is inserted
      * automatically and constrained to the corresponding alternative name.
      */
-    static Field Tagged(const std::string& name,
-                        const std::string& discriminator,
+    static Field Tagged(const std::string& name, const std::string& discriminator,
                         const std::unordered_map<std::string, Schema>& alternatives);
 
     Field& default_empty()
@@ -778,8 +772,7 @@ struct Field
     Field& min(std::optional<Scalar> min)
     {
         if (min.has_value() && !has_scalar_leaves_only(m_type))
-            throw Error("`min` is not valid for table-valued parameter '" + m_name +
-                                        "'");
+            throw Error("`min` is not valid for table-valued parameter '" + m_name + "'");
         this->m_min = std::move(min);
         m_min_exclusive = false;
         return *this;
@@ -788,8 +781,7 @@ struct Field
     Field& max(std::optional<Scalar> max)
     {
         if (max.has_value() && !has_scalar_leaves_only(m_type))
-            throw Error("`max` is not valid for table-valued parameter '" + m_name +
-                                        "'");
+            throw Error("`max` is not valid for table-valued parameter '" + m_name + "'");
         this->m_max = std::move(max);
         m_max_exclusive = false;
         return *this;
@@ -812,8 +804,7 @@ struct Field
     Field& min_elements(std::optional<int> min_elements)
     {
         if (min_elements.has_value() && !m_type.holds<ArrayType>())
-            throw Error("`min_elements` is only valid for array parameter '" +
-                                        m_name + "'");
+            throw Error("`min_elements` is only valid for array parameter '" + m_name + "'");
         this->m_min_elements = min_elements;
         return *this;
     }
@@ -821,8 +812,7 @@ struct Field
     Field& max_elements(std::optional<int> max_elements)
     {
         if (max_elements.has_value() && !m_type.holds<ArrayType>())
-            throw Error("`max_elements` is only valid for array parameter '" +
-                                        m_name + "'");
+            throw Error("`max_elements` is only valid for array parameter '" + m_name + "'");
         this->m_max_elements = max_elements;
         return *this;
     }
@@ -830,8 +820,8 @@ struct Field
     Field& allowed_values(std::initializer_list<Scalar> values)
     {
         if (!has_scalar_leaves_only(m_type))
-            throw Error(
-                "`allowed_values` is not valid for table-valued parameter '" + m_name + "'");
+            throw Error("`allowed_values` is not valid for table-valued parameter '" + m_name +
+                        "'");
         this->m_allowed_values = std::vector<Scalar>{values};
         return *this;
     }
@@ -840,8 +830,7 @@ struct Field
     {
         std::vector<Scalar> converted;
         converted.reserve(values.size());
-        for (const char* value : values)
-            converted.emplace_back(std::string{value});
+        for (const char* value : values) converted.emplace_back(std::string{value});
         return allowed_values(std::move(converted));
     }
 
@@ -849,11 +838,10 @@ struct Field
     {
         if (!has_scalar_leaves_only(m_type))
             throw Error("`allowed_values` is not valid for table-valued parameter '" + m_name +
-                                        "'");
+                        "'");
         this->m_allowed_values = std::move(values);
         return *this;
     }
-
 };
 
 inline Field Field::Array(const std::string& name, const Field& element_field)
@@ -888,7 +876,7 @@ T get_single_as(const Scalar& value, std::string_view name)
         if (source < std::numeric_limits<T>::lowest() || source > std::numeric_limits<T>::max())
         {
             throw Error("Value for '" + std::string{name} +
-                                     "' is outside the range of the requested floating-point type.");
+                        "' is outside the range of the requested floating-point type.");
         }
         return static_cast<T>(source);
     }
@@ -899,7 +887,7 @@ T get_single_as(const Scalar& value, std::string_view name)
         if (!std::in_range<T>(source))
         {
             throw Error("Value for '" + std::string{name} +
-                                     "' is outside the range of the requested integral type.");
+                        "' is outside the range of the requested integral type.");
         }
         return static_cast<T>(source);
     }
@@ -912,8 +900,7 @@ T get_single_as(const Scalar& value, std::string_view name)
         return std::get<T>(value);
     }
 
-    throw Error("Tried to use '" + std::string{name} +
-                             "' as an incompatible scalar type.");
+    throw Error("Tried to use '" + std::string{name} + "' as an incompatible scalar type.");
 }
 
 template <typename T>
@@ -921,8 +908,7 @@ T get_single(const Value& value, std::string_view name)
 {
     if (!value.holds<Scalar>())
     {
-        throw Error("Tried to use '" + std::string{name} +
-                                 "' as a scalar, but it is not scalar.");
+        throw Error("Tried to use '" + std::string{name} + "' as a scalar, but it is not scalar.");
     }
 
     return get_single_as<T>(value.get<Scalar>(), name);
@@ -934,7 +920,7 @@ std::vector<T> get_array(const Value& value, std::string_view name)
     if (!value.holds<ArrayValue>())
     {
         throw Error("Tried to use '" + std::string{name} +
-                                 "' as an array, but it is not an array.");
+                    "' as an array, but it is not an array.");
     }
 
     const auto& arr = value.get<ArrayValue>();
@@ -957,8 +943,7 @@ void append_flat_array(const Value& value, std::string_view path, std::vector<T>
     {
         const auto& entries = value.get<ArrayValue>();
         for (std::size_t i = 0; i < entries.size(); ++i)
-            append_flat_array(entries[i],
-                              std::string{path} + "[" + std::to_string(i) + "]",
+            append_flat_array(entries[i], std::string{path} + "[" + std::to_string(i) + "]",
                               output);
         return;
     }
@@ -978,8 +963,7 @@ std::vector<std::vector<T>> get_nested_array(const Value& value, std::string_vie
     result.reserve(outer.size());
     for (std::size_t index = 0; index < outer.size(); ++index)
     {
-        const auto row_name =
-            std::string{name} + "[" + std::to_string(index) + "]";
+        const auto row_name = std::string{name} + "[" + std::to_string(index) + "]";
         result.push_back(get_array<T>(outer[index], row_name));
     }
     return result;
@@ -1002,7 +986,7 @@ class Tensor
 {
     static_assert(Rank > 0, "A tensor must have at least one dimension");
 
-public:
+   public:
     using shape_type = std::array<std::size_t, Rank>;
 
     Tensor(shape_type shape, std::vector<T> values)
@@ -1010,9 +994,15 @@ public:
     {
     }
 
-    const shape_type& shape() const { return shape_; }
+    const shape_type& shape() const
+    {
+        return shape_;
+    }
 
-    const std::vector<T>& data() const { return values_; }
+    const std::vector<T>& data() const
+    {
+        return values_;
+    }
 
     template <typename... Indices>
         requires(sizeof...(Indices) == Rank &&
@@ -1030,13 +1020,14 @@ public:
         return values_.at(offset);
     }
 
-private:
+   private:
     template <typename Index>
     static std::size_t checked_index(Index index)
     {
         if constexpr (std::is_signed_v<Index>)
         {
-            if (index < 0) throw Error("Tensor indices cannot be negative");
+            if (index < 0)
+                throw Error("Tensor indices cannot be negative");
         }
         return static_cast<std::size_t>(index);
     }
@@ -1055,10 +1046,9 @@ Tensor<T, Rank> get_tensor(const Value& value, std::string_view name)
     std::array<std::optional<std::size_t>, Rank> dimensions{};
     std::vector<T> data;
 
-    auto visit = [&](const Value& current,
-                     std::size_t depth,
-                     const std::string& path,
-                     auto&& self) -> void {
+    auto visit = [&](const Value& current, std::size_t depth, const std::string& path,
+                     auto&& self) -> void
+    {
         if (depth == Rank)
         {
             if (current.holds<ArrayValue>())
@@ -1082,10 +1072,7 @@ Tensor<T, Rank> get_tensor(const Value& value, std::string_view name)
 
         for (std::size_t index = 0; index < entries.size(); ++index)
         {
-            self(entries[index],
-                 depth + 1,
-                 path + "[" + std::to_string(index) + "]",
-                 self);
+            self(entries[index], depth + 1, path + "[" + std::to_string(index) + "]", self);
         }
     };
 
@@ -1107,115 +1094,115 @@ Tensor<T, Rank> get_tensor(const Value& value, std::string_view name)
 
 namespace tiny_schema
 {
-inline void validate_single_against_kind(const SingleParameterKind& expected,
-                                         const Scalar&  scalar,
-                                         std::string_view           path)
+inline void validate_single_against_kind(const SingleParameterKind& expected, const Scalar& scalar,
+                                         std::string_view path)
 {
     auto actual = raw_single_to_kind(scalar);
 
     if (!is_same_kind(expected, actual))
     {
         throw Error("Validation error for '" + std::string{path} + "': expected " +
-                                 std::string{single_kind_to_str(expected)} + ", got " +
-                                 std::string{single_kind_to_str(actual)});
+                    std::string{single_kind_to_str(expected)} + ", got " +
+                    std::string{single_kind_to_str(actual)});
     }
 }
 
-inline void validate_value_against_type(const Type&     parameter_type,
-                                        const Value& value,
-                                        std::string_view         path)
+inline void validate_value_against_type(const Type& parameter_type, const Value& value,
+                                        std::string_view path)
 {
-    parameter_type.visit([&](const auto& t) {
-        using T = std::decay_t<decltype(t)>;
-
-        if constexpr (std::is_same_v<T, SingleType>)
+    parameter_type.visit(
+        [&](const auto& t)
         {
-            if (!value.holds<Scalar>())
-            {
-                throw Error("Validation error for parameter " + std::string{path} +
-                                         ": expected single, got " + raw_value_type_name(value));
-            }
+            using T = std::decay_t<decltype(t)>;
 
-            validate_single_against_kind(t.kind, value.get<Scalar>(), path);
-        }
-        else if constexpr (std::is_same_v<T, ArrayType>)
-        {
-            if (!value.holds<ArrayValue>())
+            if constexpr (std::is_same_v<T, SingleType>)
             {
-                throw Error("Validation error for parameter " + std::string{path} +
-                                         ": expected array, got " + raw_value_type_name(value));
-            }
-
-            const auto& arr = value.get<ArrayValue>();
-
-            if (t.exact_elements.has_value() &&
-                arr.size() != t.exact_elements.value())
-            {
-                throw Error("Validation error for '" + std::string{path} +
-                            "': expected " + std::to_string(t.exact_elements.value()) +
-                            " elements, got " + std::to_string(arr.size()));
-            }
-
-            if (t.rectangular && t.element_type->template holds<ArrayType>())
-            {
-                std::optional<std::size_t> expected_nested_elements;
-                for (std::size_t i = 0; i < arr.size(); ++i)
+                if (!value.holds<Scalar>())
                 {
-                    if (!arr[i].holds<ArrayValue>()) continue;
+                    throw Error("Validation error for parameter " + std::string{path} +
+                                ": expected single, got " + raw_value_type_name(value));
+                }
 
-                    const auto nested_elements = arr[i].get<ArrayValue>().size();
-                    if (!expected_nested_elements.has_value())
-                        expected_nested_elements = nested_elements;
-                    else if (*expected_nested_elements != nested_elements)
+                validate_single_against_kind(t.kind, value.get<Scalar>(), path);
+            }
+            else if constexpr (std::is_same_v<T, ArrayType>)
+            {
+                if (!value.holds<ArrayValue>())
+                {
+                    throw Error("Validation error for parameter " + std::string{path} +
+                                ": expected array, got " + raw_value_type_name(value));
+                }
+
+                const auto& arr = value.get<ArrayValue>();
+
+                if (t.exact_elements.has_value() && arr.size() != t.exact_elements.value())
+                {
+                    throw Error("Validation error for '" + std::string{path} + "': expected " +
+                                std::to_string(t.exact_elements.value()) + " elements, got " +
+                                std::to_string(arr.size()));
+                }
+
+                if (t.rectangular && t.element_type->template holds<ArrayType>())
+                {
+                    std::optional<std::size_t> expected_nested_elements;
+                    for (std::size_t i = 0; i < arr.size(); ++i)
                     {
-                        throw Error("Validation error for '" + std::string{path} +
-                                    "': nested arrays are not rectangular");
+                        if (!arr[i].holds<ArrayValue>())
+                            continue;
+
+                        const auto nested_elements = arr[i].get<ArrayValue>().size();
+                        if (!expected_nested_elements.has_value())
+                            expected_nested_elements = nested_elements;
+                        else if (*expected_nested_elements != nested_elements)
+                        {
+                            throw Error("Validation error for '" + std::string{path} +
+                                        "': nested arrays are not rectangular");
+                        }
                     }
                 }
-            }
 
-            for (std::size_t i = 0; i < arr.size(); ++i)
-            {
-                validate_value_against_type(
-                    *t.element_type, arr[i], std::string{path} + "[" + std::to_string(i) + "]");
+                for (std::size_t i = 0; i < arr.size(); ++i)
+                {
+                    validate_value_against_type(*t.element_type, arr[i],
+                                                std::string{path} + "[" + std::to_string(i) + "]");
+                }
             }
-        }
-        else if constexpr (std::is_same_v<T, TableType>)
-        {
-            if (!value.holds<TableValue>())
+            else if constexpr (std::is_same_v<T, TableType>)
             {
-                throw Error("Validation error for '" + std::string{path} +
-                                         "': expected table, got " + raw_value_type_name(value));
+                if (!value.holds<TableValue>())
+                {
+                    throw Error("Validation error for '" + std::string{path} +
+                                "': expected table, got " + raw_value_type_name(value));
+                }
+                // No further validation is needed here because it will be called in the recursive
+                // `apply_schema` function
             }
-            // No further validation is needed here because it will be called in the recursive
-            // `apply_schema` function
-        }
-        else if constexpr (std::is_same_v<T, TaggedTableType>)
-        {
-            if (!value.holds<TableValue>())
+            else if constexpr (std::is_same_v<T, TaggedTableType>)
             {
-                throw Error("Validation error for '" + std::string{path} +
-                            "': expected table, got " + raw_value_type_name(value));
-            }
+                if (!value.holds<TableValue>())
+                {
+                    throw Error("Validation error for '" + std::string{path} +
+                                "': expected table, got " + raw_value_type_name(value));
+                }
 
-            const auto& table = value.get<TableValue>();
-            const auto  it    = table.find(t.discriminator);
-            if (it == table.end() || !it->second.template holds<Scalar>() ||
-                !std::holds_alternative<std::string>(it->second.template get<Scalar>()))
-            {
-                throw Error("Tagged table '" + std::string{path} +
-                            "' needs a string discriminator '" + t.discriminator + "'");
-            }
+                const auto& table = value.get<TableValue>();
+                const auto it = table.find(t.discriminator);
+                if (it == table.end() || !it->second.template holds<Scalar>() ||
+                    !std::holds_alternative<std::string>(it->second.template get<Scalar>()))
+                {
+                    throw Error("Tagged table '" + std::string{path} +
+                                "' needs a string discriminator '" + t.discriminator + "'");
+                }
 
-            const auto& tag = std::get<std::string>(it->second.template get<Scalar>());
-            if (!t.alternatives.contains(tag))
-            {
-                throw Error("Unknown tag '" + tag + "' for tagged table '" +
-                            std::string{path} + "'. Available tags: [" +
-                            as_comma_separated_list(sorted_names(t.alternatives)) + "]");
+                const auto& tag = std::get<std::string>(it->second.template get<Scalar>());
+                if (!t.alternatives.contains(tag))
+                {
+                    throw Error("Unknown tag '" + tag + "' for tagged table '" + std::string{path} +
+                                "'. Available tags: [" +
+                                as_comma_separated_list(sorted_names(t.alternatives)) + "]");
+                }
             }
-        }
-    });
+        });
 }
 
 // Takes a Value and applies a function to each scalar leaf value
@@ -1238,60 +1225,62 @@ void for_each_scalar_leaf(const Value& value, std::string_view path, Func&& func
     }
 }
 
-inline void validate_allowed_values(const Field& desc,
-                                    const Value&   value,
-                                    std::string_view           path)
+inline void validate_allowed_values(const Field& desc, const Value& value, std::string_view path)
 {
-    if (!desc.m_allowed_values.has_value()) return;
+    if (!desc.m_allowed_values.has_value())
+        return;
 
-    for_each_scalar_leaf(value, path, [&](const Scalar& x, std::string_view leaf_path) {
-        const bool ok =
-            std::any_of(desc.m_allowed_values->begin(),
-                        desc.m_allowed_values->end(),
-                        [&](const Scalar& allowed) { return x == allowed; });
+    for_each_scalar_leaf(value, path,
+                         [&](const Scalar& x, std::string_view leaf_path)
+                         {
+                             const bool ok = std::any_of(
+                                 desc.m_allowed_values->begin(), desc.m_allowed_values->end(),
+                                 [&](const Scalar& allowed) { return x == allowed; });
 
-        if (!ok)
-        {
-            throw Error("Validation error for '" + std::string{leaf_path} +
-                        "': expected one of [" +
-                        [&]() {
-                            std::vector<std::string> allowed;
-                            allowed.reserve(desc.m_allowed_values->size());
-                            for (const auto& entry : *desc.m_allowed_values)
-                                allowed.push_back(scalar_to_string(entry));
-                            return as_comma_separated_list(std::move(allowed));
-                        }() +
-                        "], got " + scalar_to_string(x));
-        }
-    });
+                             if (!ok)
+                             {
+                                 throw Error("Validation error for '" + std::string{leaf_path} +
+                                             "': expected one of [" +
+                                             [&]()
+                                             {
+                                                 std::vector<std::string> allowed;
+                                                 allowed.reserve(desc.m_allowed_values->size());
+                                                 for (const auto& entry : *desc.m_allowed_values)
+                                                     allowed.push_back(scalar_to_string(entry));
+                                                 return as_comma_separated_list(std::move(allowed));
+                                             }() +
+                                             "], got " + scalar_to_string(x));
+                             }
+                         });
 }
 
 inline void validate_finite(const Value& value, std::string_view path)
 {
-    for_each_scalar_leaf(
-        value, path, [](const Scalar& scalar, std::string_view leaf_path) {
-            const auto* x = std::get_if<double>(&scalar);
-            if (x)
-            {
-                static_assert(std::numeric_limits<double>::is_iec559 &&
-                              sizeof(double) == sizeof(std::uint64_t));
-                constexpr std::uint64_t exponent_mask = UINT64_C(0x7ff0000000000000);
-                const auto bits = std::bit_cast<std::uint64_t>(*x);
+    for_each_scalar_leaf(value, path,
+                         [](const Scalar& scalar, std::string_view leaf_path)
+                         {
+                             const auto* x = std::get_if<double>(&scalar);
+                             if (x)
+                             {
+                                 static_assert(std::numeric_limits<double>::is_iec559 &&
+                                               sizeof(double) == sizeof(std::uint64_t));
+                                 constexpr std::uint64_t exponent_mask =
+                                     UINT64_C(0x7ff0000000000000);
+                                 const auto bits = std::bit_cast<std::uint64_t>(*x);
 
-                // Inspect the exponent bits directly because this project is built with
-                // -ffast-math, under which std::isfinite may be optimized to always return true.
-                if ((bits & exponent_mask) == exponent_mask)
-                {
-                    throw Error("Validation error for '" + std::string{leaf_path} +
-                                             "': floating-point value must be finite");
-                }
-            }
-        });
+                                 // Inspect the exponent bits directly because this project is built
+                                 // with -ffast-math, under which std::isfinite may be optimized to
+                                 // always return true.
+                                 if ((bits & exponent_mask) == exponent_mask)
+                                 {
+                                     throw Error("Validation error for '" + std::string{leaf_path} +
+                                                 "': floating-point value must be finite");
+                                 }
+                             }
+                         });
 }
 
-inline void validate_min_value(const Field& desc,
-                               const Value&   value,
-                               std::string_view           path)
+inline void validate_min_value(const Field& desc, const Value& value, std::string_view path)
 {
     if (!desc.m_min.has_value())
     {
@@ -1301,15 +1290,18 @@ inline void validate_min_value(const Field& desc,
     const Scalar& min_raw = desc.m_min.value();
 
     for_each_scalar_leaf(
-        value, path, [&](const Scalar& scalar, const std::string_view leaf_path) {
+        value, path,
+        [&](const Scalar& scalar, const std::string_view leaf_path)
+        {
             std::visit(
-                [&](const auto& x) {
+                [&](const auto& x)
+                {
                     using T = std::decay_t<decltype(x)>;
 
                     if constexpr (!std::is_same_v<T, double> && !std::is_same_v<T, std::int64_t>)
                     {
                         throw Error("Validation error for '" + std::string{leaf_path} +
-                                                 "': min is only valid for numeric parameters");
+                                    "': min is only valid for numeric parameters");
                     }
                     else
                     {
@@ -1317,11 +1309,10 @@ inline void validate_min_value(const Field& desc,
 
                         if (desc.m_min_exclusive ? x <= min_ : x < min_)
                         {
-                            throw Error(
-                                "Validation error for '" + std::string{leaf_path} +
-                                (desc.m_min_exclusive ? "': must be greater than " :
-                                                        "': below minimum value of ") +
-                                std::to_string(min_));
+                            throw Error("Validation error for '" + std::string{leaf_path} +
+                                        (desc.m_min_exclusive ? "': must be greater than "
+                                                              : "': below minimum value of ") +
+                                        std::to_string(min_));
                         }
                     }
                 },
@@ -1329,9 +1320,7 @@ inline void validate_min_value(const Field& desc,
         });
 }
 
-inline void validate_max_value(const Field& desc,
-                               const Value&   value,
-                               std::string_view           path)
+inline void validate_max_value(const Field& desc, const Value& value, std::string_view path)
 {
     if (!desc.m_max.has_value())
     {
@@ -1341,9 +1330,12 @@ inline void validate_max_value(const Field& desc,
     const Scalar& max_raw = desc.m_max.value();
 
     for_each_scalar_leaf(
-        value, path, [&](const Scalar& scalar, const std::string_view leaf_path) {
+        value, path,
+        [&](const Scalar& scalar, const std::string_view leaf_path)
+        {
             std::visit(
-                [&](const auto& x) {
+                [&](const auto& x)
+                {
                     using T = std::decay_t<decltype(x)>;
 
                     if constexpr (std::is_same_v<T, double> || std::is_same_v<T, std::int64_t>)
@@ -1352,27 +1344,23 @@ inline void validate_max_value(const Field& desc,
 
                         if (desc.m_max_exclusive ? x >= max_ : x > max_)
                         {
-                            throw Error(
-                                "Validation error for parameter " + std::string{leaf_path} +
-                                (desc.m_max_exclusive ? ": must be less than " :
-                                                        ": above maximum value of ") +
-                                std::to_string(max_));
+                            throw Error("Validation error for parameter " + std::string{leaf_path} +
+                                        (desc.m_max_exclusive ? ": must be less than "
+                                                              : ": above maximum value of ") +
+                                        std::to_string(max_));
                         }
                     }
                     else
                     {
-                        throw Error("Validation error for parameter " +
-                                                 std::string{leaf_path} +
-                                                 ": max is only valid for numeric parameters");
+                        throw Error("Validation error for parameter " + std::string{leaf_path} +
+                                    ": max is only valid for numeric parameters");
                     }
                 },
                 scalar);
         });
 }
 
-inline void validate_min_elements(const Field& desc,
-                                  const Value&   value,
-                                  std::string_view           path)
+inline void validate_min_elements(const Field& desc, const Value& value, std::string_view path)
 {
     if (!desc.m_min_elements.has_value())
     {
@@ -1382,23 +1370,21 @@ inline void validate_min_elements(const Field& desc,
     if (!value.holds<ArrayValue>())
     {
         throw Error("Validation error for parameter " + std::string{path} +
-                                 ": min_elements is only valid for arrays");
+                    ": min_elements is only valid for arrays");
     }
 
-    const auto size         = static_cast<int>(value.get<ArrayValue>().size());
+    const auto size = static_cast<int>(value.get<ArrayValue>().size());
     const auto min_elements = desc.m_min_elements.value();
 
     if (size < min_elements)
     {
         throw Error("Validation error for '" + std::string{path} +
-                                 "': less than minimum number of elements, which is " +
-                                 std::to_string(min_elements));
+                    "': less than minimum number of elements, which is " +
+                    std::to_string(min_elements));
     }
 }
 
-inline void validate_max_elements(const Field& desc,
-                                  const Value&   value,
-                                  std::string_view           path)
+inline void validate_max_elements(const Field& desc, const Value& value, std::string_view path)
 {
     if (!desc.m_max_elements.has_value())
     {
@@ -1408,23 +1394,22 @@ inline void validate_max_elements(const Field& desc,
     if (!value.holds<ArrayValue>())
     {
         throw Error("Validation error for parameter " + std::string{path} +
-                                 ": max_elements is only valid for arrays");
+                    ": max_elements is only valid for arrays");
     }
 
-    const auto size         = static_cast<int>(value.get<ArrayValue>().size());
+    const auto size = static_cast<int>(value.get<ArrayValue>().size());
     const auto max_elements = desc.m_max_elements.value();
 
     if (size > max_elements)
     {
         throw Error("Validation error for '" + std::string{path} +
-                                 "': more than maximum number of elements, which is " +
-                                 std::to_string(max_elements));
+                    "': more than maximum number of elements, which is " +
+                    std::to_string(max_elements));
     }
 }
 
-inline void validate_value_against_field(const Field& desc,
-                                              const Value&   value,
-                                              std::string_view           path)
+inline void validate_value_against_field(const Field& desc, const Value& value,
+                                         std::string_view path)
 {
     validate_value_against_type(desc.m_type, value, path);
     if (desc.m_array_element_field)
@@ -1432,10 +1417,8 @@ inline void validate_value_against_field(const Field& desc,
         const auto& elements = value.get<ArrayValue>();
         for (std::size_t i = 0; i < elements.size(); ++i)
         {
-            validate_value_against_field(
-                *desc.m_array_element_field,
-                elements[i],
-                std::string{path} + "[" + std::to_string(i) + "]");
+            validate_value_against_field(*desc.m_array_element_field, elements[i],
+                                         std::string{path} + "[" + std::to_string(i) + "]");
         }
     }
     validate_finite(value, path);
@@ -1462,19 +1445,19 @@ struct Schema
     // value specification.
     std::vector<Field> fields;
 
-    bool                                  allow_extra_entries = false;
-    std::optional<Type>                   extra_entry_type    = std::nullopt;
-    std::optional<Field>                  extra_entry_field   = std::nullopt;
+    bool allow_extra_entries = false;
+    std::optional<Type> extra_entry_type = std::nullopt;
+    std::optional<Field> extra_entry_field = std::nullopt;
     // Validators see the normalized table, so defaults and nested validation are already done.
     std::vector<std::function<void(const TableValue&, std::string_view)>> validators;
 
     Schema() = default;
     Schema(std::initializer_list<Field> init) : fields(init) {}
 
-    Schema& add_validator(
-        std::function<void(const TableValue&, std::string_view)> validator)
+    Schema& add_validator(std::function<void(const TableValue&, std::string_view)> validator)
     {
-        if (!validator) throw Error("A schema validator cannot be empty");
+        if (!validator)
+            throw Error("A schema validator cannot be empty");
         validators.push_back(std::move(validator));
         return *this;
     }
@@ -1493,8 +1476,7 @@ struct Schema
     }
 };
 
-inline Field Field::Tagged(const std::string& name,
-                           const std::string& discriminator,
+inline Field Field::Tagged(const std::string& name, const std::string& discriminator,
                            const std::unordered_map<std::string, Schema>& alternatives)
 {
     std::unordered_map<std::string, std::shared_ptr<Schema>> tagged_alternatives;
@@ -1502,21 +1484,20 @@ inline Field Field::Tagged(const std::string& name,
 
     for (const auto& [tag, payload] : alternatives)
     {
-        if (tag.empty()) throw Error("A tagged table alternative cannot have an empty tag");
+        if (tag.empty())
+            throw Error("A tagged table alternative cannot have an empty tag");
         if (payload.known_names().contains(discriminator))
             throw Error("Tagged table payload for '" + name + "' must not declare '" +
                         discriminator + "'");
 
         auto schema = std::make_shared<Schema>();
         schema->fields.emplace_back(
-            Field::String(discriminator)
-                .allowed_values({Scalar{tag}})
-                .default_value(Scalar{tag}));
+            Field::String(discriminator).allowed_values({Scalar{tag}}).default_value(Scalar{tag}));
         schema->fields.insert(schema->fields.end(), payload.fields.begin(), payload.fields.end());
         schema->allow_extra_entries = payload.allow_extra_entries;
-        schema->extra_entry_type    = payload.extra_entry_type;
-        schema->extra_entry_field   = payload.extra_entry_field;
-        schema->validators          = payload.validators;
+        schema->extra_entry_type = payload.extra_entry_type;
+        schema->extra_entry_field = payload.extra_entry_field;
+        schema->validators = payload.validators;
         tagged_alternatives.emplace(tag, std::move(schema));
     }
 
@@ -1537,15 +1518,14 @@ inline Field Field::Map(const std::string& name, const Field& entry_field)
 
 inline std::string child_parameter_path(std::string_view parent, std::string_view child)
 {
-    if (parent.empty()) return std::string{child};
+    if (parent.empty())
+        return std::string{child};
     return std::string{parent} + "." + std::string{child};
 }
 
 inline void validate_type_definition(const Type& type, std::string_view path);
 
-inline void validate_field_definition(const Field& field,
-                                      std::string_view path,
-                                      bool             allow_unnamed)
+inline void validate_field_definition(const Field& field, std::string_view path, bool allow_unnamed)
 {
     const std::string field_path =
         field.m_unnamed ? std::string{path} : child_parameter_path(path, field.m_name);
@@ -1567,9 +1547,10 @@ inline void validate_field_definition(const Field& field,
     }
 
     const auto leaf_kind = scalar_leaf_kind(field.m_type);
-    const auto check_bound = [&](const std::optional<Scalar>& bound,
-                                 std::string_view                 bound_name) {
-        if (!bound.has_value()) return;
+    const auto check_bound = [&](const std::optional<Scalar>& bound, std::string_view bound_name)
+    {
+        if (!bound.has_value())
+            return;
         if (!leaf_kind.has_value() || !is_numeric_kind(*leaf_kind))
         {
             throw Error("Schema field '" + field_path + "' has a " + std::string{bound_name} +
@@ -1629,15 +1610,14 @@ inline void validate_field_definition(const Field& field,
         if (!field.m_type.holds<ArrayType>())
             throw Error("Schema field '" + field_path +
                         "' has an array element field but is not an array");
-        validate_field_definition(*field.m_array_element_field,
-                                  field_path + " <array element>",
+        validate_field_definition(*field.m_array_element_field, field_path + " <array element>",
                                   true);
     }
 
     if (field.m_default_value.has_value())
     {
-        validate_value_against_field(
-            field, field.m_default_value.value(), field_path + " (default)");
+        validate_value_against_field(field, field.m_default_value.value(),
+                                     field_path + " (default)");
     }
 }
 
@@ -1655,8 +1635,8 @@ inline void validate_schema_definition(const Schema& schema, std::string_view pa
     {
         if (!names.insert(field.m_name).second)
         {
-            throw Error("Schema has duplicate field '" +
-                        child_parameter_path(path, field.m_name) + "'");
+            throw Error("Schema has duplicate field '" + child_parameter_path(path, field.m_name) +
+                        "'");
         }
 
         validate_field_definition(field, path, false);
@@ -1672,8 +1652,7 @@ inline void validate_schema_definition(const Schema& schema, std::string_view pa
     if (schema.extra_entry_field.has_value())
     {
         validate_field_definition(*schema.extra_entry_field,
-                                  child_parameter_path(path, "<map entry>"),
-                                  true);
+                                  child_parameter_path(path, "<map entry>"), true);
     }
     else if (schema.extra_entry_type.has_value())
     {
@@ -1684,26 +1663,28 @@ inline void validate_schema_definition(const Schema& schema, std::string_view pa
 
 inline void validate_type_definition(const Type& type, std::string_view path)
 {
-    type.visit([&](const auto& value) {
-        using T = std::decay_t<decltype(value)>;
+    type.visit(
+        [&](const auto& value)
+        {
+            using T = std::decay_t<decltype(value)>;
 
-        if constexpr (std::is_same_v<T, ArrayType>)
-        {
-            validate_type_definition(*value.element_type, path);
-        }
-        else if constexpr (std::is_same_v<T, TableType>)
-        {
-            validate_schema_definition(*value.schema, path);
-        }
-        else if constexpr (std::is_same_v<T, TaggedTableType>)
-        {
-            for (const auto& tag : sorted_names(value.alternatives))
+            if constexpr (std::is_same_v<T, ArrayType>)
             {
-                validate_schema_definition(
-                    *value.alternatives.at(tag), child_parameter_path(path, tag));
+                validate_type_definition(*value.element_type, path);
             }
-        }
-    });
+            else if constexpr (std::is_same_v<T, TableType>)
+            {
+                validate_schema_definition(*value.schema, path);
+            }
+            else if constexpr (std::is_same_v<T, TaggedTableType>)
+            {
+                for (const auto& tag : sorted_names(value.alternatives))
+                {
+                    validate_schema_definition(*value.alternatives.at(tag),
+                                               child_parameter_path(path, tag));
+                }
+            }
+        });
 }
 
 inline void Schema::validate() const
@@ -1726,21 +1707,47 @@ namespace tiny_schema
 struct Config;
 
 template <typename T>
-concept ConvertibleToConfig = requires(const T& value)
-{
+concept ConvertibleToConfig = requires(const T& value) {
     { value.to_config() } -> std::same_as<Config>;
 };
 
-inline Value to_value(const Value& value) { return value; }
-inline Value to_value(const Scalar& value) { return Value{value}; }
-inline Value to_value(const TableValue& values) { return Value{values}; }
+inline Value to_value(const Value& value)
+{
+    return value;
+}
+inline Value to_value(const Scalar& value)
+{
+    return Value{value};
+}
+inline Value to_value(const TableValue& values)
+{
+    return Value{values};
+}
 inline Value to_value(const Config& value);
-inline Value to_value(const char* value) { return Value{Scalar{std::string{value}}}; }
-inline Value to_value(std::string_view value) { return Value{Scalar{std::string{value}}}; }
-inline Value to_value(const std::string& value) { return Value{Scalar{value}}; }
-inline Value to_value(bool value) { return Value{Scalar{value}}; }
-inline Value to_value(double value) { return Value{Scalar{value}}; }
-inline Value to_value(float value) { return Value{Scalar{static_cast<double>(value)}}; }
+inline Value to_value(const char* value)
+{
+    return Value{Scalar{std::string{value}}};
+}
+inline Value to_value(std::string_view value)
+{
+    return Value{Scalar{std::string{value}}};
+}
+inline Value to_value(const std::string& value)
+{
+    return Value{Scalar{value}};
+}
+inline Value to_value(bool value)
+{
+    return Value{Scalar{value}};
+}
+inline Value to_value(double value)
+{
+    return Value{Scalar{value}};
+}
+inline Value to_value(float value)
+{
+    return Value{Scalar{static_cast<double>(value)}};
+}
 
 template <typename T>
     requires(std::is_integral_v<T> && !std::is_same_v<T, bool>)
@@ -1810,7 +1817,7 @@ Value to_value(const std::unordered_map<std::string, T, Hash, Equal, Allocator>&
 struct TableEntry
 {
     std::string key;
-    Value       value;
+    Value value;
 
     template <typename T>
     TableEntry(std::string key, T&& value)
@@ -1848,9 +1855,9 @@ Value make_array(const std::array<T, N>& values)
 // a map schema before knowing the full type
 inline std::shared_ptr<Schema> make_open_table_schema(const Type& value_type)
 {
-    auto res                 = std::make_shared<Schema>();
+    auto res = std::make_shared<Schema>();
     res->allow_extra_entries = true;
-    res->extra_entry_type    = value_type;
+    res->extra_entry_type = value_type;
     return res;
 }
 
@@ -1859,9 +1866,9 @@ inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field)
     if (!entry_field.m_unnamed)
         throw Error("A map entry field must be created with nullptr as its name");
 
-    auto res                 = std::make_shared<Schema>();
+    auto res = std::make_shared<Schema>();
     res->allow_extra_entries = true;
-    res->extra_entry_field   = entry_field;
+    res->extra_entry_field = entry_field;
     return res;
 }
 
@@ -1872,7 +1879,8 @@ inline std::string as_comma_separated_list(std::vector<std::string> values)
 
     for (std::size_t i = 0; i < values.size(); ++i)
     {
-        if (i != 0) res += ", ";
+        if (i != 0)
+            res += ", ";
         res += values[i];
     }
 
@@ -1882,7 +1890,8 @@ inline std::string as_comma_separated_list(std::vector<std::string> values)
 inline std::string scalar_to_string(const Scalar& scalar)
 {
     return std::visit(
-        [](const auto& value) -> std::string {
+        [](const auto& value) -> std::string
+        {
             using T = std::decay_t<decltype(value)>;
             if constexpr (std::is_same_v<T, std::string>)
                 return "'" + value + "'";
@@ -1911,7 +1920,6 @@ inline std::vector<std::string> sorted_names(
     return names;
 }
 
-
 }  // namespace tiny_schema
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Moritz Sallermann
@@ -1921,13 +1929,11 @@ inline std::vector<std::string> sorted_names(
 
 namespace tiny_schema
 {
-inline TableValue normalize_table_against_schema(const TableValue& raw_values,
-                                                        const Schema&   schema,
-                                                        std::string_view         path);
+inline TableValue normalize_table_against_schema(const TableValue& raw_values, const Schema& schema,
+                                                 std::string_view path);
 
-inline Value normalize_value_against_type(const Value& value,
-                                                      const Type&     type,
-                                                      std::string_view         path)
+inline Value normalize_value_against_type(const Value& value, const Type& type,
+                                          std::string_view path)
 {
     // Normalization recursively validates container shape and applies nested table schemas. It
     // returns a separate value tree so defaults can be inserted without mutating parser output.
@@ -1943,7 +1949,7 @@ inline Value normalize_value_against_type(const Value& value,
     if (type.holds<ArrayType>())
     {
         const auto& array_type = type.get<ArrayType>();
-        const auto& arr        = value.get<ArrayValue>();
+        const auto& arr = value.get<ArrayValue>();
 
         ArrayValue out;
         out.reserve(arr.size());
@@ -1951,8 +1957,7 @@ inline Value normalize_value_against_type(const Value& value,
         for (std::size_t i = 0; i < arr.size(); ++i)
         {
             out.push_back(
-                normalize_value_against_type(arr[i],
-                                             *array_type.element_type,
+                normalize_value_against_type(arr[i], *array_type.element_type,
                                              std::string{path} + "[" + std::to_string(i) + "]"));
         }
 
@@ -1965,22 +1970,21 @@ inline Value normalize_value_against_type(const Value& value,
 
         try
         {
-            return Value{normalize_table_against_schema(
-                value.get<TableValue>(), *table_type.schema, path)};
+            return Value{
+                normalize_table_against_schema(value.get<TableValue>(), *table_type.schema, path)};
         }
         catch (...)
         {
-            std::throw_with_nested(Error("Validation error when applying schema to '" +
-                                                      std::string{path} + "'"));
+            std::throw_with_nested(
+                Error("Validation error when applying schema to '" + std::string{path} + "'"));
         }
     }
 
     if (type.holds<TaggedTableType>())
     {
         const auto& tagged = type.get<TaggedTableType>();
-        const auto& table  = value.get<TableValue>();
-        const auto& tag    = std::get<std::string>(
-            table.at(tagged.discriminator).get<Scalar>());
+        const auto& table = value.get<TableValue>();
+        const auto& tag = std::get<std::string>(table.at(tagged.discriminator).get<Scalar>());
         const auto& schema = *tagged.alternatives.at(tag);
 
         try
@@ -1990,34 +1994,32 @@ inline Value normalize_value_against_type(const Value& value,
         catch (...)
         {
             std::throw_with_nested(Error("Validation error when applying tagged schema to '" +
-                                        std::string{path} + "'"));
+                                         std::string{path} + "'"));
         }
     }
 
-    throw Error("Internal error: unknown parameter type for parameter '" +
-                             std::string{path} + "'");
+    throw Error("Internal error: unknown parameter type for parameter '" + std::string{path} + "'");
 }
 
-inline TableValue normalize_table_against_schema(const TableValue& raw_values,
-                                                        const Schema&   schema,
-                                                        std::string_view         path)
+inline TableValue normalize_table_against_schema(const TableValue& raw_values, const Schema& schema,
+                                                 std::string_view path)
 {
-    TableValue               values_out{};
+    TableValue values_out{};
     std::unordered_set<std::string> known_names;
 
     for (const auto& desc : schema.fields)
     {
         if (!known_names.insert(desc.m_name).second)
         {
-            throw Error("Duplicate parameter field '" +
-                                     child_parameter_path(path, desc.m_name) + "'");
+            throw Error("Duplicate parameter field '" + child_parameter_path(path, desc.m_name) +
+                        "'");
         }
     }
 
     for (const auto& desc : schema.fields)
     {
         const std::string field_path = child_parameter_path(path, desc.m_name);
-        const auto        it              = raw_values.find(desc.m_name);
+        const auto it = raw_values.find(desc.m_name);
 
         Value value;
         if (it != raw_values.end())
@@ -2027,8 +2029,8 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values,
         else if (desc.m_optional)
             continue;
         else
-            throw Error("Missing required parameter '" + field_path +
-                        "' of type `" + parameter_type_name(desc.m_type) + "`");
+            throw Error("Missing required parameter '" + field_path + "' of type `" +
+                        parameter_type_name(desc.m_type) + "`");
 
         try
         {
@@ -2038,8 +2040,7 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values,
         }
         catch (...)
         {
-            std::throw_with_nested(
-                Error("Error while parsing parameter '" + field_path + "'"));
+            std::throw_with_nested(Error("Error while parsing parameter '" + field_path + "'"));
         }
     }
 
@@ -2059,27 +2060,23 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values,
 
         if (!schema.allow_extra_entries)
         {
-            throw Error(
-                "Unknown parameter '" + child_parameter_path(path, name) +
-                "'. Known parameters are: [" +
-                as_comma_separated_list(sorted_names(known_names)) + "]");
+            throw Error("Unknown parameter '" + child_parameter_path(path, name) +
+                        "'. Known parameters are: [" +
+                        as_comma_separated_list(sorted_names(known_names)) + "]");
         }
 
         if (schema.extra_entry_field.has_value())
         {
             const auto entry_path = child_parameter_path(path, name);
             validate_value_against_field(*schema.extra_entry_field, value, entry_path);
-            values_out.emplace(
-                name,
-                normalize_value_against_type(
-                    value, schema.extra_entry_field->m_type, entry_path));
+            values_out.emplace(name, normalize_value_against_type(
+                                         value, schema.extra_entry_field->m_type, entry_path));
         }
         else if (schema.extra_entry_type.has_value())
         {
-            values_out.emplace(
-                name,
-                normalize_value_against_type(
-                    value, schema.extra_entry_type.value(), child_parameter_path(path, name)));
+            values_out.emplace(name,
+                               normalize_value_against_type(value, schema.extra_entry_type.value(),
+                                                            child_parameter_path(path, name)));
         }
         else
         {
@@ -2095,19 +2092,17 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values,
         }
         catch (...)
         {
-            std::throw_with_nested(Error("Error while validating table '" +
-                                        (path.empty() ? std::string{"<root>"}
-                                                      : std::string{path}) +
-                                        "'"));
+            std::throw_with_nested(
+                Error("Error while validating table '" +
+                      (path.empty() ? std::string{"<root>"} : std::string{path}) + "'"));
         }
     }
 
     return values_out;
 }
 
-inline TableValue normalize_config_values(const TableValue& raw_values,
-                                          const Schema&     schema,
-                                          std::string_view  path)
+inline TableValue normalize_config_values(const TableValue& raw_values, const Schema& schema,
+                                          std::string_view path)
 {
     try
     {
@@ -2133,21 +2128,13 @@ inline TableValue normalize_config_values(const TableValue& raw_values,
 namespace tiny_schema
 {
 template <typename T>
-concept HasSchema = requires(Schema schema)
-{
-    {
-        T::schema()
-    }
-    ->std::same_as<Schema>;
+concept HasSchema = requires(Schema schema) {
+    { T::schema() } -> std::same_as<Schema>;
 };
 
 template <typename T>
-concept ConstructibleFromConfig = requires(const Config& config)
-{
-    {
-        T::from_config(config)
-    }
-    ->std::same_as<T>;
+concept ConstructibleFromConfig = requires(const Config& config) {
+    { T::from_config(config) } -> std::same_as<T>;
 };
 
 struct Config
@@ -2155,14 +2142,15 @@ struct Config
     // Construct this at the boundary between parsing and domain-object construction. After the
     // constructor succeeds, every declared key exists, defaults have been inserted, nested tables
     // are normalized, and field constraints have been checked.
-    Config(const TableValue& raw_values,
-                          const Schema&   schema,
-                          const std::string&       outer_name = "")
+    Config(const TableValue& raw_values, const Schema& schema, const std::string& outer_name = "")
         : values_(normalize_config_values(raw_values, schema, outer_name))
     {
     }
 
-    bool contains(std::string_view name) const { return values_.contains(std::string{name}); }
+    bool contains(std::string_view name) const
+    {
+        return values_.contains(std::string{name});
+    }
 
     const Value& at(std::string_view name) const
     {
@@ -2181,7 +2169,7 @@ struct Config
         if (!value.holds<TableValue>())
         {
             throw Error("Error when trying to access `" + std::string{name} +
-                                     "` with `get_table`. It is not a table.");
+                        "` with `get_table`. It is not a table.");
         }
 
         return Config(value.get<TableValue>());
@@ -2200,8 +2188,8 @@ struct Config
             if (!value.holds<TableValue>())
             {
                 throw Error("Error when trying to access `" + std::string{name} +
-                                         ". It is not a primitive type and therefore has to be "
-                                         "constructed from a table.");
+                            ". It is not a primitive type and therefore has to be "
+                            "constructed from a table.");
             }
 
             auto p = Config(value.get<TableValue>());
@@ -2212,8 +2200,8 @@ struct Config
             }
             catch (...)
             {
-                std::throw_with_nested(Error(
-                    "Error when applying `from_config` to '" + std::string{name} + "'"));
+                std::throw_with_nested(
+                    Error("Error when applying `from_config` to '" + std::string{name} + "'"));
             }
         }
         else
@@ -2231,8 +2219,7 @@ struct Config
 
         if (!value.holds<ArrayValue>())
         {
-            throw Error("Expected parameter '" + std::string{name} +
-                                     "' to be an array");
+            throw Error("Expected parameter '" + std::string{name} + "' to be an array");
         }
 
         if constexpr (ConstructibleFromConfig<T>)
@@ -2248,20 +2235,19 @@ struct Config
 
                 if (!elem.holds<TableValue>())
                 {
-                    throw Error("Expected element '" + std::string{name} + "[" +
-                                             std::to_string(i) + "]' to be a table");
+                    throw Error("Expected element '" + std::string{name} + "[" + std::to_string(i) +
+                                "]' to be a table");
                 }
 
                 try
                 {
-                    out.push_back(T::from_config(
-                        Config{elem.get<TableValue>(), T::schema()}));
+                    out.push_back(T::from_config(Config{elem.get<TableValue>(), T::schema()}));
                 }
                 catch (...)
                 {
-                    std::throw_with_nested(
-                        Error("Error when applying `from_config` to '" +
-                                           std::string{name} + "[" + std::to_string(i) + "]'"));
+                    std::throw_with_nested(Error("Error when applying `from_config` to '" +
+                                                 std::string{name} + "[" + std::to_string(i) +
+                                                 "]'"));
                 }
             }
 
@@ -2294,8 +2280,7 @@ struct Config
 
         if (!value.holds<TableValue>())
         {
-            throw Error("Expected parameter '" + std::string{name} +
-                                     "' to be a table");
+            throw Error("Expected parameter '" + std::string{name} + "' to be a table");
         }
 
         const auto& tbl = value.get<TableValue>();
@@ -2310,20 +2295,18 @@ struct Config
                 if (!elem.template holds<TableValue>())
                 {
                     throw Error("Expected entry '" + std::string{name} + "." + key +
-                                             "' to be a table");
+                                "' to be a table");
                 }
 
                 try
                 {
-                    out.emplace(key,
-                                T::from_config(Config{
-                                    elem.template get<TableValue>(), T::schema()}));
+                    out.emplace(
+                        key, T::from_config(Config{elem.template get<TableValue>(), T::schema()}));
                 }
                 catch (...)
                 {
-                    std::throw_with_nested(
-                        Error("Error when applying `from_config` to '" +
-                                           std::string{name} + "." + key + "'"));
+                    std::throw_with_nested(Error("Error when applying `from_config` to '" +
+                                                 std::string{name} + "." + key + "'"));
                 }
             }
             else
@@ -2335,7 +2318,10 @@ struct Config
         return out;
     }
 
-    const TableValue& values() const { return values_; }
+    const TableValue& values() const
+    {
+        return values_;
+    }
 
    private:
     TableValue values_;
@@ -2348,7 +2334,6 @@ inline Value to_value(const Config& value)
 {
     return to_value(value.values());
 }
-
 
 }  // namespace tiny_schema
 // SPDX-License-Identifier: MIT
@@ -2367,77 +2352,84 @@ namespace toml
 {
 inline TableValue to_raw_parameters(const ::toml::table& tbl);
 
-inline Scalar node_to_raw_single(const ::toml::node& node,
-                                 const std::string& key)
+inline Scalar node_to_raw_single(const ::toml::node& node, const std::string& key)
 {
-  if (node.is_floating_point())
-    return *node.value<double>();
-  if (node.is_integer())
-    return *node.value<std::int64_t>();
-  if (node.is_boolean())
-    return *node.value<bool>();
-  if (node.is_string())
-    return *node.value<std::string>();
+    if (node.is_floating_point())
+        return *node.value<double>();
+    if (node.is_integer())
+        return *node.value<std::int64_t>();
+    if (node.is_boolean())
+        return *node.value<bool>();
+    if (node.is_string())
+        return *node.value<std::string>();
 
-  throw Error("Unsupported scalar value for parameter '" + key + "'");
+    throw Error("Unsupported scalar value for parameter '" + key + "'");
 }
 
 inline Value node_to_raw_value(const ::toml::node& node, const std::string& key)
 {
-  if (const auto *tbl = node.as_table()) {
-    return to_raw_parameters(*tbl);
-  }
-
-  if (const auto *arr = node.as_array()) {
-    ArrayValue values;
-    values.reserve(arr->size());
-
-    for (const auto &elem : *arr) {
-      values.push_back(node_to_raw_value(elem, key));
+    if (const auto* tbl = node.as_table())
+    {
+        return to_raw_parameters(*tbl);
     }
 
-    return Value{std::move(values)};
-  }
+    if (const auto* arr = node.as_array())
+    {
+        ArrayValue values;
+        values.reserve(arr->size());
 
-  return Value{node_to_raw_single(node, key)};
+        for (const auto& elem : *arr)
+        {
+            values.push_back(node_to_raw_value(elem, key));
+        }
+
+        return Value{std::move(values)};
+    }
+
+    return Value{node_to_raw_single(node, key)};
 }
 
 inline TableValue to_raw_parameters(const ::toml::table& tbl)
 {
-  TableValue values{};
+    TableValue values{};
 
-  for (const auto &[name, node] : tbl) {
-    const auto key = std::string{name.str()};
-    values.emplace(key, node_to_raw_value(node, key));
-  }
+    for (const auto& [name, node] : tbl)
+    {
+        const auto key = std::string{name.str()};
+        values.emplace(key, node_to_raw_value(node, key));
+    }
 
-  return values;
+    return values;
 }
 
 inline TableValue from_file(const std::string_view filename)
 {
-  try {
-    auto tbl = ::toml::parse_file(filename);
-    return to_raw_parameters(tbl);
-  } catch (...) {
-    std::throw_with_nested(Error("Error when trying to parse " +
-                                              std::string{filename}));
-  }
+    try
+    {
+        auto tbl = ::toml::parse_file(filename);
+        return to_raw_parameters(tbl);
+    }
+    catch (...)
+    {
+        std::throw_with_nested(Error("Error when trying to parse " + std::string{filename}));
+    }
 }
 
 // Load a domain object through the same schema and construction protocol used by Config.
 template <typename T>
-  requires HasSchema<T> && ConstructibleFromConfig<T>
+    requires HasSchema<T> && ConstructibleFromConfig<T>
 T load(std::string_view filename)
 {
-  try {
-    const Config config(from_file(filename), T::schema(),
-                        std::string{filename});
-    return T::from_config(config);
-  } catch (...) {
-    std::throw_with_nested(Error("Error when loading configuration from " +
-                                 std::string{filename}));
-  }
+    try
+    {
+        const Config config(from_file(filename), T::schema(), std::string{filename});
+        return T::from_config(config);
+    }
+    catch (...)
+    {
+        std::throw_with_nested(
+            Error("Error when loading configuration from " + std::string{filename}));
+    }
 }
 
 // Convert values to an independent TOML tree. Tables also represent named maps.
@@ -2447,97 +2439,110 @@ namespace detail
 {
 inline ::toml::array raw_array_to_table(const ArrayValue& values)
 {
-  ::toml::array result;
-  for (const auto &value : values) {
-    if (value.holds<TableValue>()) {
-      result.push_back(to_table(value.get<TableValue>()));
-    } else if (value.holds<ArrayValue>()) {
-      result.push_back(raw_array_to_table(value.get<ArrayValue>()));
-    } else {
-      std::visit([&](const auto &scalar) { result.push_back(scalar); },
-                 value.get<Scalar>());
+    ::toml::array result;
+    for (const auto& value : values)
+    {
+        if (value.holds<TableValue>())
+        {
+            result.push_back(to_table(value.get<TableValue>()));
+        }
+        else if (value.holds<ArrayValue>())
+        {
+            result.push_back(raw_array_to_table(value.get<ArrayValue>()));
+        }
+        else
+        {
+            std::visit([&](const auto& scalar) { result.push_back(scalar); }, value.get<Scalar>());
+        }
     }
-  }
-  return result;
+    return result;
 }
 }  // namespace detail
 
 inline ::toml::table to_table(const TableValue& values)
 {
-  ::toml::table result;
-  for (const auto& entry : values) {
-    const auto& name = entry.first;
-    const auto& value = entry.second;
-    if (value.holds<TableValue>()) {
-      result.insert(name, to_table(value.get<TableValue>()));
-    } else if (value.holds<ArrayValue>()) {
-      result.insert(name, detail::raw_array_to_table(value.get<ArrayValue>()));
-    } else {
-      std::visit([&](const auto &scalar) { result.insert(name, scalar); },
-                 value.get<Scalar>());
+    ::toml::table result;
+    for (const auto& entry : values)
+    {
+        const auto& name = entry.first;
+        const auto& value = entry.second;
+        if (value.holds<TableValue>())
+        {
+            result.insert(name, to_table(value.get<TableValue>()));
+        }
+        else if (value.holds<ArrayValue>())
+        {
+            result.insert(name, detail::raw_array_to_table(value.get<ArrayValue>()));
+        }
+        else
+        {
+            std::visit([&](const auto& scalar) { result.insert(name, scalar); },
+                       value.get<Scalar>());
+        }
     }
-  }
-  return result;
+    return result;
 }
 
 // Normalized values include defaults, including those in nested tables.
 inline ::toml::table to_table(const Config& parameters)
 {
-  return to_table(parameters.values());
+    return to_table(parameters.values());
 }
 
 template <ConvertibleToConfig T>
 ::toml::table to_table(const T& value)
 {
-  return to_table(value.to_config());
+    return to_table(value.to_config());
 }
 
 inline std::string to_string(const TableValue& values)
 {
-  std::ostringstream output;
-  output.exceptions(std::ios::failbit | std::ios::badbit);
-  output << ::toml::toml_formatter{to_table(values)};
-  return output.str();
+    std::ostringstream output;
+    output.exceptions(std::ios::failbit | std::ios::badbit);
+    output << ::toml::toml_formatter{to_table(values)};
+    return output.str();
 }
 
 inline std::string to_string(const Config& parameters)
 {
-  return to_string(parameters.values());
+    return to_string(parameters.values());
 }
 
 template <ConvertibleToConfig T>
 std::string to_string(const T& value)
 {
-  return to_string(value.to_config());
+    return to_string(value.to_config());
 }
 
 // Creates or overwrites the file. I/O failures (including close) are reported;
 // writing is not atomic, so an I/O failure may leave a partial file.
 inline void write_file(const TableValue& values, std::string_view filename)
 {
-  try {
-    // Finish conversion before opening/truncating the destination.
-    const auto text = to_string(values);
-    std::ofstream output;
-    output.exceptions(std::ios::failbit | std::ios::badbit);
-    output.open(std::string{filename}, std::ios::out | std::ios::binary | std::ios::trunc);
-    output << text;
-    output.close();
-  } catch (...) {
-    std::throw_with_nested(Error("Error when trying to write " +
-                                              std::string{filename}));
-  }
+    try
+    {
+        // Finish conversion before opening/truncating the destination.
+        const auto text = to_string(values);
+        std::ofstream output;
+        output.exceptions(std::ios::failbit | std::ios::badbit);
+        output.open(std::string{filename}, std::ios::out | std::ios::binary | std::ios::trunc);
+        output << text;
+        output.close();
+    }
+    catch (...)
+    {
+        std::throw_with_nested(Error("Error when trying to write " + std::string{filename}));
+    }
 }
 
 inline void write_file(const Config& parameters, std::string_view filename)
 {
-  write_file(parameters.values(), filename);
+    write_file(parameters.values(), filename);
 }
 
 template <ConvertibleToConfig T>
 void write_file(const T& value, std::string_view filename)
 {
-  write_file(value.to_config(), filename);
+    write_file(value.to_config(), filename);
 }
 
 }  // namespace toml

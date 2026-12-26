@@ -29,15 +29,14 @@ namespace tiny_schema
 {
 class Error : public std::runtime_error
 {
-public:
+   public:
     using std::runtime_error::runtime_error;
 };
 
 namespace detail
 {
-inline void append_formatted_error(std::string& output,
-                                   const std::exception& error,
-                                   std::size_t            depth)
+inline void append_formatted_error(std::string& output, const std::exception& error,
+                                   std::size_t depth)
 {
     if (depth != 0)
     {
@@ -90,25 +89,25 @@ inline std::string format_error(const std::exception& error)
 // tagged structs for 'kind -> types'
 struct FloatKind
 {
-    using value_t                          = double;
+    using value_t = double;
     static constexpr std::string_view name = "Float";
 };
 
 struct IntKind
 {
-    using value_t                          = std::int64_t;
+    using value_t = std::int64_t;
     static constexpr std::string_view name = "Int";
 };
 
 struct BoolKind
 {
-    using value_t                          = bool;
+    using value_t = bool;
     static constexpr std::string_view name = "Bool";
 };
 
 struct StringKind
 {
-    using value_t                          = std::string;
+    using value_t = std::string;
     static constexpr std::string_view name = "String";
 };
 
@@ -221,13 +220,11 @@ struct Type
         return Type{SingleType{kind}};
     }
 
-    static Type array(Type element,
-                      std::optional<std::size_t> exact_elements = std::nullopt,
+    static Type array(Type element, std::optional<std::size_t> exact_elements = std::nullopt,
                       bool rectangular = false)
     {
-        return Type{ArrayType{std::make_shared<Type>(std::move(element)),
-                              exact_elements,
-                              rectangular}};
+        return Type{
+            ArrayType{std::make_shared<Type>(std::move(element)), exact_elements, rectangular}};
     }
 
     static Type table(const Schema& schema)
@@ -237,7 +234,8 @@ struct Type
 
     static Type table(std::shared_ptr<Schema> schema)
     {
-        if (!schema) throw Error("A table schema cannot be null");
+        if (!schema)
+            throw Error("A table schema cannot be null");
         return Type{TableType{std::move(schema)}};
     }
 
@@ -245,8 +243,10 @@ struct Type
     static Type tagged(std::string discriminator,
                        std::unordered_map<std::string, std::shared_ptr<Schema>> alternatives)
     {
-        if (discriminator.empty()) throw Error("A tagged table discriminator cannot be empty");
-        if (alternatives.empty()) throw Error("A tagged table needs at least one alternative");
+        if (discriminator.empty())
+            throw Error("A tagged table discriminator cannot be empty");
+        if (alternatives.empty())
+            throw Error("A tagged table needs at least one alternative");
         return Type{TaggedTableType{std::move(discriminator), std::move(alternatives)}};
     }
 
@@ -266,8 +266,8 @@ struct Value;
 
 // These are the containers
 using Scalar = std::variant<double, std::int64_t, bool, std::string>;
-using ArrayValue  = std::vector<Value>;
-using TableValue  = std::unordered_map<std::string, Value>;
+using ArrayValue = std::vector<Value>;
+using TableValue = std::unordered_map<std::string, Value>;
 
 // Since `Value` is an incomplete type at this point, we use pointers
 using ArrayValuePtr = std::shared_ptr<ArrayValue>;
@@ -285,22 +285,17 @@ struct Value
     Value(Value&&) noexcept = default;
     Value& operator=(const Value& other)
     {
-        if (this != &other) value_ = clone_storage(other);
+        if (this != &other)
+            value_ = clone_storage(other);
         return *this;
     }
     Value& operator=(Value&&) noexcept = default;
 
     Value(Scalar single) : value_(std::move(single)) {}
 
-    Value(ArrayValue array)
-        : value_(std::make_shared<ArrayValue>(std::move(array)))
-    {
-    }
+    Value(ArrayValue array) : value_(std::make_shared<ArrayValue>(std::move(array))) {}
 
-    Value(TableValue table)
-        : value_(std::make_shared<TableValue>(std::move(table)))
-    {
-    }
+    Value(TableValue table) : value_(std::make_shared<TableValue>(std::move(table))) {}
 
     template <typename T>
     bool holds() const
@@ -373,34 +368,37 @@ struct Value
 
 inline Value::storage_t Value::clone_storage(const Value& source)
 {
-    return source.visit([](const auto& value) -> storage_t {
-        using T = std::decay_t<decltype(value)>;
+    return source.visit(
+        [](const auto& value) -> storage_t
+        {
+            using T = std::decay_t<decltype(value)>;
 
-        if constexpr (std::is_same_v<T, Scalar>)
-        {
-            return value;
-        }
-        else if constexpr (std::is_same_v<T, ArrayValuePtr>)
-        {
-            ArrayValue copy;
-            copy.reserve(value->size());
-            for (const auto& entry : *value) copy.push_back(entry);
-            return std::make_shared<ArrayValue>(std::move(copy));
-        }
-        else
-        {
-            TableValue copy;
-            copy.reserve(value->size());
-            for (const auto& [key, entry] : *value) copy.emplace(key, entry);
-            return std::make_shared<TableValue>(std::move(copy));
-        }
-    });
+            if constexpr (std::is_same_v<T, Scalar>)
+            {
+                return value;
+            }
+            else if constexpr (std::is_same_v<T, ArrayValuePtr>)
+            {
+                ArrayValue copy;
+                copy.reserve(value->size());
+                for (const auto& entry : *value) copy.push_back(entry);
+                return std::make_shared<ArrayValue>(std::move(copy));
+            }
+            else
+            {
+                TableValue copy;
+                copy.reserve(value->size());
+                for (const auto& [key, entry] : *value) copy.emplace(key, entry);
+                return std::make_shared<TableValue>(std::move(copy));
+            }
+        });
 }
 
 inline SingleParameterKind raw_single_to_kind(const Scalar& raw)
 {
     return std::visit(
-        [](const auto& x) -> SingleParameterKind {
+        [](const auto& x) -> SingleParameterKind
+        {
             using T = std::decay_t<decltype(x)>;
             return KindOf_t<T>{};
         },
@@ -410,7 +408,8 @@ inline SingleParameterKind raw_single_to_kind(const Scalar& raw)
 inline std::string_view single_kind_to_str(const SingleParameterKind& kind)
 {
     return std::visit(
-        [](const auto& x) -> std::string_view {
+        [](const auto& x) -> std::string_view
+        {
             using T = std::decay_t<decltype(x)>;
             return T::name;
         },
@@ -424,49 +423,53 @@ inline bool is_same_kind(const SingleParameterKind& a, const SingleParameterKind
 
 inline std::string parameter_type_name(const Type& type)
 {
-    return type.visit([](const auto& t) -> std::string {
-        using T = std::decay_t<decltype(t)>;
+    return type.visit(
+        [](const auto& t) -> std::string
+        {
+            using T = std::decay_t<decltype(t)>;
 
-        if constexpr (std::is_same_v<T, SingleType>)
-        {
-            return std::string{single_kind_to_str(t.kind)};
-        }
-        else if constexpr (std::is_same_v<T, ArrayType>)
-        {
-            std::string result = "array<" + parameter_type_name(*t.element_type) + ">";
-            if (t.exact_elements.has_value())
-                result += "[" + std::to_string(t.exact_elements.value()) + "]";
-            return result;
-        }
-        else if constexpr (std::is_same_v<T, TableType>)
-        {
-            return "table";
-        }
-        else if constexpr (std::is_same_v<T, TaggedTableType>)
-        {
-            return "tagged table";
-        }
-    });
+            if constexpr (std::is_same_v<T, SingleType>)
+            {
+                return std::string{single_kind_to_str(t.kind)};
+            }
+            else if constexpr (std::is_same_v<T, ArrayType>)
+            {
+                std::string result = "array<" + parameter_type_name(*t.element_type) + ">";
+                if (t.exact_elements.has_value())
+                    result += "[" + std::to_string(t.exact_elements.value()) + "]";
+                return result;
+            }
+            else if constexpr (std::is_same_v<T, TableType>)
+            {
+                return "table";
+            }
+            else if constexpr (std::is_same_v<T, TaggedTableType>)
+            {
+                return "tagged table";
+            }
+        });
 }
 
 inline std::string raw_value_type_name(const Value& value)
 {
-    return value.visit([](const auto& x) -> std::string {
-        using T = std::decay_t<decltype(x)>;
+    return value.visit(
+        [](const auto& x) -> std::string
+        {
+            using T = std::decay_t<decltype(x)>;
 
-        if constexpr (std::is_same_v<T, Scalar>)
-        {
-            return "single<" + std::string(single_kind_to_str(raw_single_to_kind(x))) + ">";
-        }
-        else if constexpr (std::is_same_v<T, ArrayValuePtr>)
-        {
-            return "array";
-        }
-        else if constexpr (std::is_same_v<T, TableValuePtr>)
-        {
-            return "table";
-        }
-    });
+            if constexpr (std::is_same_v<T, Scalar>)
+            {
+                return "single<" + std::string(single_kind_to_str(raw_single_to_kind(x))) + ">";
+            }
+            else if constexpr (std::is_same_v<T, ArrayValuePtr>)
+            {
+                return "array";
+            }
+            else if constexpr (std::is_same_v<T, TableValuePtr>)
+            {
+                return "table";
+            }
+        });
 }
 
 inline std::string raw_parameter_table_to_string(const TableValue& tbl)
@@ -485,21 +488,24 @@ inline std::string raw_parameter_table_to_string(const TableValue& tbl)
 }
 
 inline std::shared_ptr<Schema> make_open_table_schema(
-    const Type& value_type);  // we need this forward declaration to be able to create
-                                       // a map schema before knowing the full type
+    const Type& value_type);  // we need this forward declaration to be able to
+                              // create a map schema before knowing the full type
 struct Field;
 inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field);
 
 inline bool has_scalar_leaves_only(const Type& type)
 {
-    if (type.holds<SingleType>()) return true;
-    if (type.holds<ArrayType>()) return has_scalar_leaves_only(*type.get<ArrayType>().element_type);
+    if (type.holds<SingleType>())
+        return true;
+    if (type.holds<ArrayType>())
+        return has_scalar_leaves_only(*type.get<ArrayType>().element_type);
     return false;
 }
 
 inline std::optional<SingleParameterKind> scalar_leaf_kind(const Type& type)
 {
-    if (type.holds<SingleType>()) return type.get<SingleType>().kind;
+    if (type.holds<SingleType>())
+        return type.get<SingleType>().kind;
     if (type.holds<ArrayType>())
         return scalar_leaf_kind(*type.get<ArrayType>().element_type);
     return std::nullopt;
@@ -507,8 +513,7 @@ inline std::optional<SingleParameterKind> scalar_leaf_kind(const Type& type)
 
 inline bool is_numeric_kind(const SingleParameterKind& kind)
 {
-    return std::holds_alternative<FloatKind>(kind) ||
-           std::holds_alternative<IntKind>(kind);
+    return std::holds_alternative<FloatKind>(kind) || std::holds_alternative<IntKind>(kind);
 }
 
 inline std::string scalar_to_string(const Scalar& scalar);

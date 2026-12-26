@@ -526,6 +526,22 @@ python scripts/amalgamate.py
 python scripts/amalgamate.py --check
 ```
 
+Install and enable the repository's pre-commit hooks:
+
+```sh
+python -m pip install pre-commit
+pre-commit install
+```
+
+The pinned `clang-format` hook downloads and manages its own formatter version;
+no system `clang-format` installation is required.
+
+The hooks run `clang-format` on changed C++ files and regenerate the single
+header when modular headers change. If regeneration changes the header, the
+commit stops so the updated artifact can be reviewed and staged explicitly.
+Run all hooks manually with `pre-commit run --all-files`. CI performs the
+single-header check for contributors who do not install the hooks.
+
 CI checks that the committed single header is current and compiles it separately
 from the modular headers.
 

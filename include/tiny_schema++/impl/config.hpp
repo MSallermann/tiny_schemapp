@@ -9,21 +9,13 @@
 namespace tiny_schema
 {
 template <typename T>
-concept HasSchema = requires(Schema schema)
-{
-    {
-        T::schema()
-    }
-    ->std::same_as<Schema>;
+concept HasSchema = requires(Schema schema) {
+    { T::schema() } -> std::same_as<Schema>;
 };
 
 template <typename T>
-concept ConstructibleFromConfig = requires(const Config& config)
-{
-    {
-        T::from_config(config)
-    }
-    ->std::same_as<T>;
+concept ConstructibleFromConfig = requires(const Config& config) {
+    { T::from_config(config) } -> std::same_as<T>;
 };
 
 struct Config
@@ -31,14 +23,15 @@ struct Config
     // Construct this at the boundary between parsing and domain-object construction. After the
     // constructor succeeds, every declared key exists, defaults have been inserted, nested tables
     // are normalized, and field constraints have been checked.
-    Config(const TableValue& raw_values,
-                          const Schema&   schema,
-                          const std::string&       outer_name = "")
+    Config(const TableValue& raw_values, const Schema& schema, const std::string& outer_name = "")
         : values_(normalize_config_values(raw_values, schema, outer_name))
     {
     }
 
-    bool contains(std::string_view name) const { return values_.contains(std::string{name}); }
+    bool contains(std::string_view name) const
+    {
+        return values_.contains(std::string{name});
+    }
 
     const Value& at(std::string_view name) const
     {
@@ -57,7 +50,7 @@ struct Config
         if (!value.holds<TableValue>())
         {
             throw Error("Error when trying to access `" + std::string{name} +
-                                     "` with `get_table`. It is not a table.");
+                        "` with `get_table`. It is not a table.");
         }
 
         return Config(value.get<TableValue>());
@@ -76,8 +69,8 @@ struct Config
             if (!value.holds<TableValue>())
             {
                 throw Error("Error when trying to access `" + std::string{name} +
-                                         ". It is not a primitive type and therefore has to be "
-                                         "constructed from a table.");
+                            ". It is not a primitive type and therefore has to be "
+                            "constructed from a table.");
             }
 
             auto p = Config(value.get<TableValue>());
@@ -88,8 +81,8 @@ struct Config
             }
             catch (...)
             {
-                std::throw_with_nested(Error(
-                    "Error when applying `from_config` to '" + std::string{name} + "'"));
+                std::throw_with_nested(
+                    Error("Error when applying `from_config` to '" + std::string{name} + "'"));
             }
         }
         else
@@ -107,8 +100,7 @@ struct Config
 
         if (!value.holds<ArrayValue>())
         {
-            throw Error("Expected parameter '" + std::string{name} +
-                                     "' to be an array");
+            throw Error("Expected parameter '" + std::string{name} + "' to be an array");
         }
 
         if constexpr (ConstructibleFromConfig<T>)
@@ -124,20 +116,19 @@ struct Config
 
                 if (!elem.holds<TableValue>())
                 {
-                    throw Error("Expected element '" + std::string{name} + "[" +
-                                             std::to_string(i) + "]' to be a table");
+                    throw Error("Expected element '" + std::string{name} + "[" + std::to_string(i) +
+                                "]' to be a table");
                 }
 
                 try
                 {
-                    out.push_back(T::from_config(
-                        Config{elem.get<TableValue>(), T::schema()}));
+                    out.push_back(T::from_config(Config{elem.get<TableValue>(), T::schema()}));
                 }
                 catch (...)
                 {
-                    std::throw_with_nested(
-                        Error("Error when applying `from_config` to '" +
-                                           std::string{name} + "[" + std::to_string(i) + "]'"));
+                    std::throw_with_nested(Error("Error when applying `from_config` to '" +
+                                                 std::string{name} + "[" + std::to_string(i) +
+                                                 "]'"));
                 }
             }
 
@@ -170,8 +161,7 @@ struct Config
 
         if (!value.holds<TableValue>())
         {
-            throw Error("Expected parameter '" + std::string{name} +
-                                     "' to be a table");
+            throw Error("Expected parameter '" + std::string{name} + "' to be a table");
         }
 
         const auto& tbl = value.get<TableValue>();
@@ -186,20 +176,18 @@ struct Config
                 if (!elem.template holds<TableValue>())
                 {
                     throw Error("Expected entry '" + std::string{name} + "." + key +
-                                             "' to be a table");
+                                "' to be a table");
                 }
 
                 try
                 {
-                    out.emplace(key,
-                                T::from_config(Config{
-                                    elem.template get<TableValue>(), T::schema()}));
+                    out.emplace(
+                        key, T::from_config(Config{elem.template get<TableValue>(), T::schema()}));
                 }
                 catch (...)
                 {
-                    std::throw_with_nested(
-                        Error("Error when applying `from_config` to '" +
-                                           std::string{name} + "." + key + "'"));
+                    std::throw_with_nested(Error("Error when applying `from_config` to '" +
+                                                 std::string{name} + "." + key + "'"));
                 }
             }
             else
@@ -211,7 +199,10 @@ struct Config
         return out;
     }
 
-    const TableValue& values() const { return values_; }
+    const TableValue& values() const
+    {
+        return values_;
+    }
 
    private:
     TableValue values_;
@@ -224,6 +215,5 @@ inline Value to_value(const Config& value)
 {
     return to_value(value.values());
 }
-
 
 }  // namespace tiny_schema
