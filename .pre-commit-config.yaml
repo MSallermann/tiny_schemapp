@@ -10,7 +10,7 @@ repos:
     hooks:
       - id: single-header
         name: Update single-header distribution
-        entry: sh .githooks/pre-commit
-        language: system
-        files: ^(include/|scripts/amalgamate\.py|single_include/tiny_schema\.hpp$)
+        entry: python scripts/amalgamate.py
+        language: python
+        files: ^(include/|scripts/amalgamate\.py$|single_include/tiny_schema\.hpp$)
         pass_filenames: false

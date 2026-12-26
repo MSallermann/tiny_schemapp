@@ -1466,6 +1466,8 @@ inline void validate_value_against_field(const Field& desc, const Value& value,
 
 namespace tiny_schema
 {
+struct Config;
+
 struct Schema
 {
     // Closed schemas reject keys not listed in fields. Map fields internally use an
@@ -1476,13 +1478,13 @@ struct Schema
     bool allow_extra_entries = false;
     std::optional<Type> extra_entry_type = std::nullopt;
     std::optional<Field> extra_entry_field = std::nullopt;
-    // Validators see the normalized table, so defaults and nested validation are already done.
-    std::vector<std::function<void(const TableValue&, std::string_view)>> validators;
+    // Validators see normalized values after defaults and nested validation.
+    std::vector<std::function<void(const Config&, std::string_view)>> validators;
 
     Schema() = default;
     Schema(std::initializer_list<Field> init) : fields(init) {}
 
-    Schema& add_validator(std::function<void(const TableValue&, std::string_view)> validator)
+    Schema& add_validator(std::function<void(const Config&, std::string_view)> validator)
     {
         if (!validator)
             throw Error("A schema validator cannot be empty");
@@ -1957,6 +1959,10 @@ inline std::vector<std::string> sorted_names(
 
 namespace tiny_schema
 {
+// Defined after Config so callbacks can use its typed accessors.
+inline TableValue run_schema_validators(TableValue values, const Schema& schema,
+                                        std::string_view path);
+
 inline TableValue normalize_table_against_schema(const TableValue& raw_values, const Schema& schema,
                                                  std::string_view path);
 
@@ -2112,21 +2118,7 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
         }
     }
 
-    for (const auto& validator : schema.validators)
-    {
-        try
-        {
-            validator(values_out, path);
-        }
-        catch (...)
-        {
-            std::throw_with_nested(
-                Error("Error while validating table '" +
-                      (path.empty() ? std::string{"<root>"} : std::string{path}) + "'"));
-        }
-    }
-
-    return values_out;
+    return run_schema_validators(std::move(values_out), schema, path);
 }
 
 inline TableValue normalize_config_values(const TableValue& raw_values, const Schema& schema,
@@ -2355,8 +2347,36 @@ struct Config
     TableValue values_;
 
     // private constructor, that circumvents validation
-    Config(const TableValue& raw_values) : values_(raw_values) {}
+    Config(TableValue values) : values_(std::move(values)) {}
+
+    friend TableValue run_schema_validators(TableValue values, const Schema& schema,
+                                            std::string_view path);
 };
+
+inline TableValue run_schema_validators(TableValue values, const Schema& schema,
+                                        std::string_view path)
+{
+    if (schema.validators.empty())
+        return values;
+
+    // Field validation and normalization are complete. Do not reapply the schema.
+    Config config(std::move(values));
+    for (const auto& validator : schema.validators)
+    {
+        try
+        {
+            validator(config, path);
+        }
+        catch (...)
+        {
+            std::throw_with_nested(
+                Error("Error while validating table '" +
+                      (path.empty() ? std::string{"<root>"} : std::string{path}) + "'"));
+        }
+    }
+
+    return std::move(config.values_);
+}
 
 inline Value to_value(const Config& value)
 {

@@ -8,6 +8,8 @@
 
 namespace tiny_schema
 {
+struct Config;
+
 struct Schema
 {
     // Closed schemas reject keys not listed in fields. Map fields internally use an
@@ -18,13 +20,13 @@ struct Schema
     bool allow_extra_entries = false;
     std::optional<Type> extra_entry_type = std::nullopt;
     std::optional<Field> extra_entry_field = std::nullopt;
-    // Validators see the normalized table, so defaults and nested validation are already done.
-    std::vector<std::function<void(const TableValue&, std::string_view)>> validators;
+    // Validators see normalized values after defaults and nested validation.
+    std::vector<std::function<void(const Config&, std::string_view)>> validators;
 
     Schema() = default;
     Schema(std::initializer_list<Field> init) : fields(init) {}
 
-    Schema& add_validator(std::function<void(const TableValue&, std::string_view)> validator)
+    Schema& add_validator(std::function<void(const Config&, std::string_view)> validator)
     {
         if (!validator)
             throw Error("A schema validator cannot be empty");

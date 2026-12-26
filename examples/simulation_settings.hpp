@@ -89,11 +89,11 @@ struct SimulationSettings
                       Field::Map("presets", MoveSettings::schema()),
                       Field::String("initial_state_file").optional()};
         result.add_validator(
-            [](const TableValue& values, std::string_view path)
+            [](const Config& config, std::string_view path)
             {
-                const auto steps = get_single<std::int64_t>(values.at("steps"), path);
-                const auto& output = values.at("output").get<TableValue>();
-                const auto every = get_single<std::int64_t>(output.at("every"), path);
+                const auto steps = config.get_single<std::int64_t>("steps");
+                const auto output = config.get_table("output");
+                const auto every = output.get_single<std::int64_t>("every");
                 if (every > steps)
                     throw Error("output.every must not exceed steps at '" + std::string{path} +
                                 "'");

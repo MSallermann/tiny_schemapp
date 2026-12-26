@@ -214,10 +214,10 @@ TEST_CASE("Schema validators run on normalized nested tables")
 {
     Schema range{Field::Int("start"), Field::Int("end")};
     range.add_validator(
-        [](const TableValue& values, std::string_view path)
+        [](const Config& config, std::string_view path)
         {
-            const auto start = get_single<int>(values.at("start"), std::string{path} + ".start");
-            const auto end = get_single<int>(values.at("end"), std::string{path} + ".end");
+            const auto start = config.get_single<int>("start");
+            const auto end = config.get_single<int>("end");
             if (start >= end)
                 throw Error("Expected start to be less than end at '" + std::string{path} + "'");
         });
@@ -236,6 +236,45 @@ TEST_CASE("Schema validators run on normalized nested tables")
         CHECK(std::string{error.what()}.find("root.range") != std::string::npos);
         CHECK(std::string{error.what()}.find("start to be less than end") != std::string::npos);
     }
+}
+
+TEST_CASE("Schema validators use Config accessors without reapplying the schema")
+{
+    int child_calls = 0;
+    int root_calls = 0;
+    Schema child{Field::Int("count").default_value(2)};
+    child.add_validator(
+        [&](const Config& config, std::string_view path)
+        {
+            ++child_calls;
+            CHECK(path == "root.child");
+            CHECK(config.get_single<int>("count") == 2);
+        });
+    Schema schema{Field::Int("limit").default_value(3), Field::Int("optional").optional(),
+                  Field::Table("child", child)};
+    schema.add_validator(
+        [&](const Config& config, std::string_view path)
+        {
+            ++root_calls;
+            CHECK(path == "root");
+            CHECK(child_calls == 1);
+            CHECK(config.contains("limit"));
+            CHECK_FALSE(config.contains("optional"));
+            CHECK(config.get_single<int>("limit") == 3);
+            CHECK(config.get_table("child").get_single<int>("count") == 2);
+            CHECK(config.values().size() == 2);
+        });
+    schema.add_validator(
+        [](const Config& config, std::string_view)
+        {
+            CHECK(config.get_table("child").get_single<int>("count") <
+                  config.get_single<int>("limit"));
+        });
+
+    const Config config({{"child", TableValue{}}}, schema, "root");
+    CHECK(child_calls == 1);
+    CHECK(root_calls == 1);
+    CHECK(config.get_table("child").get_single<int>("count") == 2);
 }
 
 TEST_CASE("Unnamed fields constrain map values")

@@ -8,6 +8,10 @@
 
 namespace tiny_schema
 {
+// Defined after Config so callbacks can use its typed accessors.
+inline TableValue run_schema_validators(TableValue values, const Schema& schema,
+                                        std::string_view path);
+
 inline TableValue normalize_table_against_schema(const TableValue& raw_values, const Schema& schema,
                                                  std::string_view path);
 
@@ -163,21 +167,7 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
         }
     }
 
-    for (const auto& validator : schema.validators)
-    {
-        try
-        {
-            validator(values_out, path);
-        }
-        catch (...)
-        {
-            std::throw_with_nested(
-                Error("Error while validating table '" +
-                      (path.empty() ? std::string{"<root>"} : std::string{path}) + "'"));
-        }
-    }
-
-    return values_out;
+    return run_schema_validators(std::move(values_out), schema, path);
 }
 
 inline TableValue normalize_config_values(const TableValue& raw_values, const Schema& schema,

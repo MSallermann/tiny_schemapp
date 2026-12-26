@@ -6,7 +6,13 @@ int main()
 {
     using namespace tiny_schema;
 
-    const Schema schema{Field::Int("count")};
+    Schema schema{Field::Int("count")};
+    schema.add_validator(
+        [](const Config& config, std::string_view)
+        {
+            if (config.get_single<int>("count") != 1)
+                throw Error("Expected count to be one");
+        });
     const TableValue raw = tiny_schema::toml::to_raw_parameters(::toml::parse("count = 1"));
     const Config config(raw, schema);
     const auto table = tiny_schema::toml::to_table(config);

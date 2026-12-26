@@ -285,15 +285,15 @@ inside another table, array, or map:
 
 ```cpp
 Schema interval{Field::Int("start"), Field::Int("end")};
-interval.add_validator([](const TableValue& values, std::string_view path) {
-    const auto start = get_single<std::int64_t>(values.at("start"), std::string{path} + ".start");
-    const auto end = get_single<std::int64_t>(values.at("end"), std::string{path} + ".end");
+interval.add_validator([](const Config& config, std::string_view path) {
+    const auto start = config.get_single<std::int64_t>("start");
+    const auto end = config.get_single<std::int64_t>("end");
     if (start >= end)
         throw Error("start must be less than end at '" + std::string{path} + "'");
 });
 ```
 
-The callable receives `const TableValue&` and `std::string_view`; reject invalid
+The callable receives `const Config&` and `std::string_view`; reject invalid
 combinations by throwing an exception. Validators should be safe to run again,
 since typed extraction or later serialization may construct another `Config`.
 

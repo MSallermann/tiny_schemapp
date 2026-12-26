@@ -208,8 +208,36 @@ struct Config
     TableValue values_;
 
     // private constructor, that circumvents validation
-    Config(const TableValue& raw_values) : values_(raw_values) {}
+    Config(TableValue values) : values_(std::move(values)) {}
+
+    friend TableValue run_schema_validators(TableValue values, const Schema& schema,
+                                            std::string_view path);
 };
+
+inline TableValue run_schema_validators(TableValue values, const Schema& schema,
+                                        std::string_view path)
+{
+    if (schema.validators.empty())
+        return values;
+
+    // Field validation and normalization are complete. Do not reapply the schema.
+    Config config(std::move(values));
+    for (const auto& validator : schema.validators)
+    {
+        try
+        {
+            validator(config, path);
+        }
+        catch (...)
+        {
+            std::throw_with_nested(
+                Error("Error while validating table '" +
+                      (path.empty() ? std::string{"<root>"} : std::string{path}) + "'"));
+        }
+    }
+
+    return std::move(config.values_);
+}
 
 inline Value to_value(const Config& value)
 {
