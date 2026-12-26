@@ -214,12 +214,12 @@ TEST_CASE("Schema validators run on normalized nested tables")
 {
     Schema range{Field::Int("start"), Field::Int("end")};
     range.add_validator(
-        [](const Config& config, std::string_view path)
+        [](const Config& config)
         {
             const auto start = config.get_single<int>("start");
             const auto end = config.get_single<int>("end");
             if (start >= end)
-                throw Error("Expected start to be less than end at '" + std::string{path} + "'");
+                throw Error("Expected start to be less than end");
         });
 
     const Schema schema{Field::Table("range", range)};
@@ -244,19 +244,17 @@ TEST_CASE("Schema validators use Config accessors without reapplying the schema"
     int root_calls = 0;
     Schema child{Field::Int("count").default_value(2)};
     child.add_validator(
-        [&](const Config& config, std::string_view path)
+        [&](const Config& config)
         {
             ++child_calls;
-            CHECK(path == "root.child");
             CHECK(config.get_single<int>("count") == 2);
         });
     Schema schema{Field::Int("limit").default_value(3), Field::Int("optional").optional(),
                   Field::Table("child", child)};
     schema.add_validator(
-        [&](const Config& config, std::string_view path)
+        [&](const Config& config)
         {
             ++root_calls;
-            CHECK(path == "root");
             CHECK(child_calls == 1);
             CHECK(config.contains("limit"));
             CHECK_FALSE(config.contains("optional"));
@@ -265,7 +263,7 @@ TEST_CASE("Schema validators use Config accessors without reapplying the schema"
             CHECK(config.values().size() == 2);
         });
     schema.add_validator(
-        [](const Config& config, std::string_view)
+        [](const Config& config)
         {
             CHECK(config.get_table("child").get_single<int>("count") <
                   config.get_single<int>("limit"));
@@ -498,6 +496,97 @@ TEST_CASE("Config provides rectangular tensor access")
                                                            Value{Scalar{std::string{"bla"}}}})}});
     const Schema vector_schema{Field::Int("grid").tensor({Extent::Dynamic})};
     CHECK_THROWS_AS(Config(mixed_raw, vector_schema), Error);
+}
+
+TEST_CASE("Tensor serialization follows logical shape and element strides")
+{
+    const std::array<std::size_t, 2> shape{2, 3};
+    const int contiguous[]{1, 2, 3, 4, 5, 6};
+    const auto value = make_tensor(std::span{contiguous}, shape);
+    CHECK(get_nested_array<int>(value, "matrix") ==
+          std::vector<std::vector<int>>{{1, 2, 3}, {4, 5, 6}});
+
+    int padded[]{0, 1, 2, 3, -1, 4, 5, 6, -1};
+    const auto strided =
+        make_tensor(std::span{padded}.subspan(1), shape, std::array<std::size_t, 2>{4, 1});
+    padded[1] = 99;
+    CHECK(get_nested_array<int>(strided, "matrix") ==
+          std::vector<std::vector<int>>{{1, 2, 3}, {4, 5, 6}});
+    CHECK(get_nested_array<int>(make_tensor(std::span{contiguous}, std::array<std::size_t, 2>{3, 2},
+                                            std::array<std::size_t, 2>{1, 3}),
+                                "transpose") ==
+          std::vector<std::vector<int>>{{1, 4}, {2, 5}, {3, 6}});
+    CHECK(get_nested_array<int>(
+              make_tensor(std::span{contiguous}, shape, std::array<std::size_t, 2>{0, 1}),
+              "broadcast") == std::vector<std::vector<int>>{{1, 2, 3}, {1, 2, 3}});
+    const auto cube = make_tensor(std::span{contiguous}, std::array<std::size_t, 3>{1, 2, 3});
+    CHECK(get_tensor<int, 3>(cube, "cube").data() == std::vector<int>{1, 2, 3, 4, 5, 6});
+    CHECK(get_array<int>(make_tensor(std::span{contiguous}, std::array<std::size_t, 1>{3},
+                                     std::array<std::size_t, 1>{2}),
+                         "stride") == std::vector<int>{1, 3, 5});
+}
+
+TEST_CASE("Tensor serialization checks buffer bounds and arithmetic")
+{
+    const int data[]{1, 2, 3};
+    const std::array<std::size_t, 2> shape{2, 2};
+    CHECK_THROWS_AS(make_tensor(std::span{data}, shape), Error);
+    CHECK_THROWS_AS(make_tensor(std::span{data}, shape, std::array<std::size_t, 2>{3, 1}), Error);
+    CHECK_THROWS_AS(make_tensor(std::span<const int>{}, shape), Error);
+    const auto maximum = std::numeric_limits<std::size_t>::max();
+    CHECK_THROWS_AS(make_tensor(std::span{data}, std::array<std::size_t, 2>{maximum, 2}), Error);
+    CHECK_THROWS_AS(make_tensor(std::span{data}, shape, std::array<std::size_t, 2>{maximum, 1}),
+                    Error);
+    CHECK_THROWS_AS(make_tensor(std::span{data}, std::array<std::size_t, 1>{3},
+                                std::array<std::size_t, 1>{maximum}),
+                    Error);
+    const auto empty = make_tensor(std::span<const int>{}, std::array<std::size_t, 2>{2, 0},
+                                   std::array<std::size_t, 2>{maximum, maximum});
+    CHECK(get_nested_array<int>(empty, "empty") == std::vector<std::vector<int>>{{}, {}});
+    CHECK(make_tensor(std::span<const int>{}, std::array<std::size_t, 2>{0, 3})
+              .get<ArrayValue>()
+              .empty());
+}
+
+TEST_CASE("Owning tensors serialize through ordinary value conversion")
+{
+    const Tensor<int, 2> tensor({2, 2}, {1, 2, 3, 4});
+    const auto restored = get_tensor<int, 2>(to_value(tensor), "tensor");
+    CHECK(restored.shape() == tensor.shape());
+    CHECK(restored.data() == tensor.data());
+    const auto table = make_table({{"tensor", tensor}, {"batch", std::vector{tensor}}});
+    CHECK(get_tensor<int, 2>(table.at("tensor"), "tensor").data() == tensor.data());
+    CHECK(get_tensor<int, 3>(table.at("batch"), "batch").shape() ==
+          std::array<std::size_t, 3>{1, 2, 2});
+    const Tensor<bool, 1> flags({2}, {true, false});
+    CHECK(get_array<bool>(to_value(flags), "flags") == std::vector<bool>{true, false});
+    CHECK_THROWS_AS(to_value(Tensor<int, 2>({2, 2}, {1, 2, 3})), Error);
+    CHECK_THROWS_AS(to_value(Tensor<int, 1>({1}, {1, 2})), Error);
+}
+
+TEST_CASE("Value helpers copy spans with fixed and dynamic extents")
+{
+    int source[]{1, 2, 3, 4};
+    const auto fixed = make_array(std::span{source});
+    const auto slice = make_array(std::span{source}.subspan(1, 2));
+    const auto pointers = make_array(std::span{source + 1, std::size_t{2}});
+    const auto readonly = to_value(std::span<const int, 4>{source});
+    source[1] = 9;
+
+    CHECK(get_array<int>(fixed, "fixed") == std::vector<int>{1, 2, 3, 4});
+    CHECK(get_array<int>(slice, "slice") == std::vector<int>{2, 3});
+    CHECK(get_array<int>(pointers, "pointers") == std::vector<int>{2, 3});
+    CHECK(get_array<int>(readonly, "readonly") == std::vector<int>{1, 2, 3, 4});
+    CHECK(make_array(std::span<const int>{}).get<ArrayValue>().empty());
+    CHECK(make_array(std::span<int, 0>{}).get<ArrayValue>().empty());
+
+    const std::vector<std::span<const int>> rows{std::span{source}.first(2),
+                                                 std::span{source}.last(2)};
+    CHECK(get_nested_array<int>(to_value(rows), "rows") ==
+          std::vector<std::vector<int>>{{1, 9}, {3, 4}});
+    const std::array<std::vector<int>, 2> nested{{{1, 2}, {3, 4}}};
+    CHECK(get_nested_array<int>(make_array(std::span{nested}), "nested") ==
+          std::vector<std::vector<int>>{{1, 2}, {3, 4}});
 }
 
 TEST_CASE("Value helpers serialize objects and configs inside arrays and maps")

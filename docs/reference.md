@@ -279,21 +279,21 @@ types, and misplaced or inconsistent array-length constraints. Call
 ## Cross-field validation
 
 Use `schema.add_validator` for relationships involving more than one field.
-Validators run after defaults, nested schemas, and field constraints. The
-path identifies the table being checked, including when a schema is reused
+Validators run after defaults, nested schemas, and field constraints. Errors
+automatically include the table path, including when a schema is reused
 inside another table, array, or map:
 
 ```cpp
 Schema interval{Field::Int("start"), Field::Int("end")};
-interval.add_validator([](const Config& config, std::string_view path) {
+interval.add_validator([](const Config& config) {
     const auto start = config.get_single<std::int64_t>("start");
     const auto end = config.get_single<std::int64_t>("end");
     if (start >= end)
-        throw Error("start must be less than end at '" + std::string{path} + "'");
+        throw Error("start must be less than end");
 });
 ```
 
-The callable receives `const Config&` and `std::string_view`; reject invalid
+The callable receives `const Config&`; reject invalid
 combinations by throwing an exception. Validators should be safe to run again,
 since typed extraction or later serialization may construct another `Config`.
 
@@ -394,7 +394,7 @@ as the [simulation example](../examples/simulation_settings.hpp) does.
 
 `to_value` converts ordinary C++ values into `Value`. `make_table` creates a
 `TableValue` from named entries, and `make_table_value` creates a table already
-wrapped in a `Value` for nesting. `make_array` accepts a `std::vector` or `std::array`:
+wrapped in a `Value` for nesting. `make_array` accepts a `std::vector`, `std::array`, or `std::span`:
 
 ```cpp
 const auto table = make_table({
@@ -403,18 +403,54 @@ const auto table = make_table({
     {"shape", std::array{3, 3}},
     {"output", make_table_value({{"file", "trajectory.xyz"}})}});
 const auto samples = make_array(std::vector<double>{1.0, 2.0});
+const double buffer[]{1.0, 2.0, 3.0, 4.0};
+const auto slice = make_array(std::span{buffer}.subspan(1, 2));
+const auto from_pointer = make_array(std::span{buffer + 1, std::size_t{2}});
 ```
 
 Conversion accepts `Value`, `Scalar`, `TableValue`, `Config`, scalar C++ values,
 and objects providing `Config to_config() const`. It recurses through:
 
-- `std::vector<T>` and `std::array<T, N>`;
+- `std::vector<T>`, `std::array<T, N>`, and `std::span<T, Extent>`;
 - `std::map<std::string, T>` and `std::unordered_map<std::string, T>`.
 
 These containers can be mixed and nested. Each object's `to_config()` supplies
 its mapping, validation, and defaults; no container loop is needed in the caller.
+Spans support mutable or const elements and fixed or dynamic extents. Conversion
+copies their elements into owned values; the result does not retain the span.
 Converting a `Config` copies its normalized values. Empty arrays remain arrays,
 and empty maps remain tables. Map iteration order is not retained.
+
+### Serializing tensors
+
+`make_tensor(buffer_span, shape)` copies a contiguous row-major buffer into nested
+array values. Supply `make_tensor(buffer_span, shape, strides)` for other layouts:
+
+```cpp
+const double buffer[]{1, 2, 3, 0, 4, 5, 6, 0}; // Padded rows
+const auto matrix = make_tensor(
+    std::span{buffer},
+    std::array<std::size_t, 2>{2, 3},
+    std::array<std::size_t, 2>{4, 1});
+// Produces [[1, 2, 3], [4, 5, 6]].
+const auto table = make_table({{"matrix", matrix}});
+```
+
+Shape and strides are `std::array<std::size_t, Rank>`, with positive rank.
+Strides are measured in elements, not bytes. Nonnegative strides support padded,
+column-major, transposed, and subsampled layouts; zero strides repeat elements.
+Negative strides are not supported. Use `buffer_span.subspan(offset)` to select a
+starting offset. The helpers check element-count and offset overflow and ensure
+all accessed elements lie inside the span. Extra buffer elements are ignored.
+
+`to_value(tensor)` and `make_table({{"matrix", tensor}})` also accept the library's
+own `Tensor<T, Rank>`, including inside containers. Its stored element count must
+match its shape. All conversions produce owned nested values without retaining
+buffer pointers or layout metadata.
+
+Zero extents produce empty arrays without reading the buffer. Nested arrays
+cannot preserve dimensions after an empty dimension: shape `{0, 3}` becomes `[]`
+and reads back with shape `{0, 0}`.
 
 ## TOML I/O
 

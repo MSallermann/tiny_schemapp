@@ -460,3 +460,21 @@ TEST_CASE("TOML file output reports buffered write failures")
                          "Error when trying to write /dev/full", Error);
 }
 #endif
+
+TEST_CASE("Strided tensors round trip through TOML")
+{
+    const double buffer[]{1, 2, 3, -1, 4, 5, 6, -1};
+    const auto raw =
+        make_table({{"matrix", make_tensor(std::span{buffer}, std::array<std::size_t, 2>{2, 3},
+                                           std::array<std::size_t, 2>{4, 1})}});
+    const Schema schema{Field::Float("matrix").tensor({2, 3})};
+    const Config config(raw, schema);
+    const auto restored_raw =
+        schema_toml::to_raw_parameters(::toml::parse(schema_toml::to_string(config)));
+    const Config restored(restored_raw, schema);
+    const auto matrix = restored.get_tensor<double, 2>("matrix");
+    CHECK(matrix.shape() == std::array<std::size_t, 2>{2, 3});
+    CHECK(matrix.data() == std::vector<double>{1, 2, 3, 4, 5, 6});
+    CHECK(schema_toml::to_string(make_table({{"matrix", matrix}})) ==
+          schema_toml::to_string(config));
+}

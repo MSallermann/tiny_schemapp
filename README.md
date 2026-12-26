@@ -57,12 +57,12 @@ Schema schema{
         Field::Float("amplitude").greater_than(0.0).default_value(0.1)}),
     Field::String("initial_state_file").optional()};
 
-schema.add_validator([](const Config& config, std::string_view path) {
+schema.add_validator([](const Config& config) {
     const auto steps = config.get_single<std::int64_t>("steps");
     const auto output = config.get_table("output");
     const auto every = output.get_single<std::int64_t>("every");
     if (every > steps)
-        throw Error("output.every must not exceed steps at '" + std::string{path} + "'");
+        throw Error("output.every must not exceed steps");
 });
 
 const Config config(tiny_schema::toml::from_file("input.toml"), schema, "input.toml");

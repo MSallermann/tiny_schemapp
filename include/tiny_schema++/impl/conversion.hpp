@@ -5,6 +5,7 @@
 
 // Conversion from ordinary C++ containers into schema values.
 #include "schema_definition.hpp"
+#include <span>
 
 namespace tiny_schema
 {
@@ -79,6 +80,12 @@ Value to_value(const std::vector<T>& values);
 template <typename T, std::size_t N>
 Value to_value(const std::array<T, N>& values);
 
+template <typename T, std::size_t Extent>
+Value to_value(std::span<T, Extent> values);
+
+template <typename T, std::size_t Rank>
+Value to_value(const Tensor<T, Rank>& tensor);
+
 template <typename T, typename Compare, typename Allocator>
 Value to_value(const std::map<std::string, T, Compare, Allocator>& values);
 
@@ -103,6 +110,15 @@ Value to_value(const std::array<T, N>& values)
     return Value{std::move(result)};
 }
 
+template <typename T, std::size_t Extent>
+Value to_value(std::span<T, Extent> values)
+{
+    ArrayValue result;
+    result.reserve(values.size());
+    for (const auto& value : values) result.push_back(to_value(value));
+    return Value{std::move(result)};
+}
+
 template <typename T, typename Compare, typename Allocator>
 Value to_value(const std::map<std::string, T, Compare, Allocator>& values)
 {
@@ -119,6 +135,104 @@ Value to_value(const std::unordered_map<std::string, T, Hash, Equal, Allocator>&
     result.reserve(values.size());
     for (const auto& [key, value] : values) result.emplace(key, to_value(value));
     return Value{std::move(result)};
+}
+
+namespace detail
+{
+template <std::size_t Rank>
+std::size_t tensor_element_count(const std::array<std::size_t, Rank>& shape)
+{
+    static_assert(Rank > 0, "A tensor must have at least one dimension");
+    if (std::find(shape.begin(), shape.end(), 0) != shape.end())
+        return 0;
+    std::size_t count = 1;
+    for (const auto extent : shape)
+    {
+        if (extent > std::numeric_limits<std::size_t>::max() / count)
+            throw Error("Tensor element count overflows size_t");
+        count *= extent;
+    }
+    return count;
+}
+
+template <std::size_t Rank>
+std::array<std::size_t, Rank> tensor_row_major_strides(const std::array<std::size_t, Rank>& shape)
+{
+    std::array<std::size_t, Rank> strides{};
+    // Also checks multiplication before computing the strides.
+    if (tensor_element_count(shape) == 0)
+        return strides;
+    std::size_t stride = 1;
+    for (std::size_t dimension = Rank; dimension-- > 0;)
+    {
+        strides[dimension] = stride;
+        stride *= shape[dimension];
+    }
+    return strides;
+}
+
+template <std::size_t Rank, typename Read>
+Value tensor_to_nested_values(const std::array<std::size_t, Rank>& shape,
+                              const std::array<std::size_t, Rank>& strides, Read read)
+{
+    auto visit = [&](std::size_t dimension, std::size_t offset, auto&& self) -> Value
+    {
+        if (dimension == Rank)
+            return read(offset);
+        ArrayValue values;
+        values.reserve(shape[dimension]);
+        for (std::size_t index = 0; index < shape[dimension]; ++index)
+            values.push_back(self(dimension + 1, offset + index * strides[dimension], self));
+        return Value{std::move(values)};
+    };
+    return visit(0, 0, visit);
+}
+}  // namespace detail
+
+// Strides are nonnegative element offsets, not byte offsets. Zero strides allow broadcasting.
+template <typename T, std::size_t Extent, std::size_t Rank>
+Value make_tensor(std::span<T, Extent> buffer, const std::array<std::size_t, Rank>& shape,
+                  const std::array<std::size_t, Rank>& strides)
+{
+    auto effective_strides = strides;
+    if (detail::tensor_element_count(shape) == 0)
+    {
+        // Empty tensors never access the buffer or need stride arithmetic.
+        effective_strides.fill(0);
+    }
+    else
+    {
+        std::size_t maximum_offset = 0;
+        for (std::size_t dimension = 0; dimension < Rank; ++dimension)
+        {
+            if (strides[dimension] != 0 &&
+                shape[dimension] - 1 >
+                    (std::numeric_limits<std::size_t>::max() - maximum_offset) / strides[dimension])
+                throw Error("Tensor stride offset overflows size_t");
+            maximum_offset += (shape[dimension] - 1) * strides[dimension];
+        }
+        if (maximum_offset >= buffer.size())
+            throw Error("Tensor shape and strides exceed the buffer bounds");
+    }
+    return detail::tensor_to_nested_values(
+        shape, effective_strides, [&](std::size_t offset) { return to_value(buffer[offset]); });
+}
+
+// Without explicit strides, interpret the buffer in contiguous row-major order.
+template <typename T, std::size_t Extent, std::size_t Rank>
+Value make_tensor(std::span<T, Extent> buffer, const std::array<std::size_t, Rank>& shape)
+{
+    return make_tensor(buffer, shape, detail::tensor_row_major_strides(shape));
+}
+
+template <typename T, std::size_t Rank>
+Value to_value(const Tensor<T, Rank>& tensor)
+{
+    if (detail::tensor_element_count(tensor.shape()) != tensor.data().size())
+        throw Error("Tensor shape does not match its stored element count");
+    return detail::tensor_to_nested_values(
+        tensor.shape(), detail::tensor_row_major_strides(tensor.shape()),
+        [&](std::size_t offset) { return to_value(tensor.data()[offset]); });
 }
 
 struct TableEntry
@@ -154,6 +268,12 @@ Value make_array(const std::vector<T>& values)
 
 template <typename T, std::size_t N>
 Value make_array(const std::array<T, N>& values)
+{
+    return to_value(values);
+}
+
+template <typename T, std::size_t Extent>
+Value make_array(std::span<T, Extent> values)
 {
     return to_value(values);
 }

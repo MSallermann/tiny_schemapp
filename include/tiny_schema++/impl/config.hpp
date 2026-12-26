@@ -226,7 +226,7 @@ inline TableValue run_schema_validators(TableValue values, const Schema& schema,
     {
         try
         {
-            validator(config, path);
+            validator(config);
         }
         catch (...)
         {
