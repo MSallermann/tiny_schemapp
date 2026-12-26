@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits>
 #include <string>
+#include <vector>
 
 #include <tiny_schema++/schema.hpp>
 
@@ -185,7 +186,7 @@ TEST_CASE("Schema rejects constraints that do not apply to the parameter type")
     const Schema child{Field::Int("value")};
 
     CHECK_THROWS_AS(Field::Table("table", child).min(0), Error);
-    CHECK_THROWS_AS(Field::Array("tables", child).allowed_values({}), Error);
+    CHECK_THROWS_AS(Field::Array("tables", child).allowed_values(std::vector<Scalar>{}), Error);
     CHECK_THROWS_AS(Field::Int("scalar").min_elements(1), Error);
 }
 
