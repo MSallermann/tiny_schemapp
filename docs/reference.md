@@ -212,12 +212,12 @@ known rank and should be accessed as a tensor.
 
 ## Constrained array and map entries
 
-An unnamed field made with `nullptr` describes each entry's values and constraints:
+An unnamed field made with `no_name` describes each entry's values and constraints:
 
 ```cpp
 const Schema schema{
-    Field::Map("weights", Field::Float(nullptr).min(0.0).max(1.0)),
-    Field::Array("levels", Field::Int(nullptr).min(0))};
+    Field::Map("weights", Field::Float(no_name).min(0.0).max(1.0)),
+    Field::Array("levels", Field::Int(no_name).min(0))};
 ```
 
 Its TOML can be:

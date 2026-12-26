@@ -77,7 +77,7 @@ inline Field Field::Tagged(const std::string& name, const std::string& discrimin
 inline Field Field::Map(const std::string& name, const Field& entry_field)
 {
     if (!entry_field.m_unnamed)
-        throw Error("A map entry field must be created with nullptr as its name");
+        throw Error("A map entry field must be created with `no_name` as its name");
     if (entry_field.m_default_value.has_value() || entry_field.m_optional)
         throw Error("An unnamed field cannot have a default or be optional");
     if (!has_scalar_leaves_only(entry_field.m_type))

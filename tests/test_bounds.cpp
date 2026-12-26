@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <limits>
+#include <vector>
 #include <tiny_schema++/schema.hpp>
 
 using namespace tiny_schema;
@@ -74,11 +75,14 @@ TEST_CASE("Inclusive bounds stay inclusive and the last bound setter wins")
 TEST_CASE("Exclusive bounds apply to nested array leaves and used defaults")
 {
     const Schema schema{Field::Float("values").array().array().greater_than(0.0).less_than(1.0)};
-    CHECK_NOTHROW(Config({{"values", ArrayValue{ArrayValue{scalar(0.5)}}}}, schema));
-    CHECK_THROWS_AS(Config({{"values", ArrayValue{ArrayValue{scalar(0.5), scalar(0.0)}}}}, schema),
-                    std::runtime_error);
-    CHECK_THROWS_AS(Config({{"values", ArrayValue{ArrayValue{scalar(1.0)}}}}, schema),
-                    std::runtime_error);
+    CHECK_NOTHROW(
+        Config({{"values", make_array(std::vector<std::vector<double>>{{0.5}})}}, schema));
+    CHECK_THROWS_AS(
+        Config({{"values", make_array(std::vector<std::vector<double>>{{0.5, 0.0}})}}, schema),
+        std::runtime_error);
+    CHECK_THROWS_AS(
+        Config({{"values", make_array(std::vector<std::vector<double>>{{1.0}})}}, schema),
+        std::runtime_error);
 
     CHECK_NOTHROW(Config({}, {Field::Float("value").greater_than(0.0).default_value(1.0)}));
     CHECK_THROWS_AS(Config({}, {Field::Float("value").greater_than(0.0).default_value(0.0)}),

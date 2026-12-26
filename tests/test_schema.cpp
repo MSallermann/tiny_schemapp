@@ -240,15 +240,15 @@ TEST_CASE("Schema validators run on normalized nested tables")
 
 TEST_CASE("Unnamed fields constrain map values")
 {
-    const Schema schema{Field::Map("weights", Field::Float(nullptr).min(0.0).max(1.0))};
+    const Schema schema{Field::Map("weights", Field::Float(no_name).min(0.0).max(1.0))};
 
     CHECK_NOTHROW(Config(
         {{"weights", TableValue{{"first", scalar(0.25)}, {"second", scalar(1.0)}}}}, schema));
     CHECK_THROWS_AS(Config({{"weights", TableValue{{"bad", scalar(-0.1)}}}}, schema), Error);
     CHECK_THROWS_AS(Field::Map("weights", Field::Float("value").min(0.0)), Error);
-    CHECK_THROWS_AS(Config({}, Schema{Field::Float(nullptr)}), Error);
+    CHECK_THROWS_AS(Config({}, Schema{Field::Float(no_name)}), Error);
 
-    const Schema array_schema{Field::Array("values", Field::Float(nullptr).min(0.0).max(1.0))};
+    const Schema array_schema{Field::Array("values", Field::Float(no_name).min(0.0).max(1.0))};
     CHECK_NOTHROW(Config({{"values", ArrayValue{scalar(0.0), scalar(1.0)}}}, array_schema));
     CHECK_THROWS_AS(Config({{"values", ArrayValue{scalar(0.0), scalar(-0.1)}}}, array_schema),
                     Error);
@@ -326,8 +326,8 @@ TEST_CASE("Signed 64-bit integers preserve defaults, constraints, and typed extr
     const auto low = std::numeric_limits<std::int64_t>::min();
     const Schema schema{Field::Int("count").min(large).max(high).default_value(large),
                         Field::Int("choice").allowed_values({low, high}).default_value(high),
-                        Field::Array("levels", Field::Int(nullptr).min(large)),
-                        Field::Map("seeds", Field::Int(nullptr).min(0))};
+                        Field::Array("levels", Field::Int(no_name).min(large)),
+                        Field::Map("seeds", Field::Int(no_name).min(0))};
     const Config config(
         make_table({{"levels", std::vector<std::int64_t>{large, high}},
                     {"seeds", std::map<std::string, std::int64_t>{{"first", high}}}}),

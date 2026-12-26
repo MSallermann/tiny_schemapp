@@ -171,7 +171,7 @@ inline std::shared_ptr<Schema> make_open_table_schema(const Type& value_type)
 inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field)
 {
     if (!entry_field.m_unnamed)
-        throw Error("A map entry field must be created with nullptr as its name");
+        throw Error("A map entry field must be created with `no_name` as its name");
 
     auto res = std::make_shared<Schema>();
     res->allow_extra_entries = true;

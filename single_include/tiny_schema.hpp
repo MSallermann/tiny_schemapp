@@ -553,6 +553,13 @@ inline std::vector<std::string> sorted_names(
 
 namespace tiny_schema
 {
+// Explicit name argument for a field that describes an array element or map entry.
+struct NoNameTag
+{
+};
+
+inline constexpr NoNameTag no_name{};
+
 struct Field
 {
     std::string m_name;
@@ -573,7 +580,7 @@ struct Field
 
     Field(std::string name, Type type) : m_name(std::move(name)), m_type(std::move(type)) {}
 
-    Field(std::nullptr_t, Type type) : m_type(std::move(type)), m_unnamed(true) {}
+    Field(NoNameTag, Type type) : m_type(std::move(type)), m_unnamed(true) {}
 
     static Field Table(const std::string& name, const Schema& schema)
     {
@@ -609,9 +616,9 @@ struct Field
         return Field{name, Type::single(kind)};
     }
 
-    static Field Single(std::nullptr_t, const SingleParameterKind& kind)
+    static Field Single(NoNameTag, const SingleParameterKind& kind)
     {
-        return Field{nullptr, Type::single(kind)};
+        return Field{no_name, Type::single(kind)};
     }
 
     inline static auto Float(const std::string& name)
@@ -619,9 +626,9 @@ struct Field
         return Field::Single(name, FloatKind{});
     }
 
-    inline static auto Float(std::nullptr_t)
+    inline static auto Float(NoNameTag)
     {
-        return Field::Single(nullptr, FloatKind{});
+        return Field::Single(no_name, FloatKind{});
     }
 
     inline static auto Int(const std::string& name)
@@ -629,9 +636,9 @@ struct Field
         return Field::Single(name, IntKind{});
     }
 
-    inline static auto Int(std::nullptr_t)
+    inline static auto Int(NoNameTag)
     {
-        return Field::Single(nullptr, IntKind{});
+        return Field::Single(no_name, IntKind{});
     }
 
     inline static auto Bool(const std::string& name)
@@ -639,9 +646,9 @@ struct Field
         return Field::Single(name, BoolKind{});
     }
 
-    inline static auto Bool(std::nullptr_t)
+    inline static auto Bool(NoNameTag)
     {
-        return Field::Single(nullptr, BoolKind{});
+        return Field::Single(no_name, BoolKind{});
     }
 
     inline static auto String(const std::string& name)
@@ -649,9 +656,9 @@ struct Field
         return Field::Single(name, StringKind{});
     }
 
-    inline static auto String(std::nullptr_t)
+    inline static auto String(NoNameTag)
     {
-        return Field::Single(nullptr, StringKind{});
+        return Field::Single(no_name, StringKind{});
     }
 
     Field& optional()
@@ -752,6 +759,27 @@ struct Field
         return default_value(Scalar{std::move(value)});
     }
 
+    template <typename T>
+        requires(std::is_arithmetic_v<T>)
+    Field& default_value(T value)
+    {
+        if constexpr (std::is_same_v<T, bool>)
+        {
+            return default_value(Scalar{value});
+        }
+        else if constexpr (std::is_floating_point_v<T>)
+        {
+            return default_value(Scalar{static_cast<double>(value)});
+        }
+        else
+        {
+            if (!std::in_range<std::int64_t>(value))
+                throw Error(
+                    "Integral value is outside tiny_schema's supported signed 64-bit range");
+            return default_value(Scalar{static_cast<std::int64_t>(value)});
+        }
+    }
+
     Field& default_value(const char* value)
     {
         return default_value(std::string{value});
@@ -847,7 +875,7 @@ struct Field
 inline Field Field::Array(const std::string& name, const Field& element_field)
 {
     if (!element_field.m_unnamed)
-        throw Error("An array element field must be created with nullptr as its name");
+        throw Error("An array element field must be created with `no_name` as its name");
     if (element_field.m_default_value.has_value() || element_field.m_optional)
         throw Error("An unnamed field cannot have a default or be optional");
     if (!has_scalar_leaves_only(element_field.m_type))
@@ -1507,7 +1535,7 @@ inline Field Field::Tagged(const std::string& name, const std::string& discrimin
 inline Field Field::Map(const std::string& name, const Field& entry_field)
 {
     if (!entry_field.m_unnamed)
-        throw Error("A map entry field must be created with nullptr as its name");
+        throw Error("A map entry field must be created with `no_name` as its name");
     if (entry_field.m_default_value.has_value() || entry_field.m_optional)
         throw Error("An unnamed field cannot have a default or be optional");
     if (!has_scalar_leaves_only(entry_field.m_type))
@@ -1864,7 +1892,7 @@ inline std::shared_ptr<Schema> make_open_table_schema(const Type& value_type)
 inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field)
 {
     if (!entry_field.m_unnamed)
-        throw Error("A map entry field must be created with nullptr as its name");
+        throw Error("A map entry field must be created with `no_name` as its name");
 
     auto res = std::make_shared<Schema>();
     res->allow_extra_entries = true;

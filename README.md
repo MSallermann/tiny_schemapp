@@ -188,7 +188,7 @@ Read this as a `std::vector<double>` with `config.get_array<double>("temperature
 
 ```cpp
 const Schema schema{
-    Field::Map("weights", Field::Float(nullptr).min(0.0).max(1.0))};
+    Field::Map("weights", Field::Float(no_name).min(0.0).max(1.0))};
 ```
 
 ```toml
