@@ -87,6 +87,16 @@ inline Value normalize_value_against_type(const Value& value, const Type& type,
 inline TableValue normalize_table_against_schema(const TableValue& raw_values, const Schema& schema,
                                                  std::string_view path)
 {
+    if (schema.tagged)
+    {
+        auto values =
+            normalize_value_against_type(
+                raw_values, Type::tagged(schema.tagged->discriminator, schema.tagged->alternatives),
+                path)
+                .get<TableValue>();
+        return run_schema_validators(std::move(values), schema, path);
+    }
+
     TableValue values_out{};
     std::unordered_set<std::string> known_names;
 

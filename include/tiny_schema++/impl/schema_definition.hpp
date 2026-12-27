@@ -16,6 +16,8 @@ struct Schema
     // open schema whose extra entry type/field validates every arbitrary key against the same
     // value specification.
     std::vector<Field> fields;
+    // Select a schema for this table, without introducing a containing field.
+    std::optional<TaggedTableType> tagged;
 
     bool allow_extra_entries = false;
     std::optional<Type> extra_entry_type = std::nullopt;
@@ -34,6 +36,9 @@ struct Schema
         return *this;
     }
 
+    static Schema Tagged(const std::string& discriminator,
+                         const std::unordered_map<std::string, Schema>& alternatives);
+
     void validate() const;
 
     std::unordered_set<std::string> known_names() const
@@ -44,12 +49,21 @@ struct Schema
         {
             known_names.insert(desc.m_name);
         }
+        if (tagged)
+        {
+            known_names.insert(tagged->discriminator);
+            for (const auto& [tag, alternative] : tagged->alternatives)
+            {
+                const auto names = alternative->known_names();
+                known_names.insert(names.begin(), names.end());
+            }
+        }
         return known_names;
     }
 };
 
-inline Field Field::Tagged(const std::string& name, const std::string& discriminator,
-                           const std::unordered_map<std::string, Schema>& alternatives)
+inline Schema Schema::Tagged(const std::string& discriminator,
+                             const std::unordered_map<std::string, Schema>& alternatives)
 {
     std::unordered_map<std::string, std::shared_ptr<Schema>> tagged_alternatives;
     tagged_alternatives.reserve(alternatives.size());
@@ -58,9 +72,10 @@ inline Field Field::Tagged(const std::string& name, const std::string& discrimin
     {
         if (tag.empty())
             throw Error("A tagged table alternative cannot have an empty tag");
+        if (payload.tagged)
+            throw Error("A tagged alternative must be a field-based schema");
         if (payload.known_names().contains(discriminator))
-            throw Error("Tagged table payload for '" + name + "' must not declare '" +
-                        discriminator + "'");
+            throw Error("Tagged table payload must not declare '" + discriminator + "'");
 
         auto schema = std::make_shared<Schema>();
         schema->fields.emplace_back(
@@ -73,7 +88,16 @@ inline Field Field::Tagged(const std::string& name, const std::string& discrimin
         tagged_alternatives.emplace(tag, std::move(schema));
     }
 
-    return Field{name, Type::tagged(discriminator, std::move(tagged_alternatives))};
+    Schema result;
+    result.tagged =
+        Type::tagged(discriminator, std::move(tagged_alternatives)).get<TaggedTableType>();
+    return result;
+}
+
+inline Field Field::Tagged(const std::string& name, const std::string& discriminator,
+                           const std::unordered_map<std::string, Schema>& alternatives)
+{
+    return Field::Table(name, Schema::Tagged(discriminator, alternatives));
 }
 
 inline Field Field::Map(const std::string& name, const Field& entry_field)
@@ -201,6 +225,17 @@ inline void validate_schema_definition(const Schema& schema, std::string_view pa
     {
         if (!validator)
             throw Error("Schema at '" + std::string{path} + "' has an empty validator");
+    }
+
+    if (schema.tagged)
+    {
+        if (!schema.fields.empty() || schema.allow_extra_entries ||
+            schema.extra_entry_type.has_value() || schema.extra_entry_field.has_value())
+            throw Error("Tagged schema at '" + std::string{path} +
+                        "' must define fields and extra-entry rules in its alternatives");
+        validate_type_definition(
+            Type::tagged(schema.tagged->discriminator, schema.tagged->alternatives), path);
+        return;
     }
 
     for (const auto& field : schema.fields)

@@ -234,7 +234,33 @@ For table-valued entries, use a child schema instead.
 
 ## Tagged tables
 
-`Field::Tagged` selects a table schema using a string discriminator:
+`Schema::Tagged` selects a schema for the current table using a string discriminator:
+
+```cpp
+const auto frame_schema = Schema::Tagged("kind", {
+    {"none", Schema{}},
+    {"three_atom", Schema{
+        Field::Int("i").min(0),
+        Field::Int("j").min(0),
+        Field::Int("k").min(0)}}});
+const Config frame(tiny_schema::toml::from_file("frame.toml"), frame_schema);
+const auto kind = frame.get_single<std::string>("kind");
+```
+
+```toml
+kind = "three_atom"
+i = 0
+j = 1
+k = 2
+```
+
+No containing table is needed. A domain object's `schema()` can return this schema
+and its `to_config()` can serialize the discriminator and payload at the root.
+The same schema can be reused in `Field::Table`, arrays of tables, and `Field::Map`.
+
+`Field::Tagged(name, discriminator, alternatives)` is a convenience wrapper for
+`Field::Table(name, Schema::Tagged(discriminator, alternatives))`:
+
 
 ```cpp
 const Schema schema{
@@ -256,6 +282,13 @@ The library adds and validates the discriminator field in each alternative,
 then applies that alternative's defaults. Input must contain a supported string
 tag so the alternative can be selected. Unknown tags and invalid payloads fail
 validation. Read the resulting table with `config.get_table("surface")`.
+
+Alternatives must be ordinary field-based schemas; they may contain tagged fields.
+Put fields and extra-entry rules in the alternatives, rather than on the tagged
+schema itself. Each alternative retains its defaults, constraints, and validators.
+Validators added to the tagged schema run after the selected alternative's validators
+and receive the complete normalized table, including the discriminator. All
+alternative definitions are checked even when an alternative is not selected.
 
 ## Schema options
 

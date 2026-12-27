@@ -453,6 +453,135 @@ TEST_CASE("Tagged tables select payload schemas and insert defaults")
         Error);
 }
 
+TEST_CASE("Root tagged schemas select and validate the current table")
+{
+    const auto schema = Schema::Tagged(
+        "kind", {{"none", Schema{}},
+                 {"three_atom", Schema{Field::Int("i").min(0), Field::Int("j").min(0),
+                                       Field::Int("k").min(0).default_value(2)}}});
+    const auto raw = make_table({{"kind", "three_atom"}, {"i", 0}, {"j", 1}});
+    const Config config(raw, schema, "frame");
+    CHECK(config.get_single<std::string>("kind") == "three_atom");
+    CHECK(config.get_single<int>("k") == 2);
+    CHECK(config.values().size() == 4);
+    CHECK_FALSE(raw.contains("k"));
+    CHECK(Config(make_table({{"kind", "none"}}), schema).values().size() == 1);
+    CHECK(schema.known_names().contains("kind"));
+    CHECK(schema.known_names().contains("i"));
+
+    CHECK_THROWS_AS(Config({}, schema), Error);
+    CHECK_THROWS_AS(Config(make_table({{"kind", 1}}), schema), Error);
+    CHECK_THROWS_AS(Config(make_table({{"kind", std::vector<int>{1}}}), schema), Error);
+    CHECK_THROWS_AS(Config(make_table({{"kind", "unknown"}}), schema), Error);
+    CHECK_THROWS_AS(Config(make_table({{"kind", "three_atom"}, {"i", 0}}), schema), Error);
+    CHECK_THROWS_AS(Config(make_table({{"kind", "none"}, {"i", 0}}), schema), Error);
+    CHECK_THROWS_AS(Config(make_table({{"kind", "three_atom"}, {"i", -1}, {"j", 1}}), schema),
+                    Error);
+    try
+    {
+        Config(make_table({{"kind", "unknown"}}), schema, "frame");
+        FAIL("Expected an unknown tag error");
+    }
+    catch (const Error& error)
+    {
+        const std::string message = error.what();
+        CHECK(message.find("frame") != std::string::npos);
+        CHECK(message.find("none, three_atom") != std::string::npos);
+    }
+}
+
+TEST_CASE("Root tagged schemas preserve variant rules and validator order")
+{
+    std::vector<std::string> calls;
+    Schema selected{Field::Int("value").default_value(2)};
+    selected.add_validator(
+        [&](const Config& config)
+        {
+            calls.push_back("variant");
+            CHECK(config.get_single<std::string>("kind") == "selected");
+            CHECK(config.get_single<int>("value") == 2);
+        });
+    Schema other;
+    other.add_validator([](const Config&) { FAIL("Unselected validator ran"); });
+    auto schema = Schema::Tagged("kind", {{"selected", selected}, {"other", other}});
+    schema.add_validator(
+        [&](const Config& config)
+        {
+            calls.push_back("root");
+            CHECK(config.get_single<int>("value") == 2);
+        });
+    CHECK_NOTHROW(Config(make_table({{"kind", "selected"}}), schema));
+    CHECK(calls == std::vector<std::string>{"variant", "root"});
+
+    Schema open;
+    open.allow_extra_entries = true;
+    open.extra_entry_type = Type::single(IntKind{});
+    const auto open_schema = Schema::Tagged("kind", {{"open", open}});
+    CHECK_NOTHROW(Config(make_table({{"kind", "open"}, {"extra", 3}}), open_schema));
+    CHECK_THROWS_AS(Config(make_table({{"kind", "open"}, {"extra", "wrong"}}), open_schema), Error);
+
+    auto failing = Schema::Tagged("kind", {{"none", Schema{}}});
+    failing.add_validator([](const Config&) { throw Error("Rejected frame"); });
+    try
+    {
+        Config(make_table({{"kind", "none"}}), failing, "frame");
+        FAIL("Expected the root validator to run");
+    }
+    catch (const Error& error)
+    {
+        CHECK(std::string{error.what()}.find("frame") != std::string::npos);
+        CHECK(std::string{error.what()}.find("Rejected frame") != std::string::npos);
+    }
+}
+
+TEST_CASE("Tagged schemas embed in tables arrays and maps")
+{
+    const auto variant =
+        Schema::Tagged("kind", {{"point", Schema{Field::Int("index").min(0).default_value(3)}}});
+    const auto point = make_table({{"kind", "point"}});
+    const Schema schema{Field::Table("frame", variant), Field::Table("frames", variant).array(),
+                        Field::Map("named", variant)};
+    const Config config(make_table({{"frame", point},
+                                    {"frames", std::vector{point}},
+                                    {"named", make_table({{"first", point}})}}),
+                        schema);
+    CHECK(config.get_table("frame").get_single<int>("index") == 3);
+    CHECK(config.get_table("named").get_table("first").get_single<int>("index") == 3);
+    CHECK(get_single<int>(config.at("frames").get<ArrayValue>()[0].get<TableValue>().at("index"),
+                          "index") == 3);
+    const Schema array_schema{Field::Table("frames", variant).array()};
+    try
+    {
+        Config(make_table({{"frames", std::vector{make_table({{"kind", "bad"}})}}}), array_schema,
+               "input");
+        FAIL("Expected an invalid array tag");
+    }
+    catch (const Error& error)
+    {
+        CHECK(std::string{error.what()}.find("input.frames[0]") != std::string::npos);
+    }
+}
+
+TEST_CASE("Root tagged schema definitions reject invalid alternatives")
+{
+    CHECK_THROWS_AS(Schema::Tagged("", {{"none", Schema{}}}), Error);
+    CHECK_THROWS_AS(Schema::Tagged("kind", {}), Error);
+    CHECK_THROWS_AS(Schema::Tagged("kind", {{"", Schema{}}}), Error);
+    CHECK_THROWS_AS(Schema::Tagged("kind", {{"none", Schema{Field::String("kind")}}}), Error);
+    const auto invalid = Schema::Tagged(
+        "kind", {{"none", Schema{}}, {"bad", Schema{Field::Int("n"), Field::Int("n")}}});
+    CHECK_THROWS_AS(invalid.validate(), Error);
+    CHECK_THROWS_AS(Config(make_table({{"kind", "none"}}), invalid), Error);
+    auto mixed = Schema::Tagged("kind", {{"none", Schema{}}});
+    mixed.fields.push_back(Field::Int("extra"));
+    CHECK_THROWS_AS(mixed.validate(), Error);
+    auto open = Schema::Tagged("kind", {{"none", Schema{}}});
+    open.allow_extra_entries = true;
+    CHECK_THROWS_AS(open.validate(), Error);
+    CHECK_THROWS_AS(
+        Schema::Tagged("outer", {{"nested", Schema::Tagged("kind", {{"none", Schema{}}})}}), Error);
+}
+
 TEST_CASE("Value helpers construct tables and nested scalar arrays")
 {
     const auto table = make_table_value({{"kind", "constant"}});

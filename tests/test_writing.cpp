@@ -47,6 +47,41 @@ struct SerializableGroup
     }
 };
 
+struct MoleculeFrameSettings
+{
+    std::string kind;
+    int i = 0;
+    int j = 1;
+    int k = 2;
+
+    static Schema schema()
+    {
+        return Schema::Tagged("kind",
+                              {{"none", Schema{}},
+                               {"three_atom", Schema{Field::Int("i").min(0), Field::Int("j").min(0),
+                                                     Field::Int("k").min(0).default_value(2)}}});
+    }
+
+    static MoleculeFrameSettings from_config(const Config& config)
+    {
+        MoleculeFrameSettings result{config.get_single<std::string>("kind")};
+        if (result.kind == "three_atom")
+        {
+            result.i = config.get_single<int>("i");
+            result.j = config.get_single<int>("j");
+            result.k = config.get_single<int>("k");
+        }
+        return result;
+    }
+
+    Config to_config() const
+    {
+        if (kind == "none")
+            return Config(make_table({{"kind", kind}}), schema());
+        return Config(make_table({{"kind", kind}, {"i", i}, {"j", j}, {"k", k}}), schema());
+    }
+};
+
 // Loading requires neither to_config() nor a default constructor.
 struct LoadOnlySettings
 {
@@ -477,4 +512,35 @@ TEST_CASE("Strided tensors round trip through TOML")
     CHECK(matrix.data() == std::vector<double>{1, 2, 3, 4, 5, 6});
     CHECK(schema_toml::to_string(make_table({{"matrix", matrix}})) ==
           schema_toml::to_string(config));
+}
+
+TEST_CASE("Root tagged schemas round trip without a wrapper table")
+{
+    const auto raw =
+        schema_toml::to_raw_parameters(::toml::parse("kind = 'three_atom'\ni = 0\nj = 1\n"));
+    const Config config(raw, MoleculeFrameSettings::schema());
+    const auto frame = MoleculeFrameSettings::from_config(config);
+    CHECK(frame.k == 2);
+    const auto text = schema_toml::to_string(frame.to_config());
+    const auto parsed = ::toml::parse(text);
+    CHECK(parsed["kind"].value<std::string>() == "three_atom");
+    CHECK(parsed["i"].value<int>() == 0);
+    CHECK(parsed["j"].value<int>() == 1);
+    CHECK(parsed["k"].value<int>() == 2);
+    CHECK(parsed.size() == 4);
+    const Config restored(schema_toml::to_raw_parameters(parsed), MoleculeFrameSettings::schema());
+    CHECK(restored.get_single<int>("k") == 2);
+
+    const Schema collection{Field::Table("frames", MoleculeFrameSettings::schema()).array(),
+                            Field::Map("named", MoleculeFrameSettings::schema())};
+    const std::vector<MoleculeFrameSettings> frames{{"none"}, {"three_atom", 3, 4, 5}};
+    const Config grouped(
+        make_table({{"frames", frames},
+                    {"named", std::map<std::string, MoleculeFrameSettings>{{"first", frames[1]}}}}),
+        collection);
+    const auto loaded = grouped.get_array<MoleculeFrameSettings>("frames");
+    REQUIRE(loaded.size() == 2);
+    CHECK(loaded[0].kind == "none");
+    CHECK(loaded[1].k == 5);
+    CHECK(grouped.get_map<MoleculeFrameSettings>("named").at("first").j == 4);
 }
