@@ -16,6 +16,9 @@ int main()
     const TableValue raw = tiny_schema::toml::to_raw_parameters(::toml::parse("count = 1"));
     const Config config(raw, schema);
     const auto table = tiny_schema::toml::to_table(config);
+    const auto updated = config.with_values({{"count", 2}}, Schema{Field::Int("count")});
+    if (updated.get_single<int>("count") != 2 || config.get_single<int>("count") != 1)
+        return 1;
     const auto tagged = Schema::Tagged("kind", {{"counted", Schema{Field::Int("count")}}});
     const Config root(make_table({{"kind", "counted"}, {"count", 2}}), tagged);
     if (root.get_single<int>("count") != 2)

@@ -453,6 +453,61 @@ TEST_CASE("Tagged tables select payload schemas and insert defaults")
         Error);
 }
 
+TEST_CASE("with_values creates a validated config using the destination schema")
+{
+    const Schema payload{Field::Int("i"), Field::Int("j"), Field::Int("k")};
+    const Config frame(make_table({{"i", 0}, {"j", 1}, {"k", 2}}), payload);
+    auto destination = Schema::Tagged(
+        "kind", {{"three_atom",
+                  Schema{Field::Int("i").min(0), Field::Int("j").min(0), Field::Int("k").min(0),
+                         Field::String("label").default_value("frame")}}});
+    int calls = 0;
+    destination.add_validator(
+        [&](const Config& config)
+        {
+            ++calls;
+            if (config.get_single<int>("i") == config.get_single<int>("j"))
+                throw Error("Frame indices must differ");
+        });
+    const auto tagged = frame.with_values({{"kind", "three_atom"}}, destination);
+    CHECK(calls == 1);
+    CHECK(tagged.get_single<std::string>("kind") == "three_atom");
+    CHECK(tagged.get_single<std::string>("label") == "frame");
+    CHECK(tagged.get_single<int>("k") == 2);
+    CHECK_FALSE(frame.contains("kind"));
+    CHECK_FALSE(frame.contains("label"));
+
+    const TableValue additions = make_table({{"i", 3}});
+    const auto updated = tagged.with_values(additions, destination);
+    CHECK(updated.get_single<int>("i") == 3);
+    CHECK(tagged.get_single<int>("i") == 0);
+    CHECK_THROWS_AS(tagged.with_values({{"i", -1}}, destination), Error);
+    CHECK_THROWS_AS(tagged.with_values({{"i", "wrong"}}, destination), Error);
+    CHECK_THROWS_AS(tagged.with_values({{"i", 1}}, destination), Error);
+    CHECK_THROWS_AS(tagged.with_values({{"unknown", 1}}, destination), Error);
+    CHECK_THROWS_AS(tagged.with_values({{"kind", "unknown"}}, destination), Error);
+    CHECK_THROWS_AS(frame.with_values({}, destination), Error);
+    CHECK_THROWS_AS(tagged.with_values({}, payload), Error);
+    CHECK(tagged.get_single<int>("i") == 0);
+    CHECK(tagged.with_values({}, destination).get_single<int>("j") == 1);
+}
+
+TEST_CASE("with_values replaces nested values rather than recursively merging them")
+{
+    const Schema schema{Field::Table(
+        "child", {Field::Int("count").default_value(5), Field::Int("other").default_value(6)})};
+    const Config original(make_table({{"child", make_table({{"count", 1}, {"other", 2}})}}),
+                          schema);
+    auto additions = make_table({{"child", make_table({{"count", 3}})}});
+    const auto updated = original.with_values(additions, schema);
+    additions.at("child").get<TableValue>().at("count") = to_value(99);
+    CHECK(updated.get_table("child").get_single<int>("count") == 3);
+    CHECK(updated.get_table("child").get_single<int>("other") == 6);
+    CHECK(original.get_table("child").get_single<int>("count") == 1);
+    CHECK(original.get_table("child").get_single<int>("other") == 2);
+    CHECK_THROWS_AS(original.with_values({{"child", 1}}, schema), Error);
+}
+
 TEST_CASE("Root tagged schemas select and validate the current table")
 {
     const auto schema = Schema::Tagged(

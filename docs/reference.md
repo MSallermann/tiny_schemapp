@@ -352,6 +352,25 @@ The free functions `get_single<T>(value, path)`, `get_array<T>(value, path)`,
 checks. They do not apply a schema or its defaults.
 Use `std::string`, not `const char*`, when reading strings.
 
+### Creating a modified config
+
+`config.with_values(additions, destination_schema)` returns a new validated `Config`.
+The additions may be a `TableValue` or named entries using the same conversions as
+`make_table`:
+
+```cpp
+auto config = frame_config.with_values(
+    {{"kind", "three_atom"}}, MoleculeFrameSettings::schema());
+```
+
+Matching top-level keys are replaced; other values are retained. Nested tables and
+arrays are replaced as whole values, rather than merged recursively. The complete
+result is validated against the explicit destination schema, including defaults,
+constraints, tagged-schema selection, and validators. Invalid results throw `Error`.
+The original config and additions remain unchanged. Empty additions still validate
+against the destination schema. Existing values, including defaults from the source
+config, remain present and must be accepted by that schema.
+
 ## Domain types
 
 A type can opt into conversion with these methods:

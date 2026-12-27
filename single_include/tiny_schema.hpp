@@ -2503,6 +2503,20 @@ struct Config
         return out;
     }
 
+    // Replace matching top-level values, then normalize and validate the complete result.
+    Config with_values(const TableValue& additions, const Schema& destination_schema) const
+    {
+        auto merged = values_;
+        for (const auto& [name, value] : additions) merged.insert_or_assign(name, value);
+        return Config(merged, destination_schema);
+    }
+
+    Config with_values(std::initializer_list<TableEntry> additions,
+                       const Schema& destination_schema) const
+    {
+        return with_values(make_table(additions), destination_schema);
+    }
+
     const TableValue& values() const
     {
         return values_;
