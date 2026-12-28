@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -799,6 +800,65 @@ TEST_CASE("Tensor serialization checks buffer bounds and arithmetic")
     CHECK(make_tensor(std::span<const int>{}, std::array<std::size_t, 2>{0, 3})
               .get<ArrayValue>()
               .empty());
+}
+
+TEST_CASE("Tensor callbacks visit logical indices once in row-major order")
+{
+    const std::array<std::size_t, 3> shape{2, 2, 3};
+    // Separate allocations need not form a contiguous scalar buffer.
+    const std::vector<std::vector<int>> source{{1, 2, 3, 4, 5, 6}, {7, 8, 9, 10, 11, 12}};
+    std::vector<std::array<std::size_t, 3>> visited;
+    const auto value = make_tensor(shape,
+                                   [&](const std::array<std::size_t, 3>& indices)
+                                   {
+                                       visited.push_back(indices);
+                                       return source[indices[0]][indices[1] * 3 + indices[2]];
+                                   });
+    REQUIRE(visited.size() == 12);
+    for (std::size_t i = 0; i < visited.size(); ++i)
+        CHECK(visited[i] == std::array<std::size_t, 3>{i / 6, (i / 3) % 2, i % 3});
+    const int contiguous[]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const auto expected = get_tensor<int, 3>(make_tensor(std::span{contiguous}, shape), "expected");
+    const auto actual = get_tensor<int, 3>(value, "actual");
+    CHECK(actual.shape() == expected.shape());
+    CHECK(actual.data() == expected.data());
+}
+
+TEST_CASE("Tensor callbacks preserve empty dimensions without reading scalars")
+{
+    int calls = 0;
+    auto getter = [&](const auto&) { return ++calls; };
+    for (const auto shape : {std::array<std::size_t, 2>{0, 3}, {2, 0}})
+    {
+        const auto actual = make_tensor(shape, getter);
+        const auto expected = make_tensor(std::span<const int>{}, shape);
+        CHECK(get_nested_array<int>(actual, "actual") ==
+              get_nested_array<int>(expected, "expected"));
+    }
+    const auto middle = make_tensor(std::array<std::size_t, 3>{2, 0, 3}, getter);
+    REQUIRE(middle.get<ArrayValue>().size() == 2);
+    CHECK(middle.get<ArrayValue>()[0].get<ArrayValue>().empty());
+    CHECK(middle.get<ArrayValue>()[1].get<ArrayValue>().empty());
+    CHECK(calls == 0);
+    CHECK_THROWS_AS(
+        make_tensor(std::array<std::size_t, 2>{std::numeric_limits<std::size_t>::max(), 2}, getter),
+        Error);
+    CHECK(calls == 0);
+}
+
+TEST_CASE("Tensor callbacks support move-only state and ordinary scalar conversion")
+{
+    auto getter = [calls = std::make_unique<int>(0)](const auto&) mutable
+    { return static_cast<float>(++*calls) / 2; };
+    const std::array<std::size_t, 1> shape{2};
+    CHECK(get_array<double>(make_tensor(shape, getter), "values") == std::vector<double>{0.5, 1.0});
+    CHECK(get_array<double>(make_tensor(shape, std::move(getter)), "values") ==
+          std::vector<double>{1.5, 2.0});
+    CHECK(get_array<std::string>(make_tensor(shape, [](const auto&) { return "text"; }),
+                                 "strings") == std::vector<std::string>{"text", "text"});
+    CHECK_THROWS_AS(
+        make_tensor(shape, [](const auto&) { return std::numeric_limits<std::uint64_t>::max(); }),
+        Error);
 }
 
 TEST_CASE("Owning tensors serialize through ordinary value conversion")

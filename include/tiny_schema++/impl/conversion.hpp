@@ -5,6 +5,7 @@
 
 // Conversion from ordinary C++ containers into schema values.
 #include "schema_definition.hpp"
+#include <functional>
 #include <span>
 
 namespace tiny_schema
@@ -173,22 +174,50 @@ constexpr std::array<std::size_t, Rank> tensor_row_major_strides(
 }
 
 template <std::size_t Rank, typename Read>
-Value tensor_to_nested_values(const std::array<std::size_t, Rank>& shape,
-                              const std::array<std::size_t, Rank>& strides, Read read)
+Value tensor_to_nested_values(const std::array<std::size_t, Rank>& shape, Read&& read)
 {
-    auto visit = [&](std::size_t dimension, std::size_t offset, auto&& self) -> Value
+    std::array<std::size_t, Rank> indices{};
+    auto visit = [&](std::size_t dimension, auto&& self) -> Value
     {
         if (dimension == Rank)
-            return read(offset);
+            return std::invoke(read, std::as_const(indices));
         ArrayValue values;
         values.reserve(shape[dimension]);
         for (std::size_t index = 0; index < shape[dimension]; ++index)
-            values.push_back(self(dimension + 1, offset + index * strides[dimension], self));
+        {
+            indices[dimension] = index;
+            values.push_back(self(dimension + 1, self));
+        }
         return Value{std::move(values)};
     };
-    return visit(0, 0, visit);
+    return visit(0, visit);
+}
+
+template <std::size_t Rank, typename Read>
+Value tensor_to_nested_values(const std::array<std::size_t, Rank>& shape,
+                              const std::array<std::size_t, Rank>& strides, Read&& read)
+{
+    return tensor_to_nested_values(shape,
+                                   [&](const auto& indices)
+                                   {
+                                       std::size_t offset = 0;
+                                       for (std::size_t dimension = 0; dimension < Rank;
+                                            ++dimension)
+                                           offset += indices[dimension] * strides[dimension];
+                                       return std::invoke(read, offset);
+                                   });
 }
 }  // namespace detail
+
+// Read scalars through logical indices without assuming a storage layout.
+template <std::size_t Rank, typename Getter>
+    requires std::invocable<Getter&, const std::array<std::size_t, Rank>&>
+Value make_tensor(const std::array<std::size_t, Rank>& shape, Getter&& getter)
+{
+    detail::tensor_element_count(shape);
+    return detail::tensor_to_nested_values(
+        shape, [&](const auto& indices) { return to_value(std::invoke(getter, indices)); });
+}
 
 // Strides are nonnegative element offsets, not byte offsets. Zero strides allow broadcasting.
 template <typename T, std::size_t Extent, std::size_t Rank>

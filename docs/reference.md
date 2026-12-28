@@ -655,6 +655,29 @@ Negative strides are not supported. Use `buffer_span.subspan(offset)` to select 
 starting offset. The helpers check element-count and offset overflow and ensure
 all accessed elements lie inside the span. Extra buffer elements are ignored.
 
+For sources accessed through logical indices, use `make_tensor(shape, getter)`.
+For example, separate row allocations do not need to form a contiguous buffer:
+
+```cpp
+const std::vector<std::vector<double>> rows{{1, 2, 3}, {4, 5, 6}};
+const auto matrix = make_tensor(
+    std::array<std::size_t, 2>{2, 3},
+    [&](const std::array<std::size_t, 2>& indices) {
+        return rows[indices[0]][indices[1]];
+    });
+// Produces [[1, 2, 3], [4, 5, 6]].
+```
+
+The getter receives `const std::array<std::size_t, Rank>&` and returns the scalar
+at those indices. It is called once per element in row-major order (last index
+varies fastest), and each result is converted with `to_value`. Nested values are
+built directly without an intermediate flat buffer or assumptions about storage,
+strides, or padding. Stateful and move-only callables are invoked as lvalues
+without copying them. The getter must not retain the indices reference.
+Zero-sized dimensions produce the same empty arrays as the span overloads and
+never invoke the getter. Element-count overflow is checked before invoking it;
+exceptions from the getter or scalar conversion propagate to the caller.
+
 `to_value(tensor)` and `make_table({{"matrix", tensor}})` also accept the library's
 own `Tensor<T, Rank>`, including inside containers. Its stored element count must
 match its shape. All conversions produce owned nested values without retaining
