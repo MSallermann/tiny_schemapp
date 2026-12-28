@@ -2329,6 +2329,13 @@ concept ConstructibleFromConfig = requires(const Config& config) {
     { T::from_config(config) } -> std::same_as<T>;
 };
 
+namespace detail
+{
+template <typename Factory>
+concept ConfigFactory = std::invocable<Factory&, const Config&> &&
+                        (!std::is_void_v<std::invoke_result_t<Factory&, const Config&>>);
+}  // namespace detail
+
 struct Config
 {
     // Construct this at the boundary between parsing and domain-object construction. After the
@@ -2367,88 +2374,110 @@ struct Config
         return Config(value.get<TableValue>());
     }
 
+    template <detail::ConfigFactory Factory>
+    auto get_table(std::string_view name, Factory&& factory) const
+    {
+        return get_single(name, std::forward<Factory>(factory));
+    }
+
+    template <detail::ConfigFactory Factory>
+    auto get_table(std::string_view name, const Schema& schema, Factory&& factory) const
+    {
+        return get_single(name, schema, std::forward<Factory>(factory));
+    }
+
     template <typename T>
     auto get_single(std::string_view name) const
     {
-        // Domain types may opt in by defining:
-        //   static T from_config(const Config&);
-        // Primitive types are read directly from Scalar.
-        const auto& value = at(name);
-
         if constexpr (ConstructibleFromConfig<T>)
-        {
-            if (!value.holds<TableValue>())
-            {
-                throw Error("Error when trying to access `" + std::string{name} +
-                            ". It is not a primitive type and therefore has to be "
-                            "constructed from a table.");
-            }
-
-            auto p = Config(value.get<TableValue>());
-
-            try
-            {
-                return T::from_config(p);
-            }
-            catch (...)
-            {
-                std::throw_with_nested(
-                    Error("Error when applying `from_config` to '" + std::string{name} + "'"));
-            }
-        }
+            return get_single(name, [](const Config& child) { return T::from_config(child); });
         else
-        {
-            return tiny_schema::get_single<T>(value, name);
-        }
+            return tiny_schema::get_single<T>(at(name), name);
+    }
+
+    template <ConstructibleFromConfig T>
+    T get_single(std::string_view name, const Schema& schema) const
+    {
+        return get_single(name, schema, [](const Config& child) { return T::from_config(child); });
+    }
+
+    template <detail::ConfigFactory Factory>
+    auto get_single(std::string_view name, Factory&& factory) const
+    {
+        return construct_with_factory(at(name), name, factory, nullptr);
+    }
+
+    template <detail::ConfigFactory Factory>
+    auto get_single(std::string_view name, const Schema& schema, Factory&& factory) const
+    {
+        return construct_with_factory(at(name), name, factory, &schema);
     }
 
     template <typename T>
     std::vector<T> get_array(std::string_view name) const
     {
-        // Arrays of domain types additionally require static schema(); each table element is
-        // validated against that schema before from_config is called.
-        const auto& value = at(name);
+        if constexpr (ConstructibleFromConfig<T>)
+            return get_array(name, [](const Config& child) { return T::from_config(child); });
+        else
+            return tiny_schema::get_array<T>(at(name), name);
+    }
 
-        if (!value.holds<ArrayValue>())
-        {
-            throw Error("Expected parameter '" + std::string{name} + "' to be an array");
-        }
+    template <ConstructibleFromConfig T>
+    std::vector<T> get_array(std::string_view name, const Schema& schema) const
+    {
+        return get_array(name, schema, [](const Config& child) { return T::from_config(child); });
+    }
 
+    template <detail::ConfigFactory Factory>
+    auto get_array(std::string_view name, Factory&& factory) const
+    {
+        return array_with_factory(name, factory, nullptr);
+    }
+
+    template <detail::ConfigFactory Factory>
+    auto get_array(std::string_view name, const Schema& schema, Factory&& factory) const
+    {
+        return array_with_factory(name, factory, &schema);
+    }
+
+    template <typename T>
+    std::unordered_map<std::string, T> get_map(std::string_view name) const
+    {
         if constexpr (ConstructibleFromConfig<T>)
         {
-            const auto& arr = value.get<ArrayValue>();
-
-            std::vector<T> out;
-            out.reserve(arr.size());
-
-            for (std::size_t i = 0; i < arr.size(); ++i)
-            {
-                const auto& elem = arr[i];
-
-                if (!elem.holds<TableValue>())
-                {
-                    throw Error("Expected element '" + std::string{name} + "[" + std::to_string(i) +
-                                "]' to be a table");
-                }
-
-                try
-                {
-                    out.push_back(T::from_config(Config{elem.get<TableValue>(), T::schema()}));
-                }
-                catch (...)
-                {
-                    std::throw_with_nested(Error("Error when applying `from_config` to '" +
-                                                 std::string{name} + "[" + std::to_string(i) +
-                                                 "]'"));
-                }
-            }
-
-            return out;
+            return get_map(name, [](const Config& child) { return T::from_config(child); });
         }
         else
         {
-            return tiny_schema::get_array<T>(value, name);
+            const auto& value = at(name);
+            if (!value.holds<TableValue>())
+                throw Error("Expected parameter '" + std::string{name} + "' to be a table");
+            const auto& table = value.get<TableValue>();
+            std::unordered_map<std::string, T> result;
+            result.reserve(table.size());
+            for (const auto& [key, element] : table)
+                result.emplace(key,
+                               tiny_schema::get_single<T>(element, std::string{name} + "." + key));
+            return result;
         }
+    }
+
+    template <ConstructibleFromConfig T>
+    std::unordered_map<std::string, T> get_map(std::string_view name, const Schema& schema) const
+    {
+        return get_map(name, schema, [](const Config& child) { return T::from_config(child); });
+    }
+
+    template <detail::ConfigFactory Factory>
+    auto get_map(std::string_view name, Factory&& factory) const
+    {
+        return map_with_factory(name, factory, nullptr);
+    }
+
+    template <detail::ConfigFactory Factory>
+    auto get_map(std::string_view name, const Schema& schema, Factory&& factory) const
+    {
+        return map_with_factory(name, factory, &schema);
     }
 
     template <typename T>
@@ -2463,51 +2492,21 @@ struct Config
         return tiny_schema::get_tensor<T, Rank>(at(name), name);
     }
 
-    template <typename T>
-    std::unordered_map<std::string, T> get_map(std::string_view name) const
+    template <typename T, std::size_t Rank, typename Factory>
+        requires std::invocable<Factory&, const Tensor<T, Rank>&> &&
+                 (!std::is_void_v<std::invoke_result_t<Factory&, const Tensor<T, Rank>&>>)
+    auto get_tensor(std::string_view name, Factory&& factory) const
     {
-        // Maps use table keys as map keys. T may be a primitive or a domain type implementing the
-        // same schema()/from_config protocol used by get_array<T>().
-        const auto& value = at(name);
-
-        if (!value.holds<TableValue>())
+        const auto tensor = get_tensor<T, Rank>(name);
+        try
         {
-            throw Error("Expected parameter '" + std::string{name} + "' to be a table");
+            return std::invoke(factory, tensor);
         }
-
-        const auto& tbl = value.get<TableValue>();
-
-        std::unordered_map<std::string, T> out;
-        out.reserve(tbl.size());
-
-        for (const auto& [key, elem] : tbl)
+        catch (...)
         {
-            if constexpr (ConstructibleFromConfig<T>)
-            {
-                if (!elem.template holds<TableValue>())
-                {
-                    throw Error("Expected entry '" + std::string{name} + "." + key +
-                                "' to be a table");
-                }
-
-                try
-                {
-                    out.emplace(
-                        key, T::from_config(Config{elem.template get<TableValue>(), T::schema()}));
-                }
-                catch (...)
-                {
-                    std::throw_with_nested(Error("Error when applying `from_config` to '" +
-                                                 std::string{name} + "." + key + "'"));
-                }
-            }
-            else
-            {
-                out.emplace(key, tiny_schema::get_single<T>(elem, std::string{name} + "." + key));
-            }
+            std::throw_with_nested(
+                Error("Error when applying tensor factory to '" + std::string{name} + "'"));
         }
-
-        return out;
     }
 
     // Replace matching top-level values, then normalize and validate the complete result.
@@ -2534,6 +2533,59 @@ struct Config
 
     // private constructor, that circumvents validation
     Config(TableValue values) : values_(std::move(values)) {}
+
+    template <typename Factory>
+    auto array_with_factory(std::string_view name, Factory& factory, const Schema* schema) const
+    {
+        const auto& value = at(name);
+        if (!value.holds<ArrayValue>())
+            throw Error("Expected parameter '" + std::string{name} + "' to be an array");
+        using Result = std::remove_cvref_t<std::invoke_result_t<Factory&, const Config&>>;
+        const auto& array = value.get<ArrayValue>();
+        std::vector<Result> result;
+        result.reserve(array.size());
+        for (std::size_t i = 0; i < array.size(); ++i)
+            result.push_back(construct_with_factory(
+                array[i], std::string{name} + "[" + std::to_string(i) + "]", factory, schema));
+        return result;
+    }
+
+    template <typename Factory>
+    auto map_with_factory(std::string_view name, Factory& factory, const Schema* schema) const
+    {
+        const auto& value = at(name);
+        if (!value.holds<TableValue>())
+            throw Error("Expected parameter '" + std::string{name} + "' to be a table");
+        using Result = std::remove_cvref_t<std::invoke_result_t<Factory&, const Config&>>;
+        const auto& table = value.get<TableValue>();
+        std::unordered_map<std::string, Result> result;
+        result.reserve(table.size());
+        for (const auto& [key, element] : table)
+            result.emplace(key, construct_with_factory(element, std::string{name} + "." + key,
+                                                       factory, schema));
+        return result;
+    }
+
+    template <typename Factory>
+    static auto construct_with_factory(const Value& value, std::string_view path, Factory& factory,
+                                       const Schema* schema)
+    {
+        if (!value.holds<TableValue>())
+            throw Error("Expected parameter '" + std::string{path} + "' to be a table");
+        try
+        {
+            // Construct directly from the stored table; only explicit schemas trigger validation.
+            const Config child = schema
+                                     ? Config(value.get<TableValue>(), *schema, std::string{path})
+                                     : Config(value.get<TableValue>());
+            return std::invoke(factory, child);
+        }
+        catch (...)
+        {
+            std::throw_with_nested(
+                Error("Error when applying factory to '" + std::string{path} + "'"));
+        }
+    }
 
     friend TableValue run_schema_validators(TableValue values, const Schema& schema,
                                             std::string_view path);

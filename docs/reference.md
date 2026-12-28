@@ -358,16 +358,138 @@ These methods are called on a `Config`:
 | `values()` | A `const TableValue&` containing normalized values. |
 | `get_single<T>(name)` | A scalar converted to `T`, or a domain object constructed from a table. |
 | `get_table(name)` | A child `Config` containing already-normalized values. |
+| `get_table(name, factory)` | The factory result for a table; an alias of `get_single(name, factory)`. |
 | `get_array<T>(name)` | A `std::vector<T>`, preserving element order. |
 | `get_map<T>(name)` | A `std::unordered_map<std::string, T>`. |
+| `get_single(name, factory)` | The factory result for a table. |
+| `get_array(name, factory)` | A vector of factory results, preserving element order. |
+| `get_map(name, factory)` | A string-keyed map of factory results. |
 | `get_flat_array<T>(name)` | A flattened `std::vector<T>` of scalar leaves in row-major order. |
 | `get_tensor<T, Rank>(name)` | A rectangular `Tensor<T, Rank>` with `shape()`, `data()`, and checked `operator()`. |
+| `get_tensor<T, Rank>(name, factory)` | The factory result for a parsed `Tensor<T, Rank>`. |
 
 The free functions `get_single<T>(value, path)`, `get_array<T>(value, path)`,
 `get_nested_array<T>(value, path)`, `get_flat_array<T>(value, path)`, and
 `get_tensor<T, Rank>(value, path)` read raw `Value` objects with type/range
 checks. They do not apply a schema or its defaults.
 Use `std::string`, not `const char*`, when reading strings.
+
+### Constructing objects with a factory
+
+Pass a callable accepting `const Config&` to select and construct domain objects,
+including polymorphic objects. For example, given this configuration:
+
+```toml
+[coordinate]
+kind = "distance"
+i = 2
+j = 5
+```
+
+The factory receives the **child table**, so it reads `"kind"`, `"i"`, and `"j"`
+directly. It constructs and returns your application object:
+
+```cpp
+// InternalCoordinate and Distance are application-defined types.
+std::shared_ptr<InternalCoordinate> internal_coordinate_from_config(
+    const tiny_schema::Config& child)
+{
+    const auto kind = child.get<std::string>("kind");
+    if (kind == "distance") {
+        return std::make_shared<Distance>(
+            child.get<int>("i"), child.get<int>("j"));
+    }
+    throw std::runtime_error("Unknown coordinate kind: " + kind);
+}
+
+auto coordinate = config.get_single("coordinate", internal_coordinate_from_config);
+// Inferred type: std::shared_ptr<InternalCoordinate>
+```
+
+The getter finds `"coordinate"` in the parent config, creates a child `Config`
+containing that table, and invokes the factory with it. The factory does not need
+to look up `"coordinate"` again. `get_table("coordinate", internal_coordinate_from_config)`
+is equivalent.
+
+For arrays of tables or maps of tables, the same factory receives one child config
+per element or map entry. Given corresponding fields in the parent configuration:
+
+```cpp
+auto coordinates = config.get_array("coordinates", internal_coordinate_from_config);
+auto named = config.get_map("named_coordinates", internal_coordinate_from_config);
+// Inferred types: std::vector<std::shared_ptr<InternalCoordinate>> and
+// std::unordered_map<std::string, std::shared_ptr<InternalCoordinate>>, respectively.
+```
+
+Function pointers, lambdas, and stateful callables are supported, including move-only
+callables and results such as `std::unique_ptr`. Results are returned by value.
+The callable is invoked as an lvalue
+without copying it, once for each table on a successful call. Arrays preserve order;
+maps preserve keys without specifying iteration order. Empty collections do not
+invoke the factory.
+
+Factories receive an owning child `Config` made from the already-normalized table,
+including defaults inserted by the parent schema. The getter does not infer a schema
+from the result type or apply additional validation. Ordinary typed `get_single<T>()`,
+`get_array<T>()`, and `get_map<T>()` use the same factory implementation with
+`T::from_config`; none of them calls `T::schema()`. Primitive getters continue to
+check and convert scalar values.
+
+Single values must be tables; array elements and map values must also be tables.
+Factory exceptions retain their cause and gain the field, array-index, or map-key
+context through `format_error`. A factory must not retain references into its temporary
+child config. Type selection and inheritance remain entirely application-defined.
+
+`get_table(name, factory)` is an alias of `get_single(name, factory)`. Its
+`get_table(name, schema, factory)` overload also supports explicit child validation.
+Calling `get_table(name)` alone still returns the normalized child `Config`.
+
+Tensor factories instead receive `const Tensor<T, Rank>&`, after the existing
+parser checks scalar conversions, rank, and rectangular shape:
+
+```cpp
+auto matrix = config.get_tensor<double, 2>("matrix", [](const Tensor<double, 2>& tensor) {
+    return std::make_unique<Tensor<double, 2>>(tensor);
+});
+```
+
+The factory can construct an application-specific matrix or tensor type from
+`shape()` and row-major `data()`. Its return type is inferred, including move-only
+results. Callables are invoked as lvalues without copying. Parsing failures do not
+invoke the factory; factory exceptions include the field name. The parsed tensor
+is temporary, so the result must not retain references into it. No schema validation
+is added by this overload; tensor constraints belong in the parent schema.
+
+### Explicit validation during extraction
+
+Supply a schema to validate each child table before parsing it:
+
+```cpp
+// Typed domain objects
+config.get_single<T>("item", schema);
+config.get_array<T>("items", schema);
+config.get_map<T>("items_by_name", schema);
+
+// Caller-provided factories, including polymorphic results
+config.get_single("item", schema, factory);
+config.get_array("items", schema, factory);
+config.get_map("items_by_name", schema, factory);
+```
+
+For arrays and maps, the schema describes each element or map value, not the
+container. It may be a tagged schema. Defaults, field constraints, and validators
+are applied before the parser runs; validation failures include the child path
+and do not invoke its parser. Source values remain unchanged. Empty collections
+return empty results without invoking validation or the factory.
+
+The typed overloads require only `T::from_config`, and use the schema supplied by
+the caller. To opt into the type's own schema, pass `T::schema()` explicitly.
+These schema-taking overloads operate on domain objects constructed from tables;
+primitive getters do not accept a table schema.
+
+**Migration:** typed `get_array<T>` and `get_map<T>` no longer implicitly validate
+against `T::schema()`. Pass it explicitly to retain that behavior, or declare the
+required constraints in the parent schema.
 
 ### Creating a modified config
 
@@ -419,10 +541,12 @@ struct Entry
 as the root diagnostic path, then calls `from_config`. Neither a default
 constructor nor `to_config()` is required for loading.
 
-`config.get_single<T>(name)` calls `T::from_config` on an already-validated child
-table; it does not apply `T::schema()` itself. `get_array<T>` and `get_map<T>`
-require both methods and validate each table against `T::schema()` before
-construction. For example:
+`config.get_single<T>(name)`, `get_array<T>(name)`, and `get_map<T>(name)` call
+`T::from_config` on normalized child tables. Only `from_config` is required;
+none of these getters applies `T::schema()` implicitly. Supply an explicit schema
+as described above when additional validation is needed. Normally, declare the
+child schema in the parent so validation happens at config construction:
+
 
 ```cpp
 const Schema schema{
