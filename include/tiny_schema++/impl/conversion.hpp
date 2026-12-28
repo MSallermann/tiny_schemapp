@@ -290,6 +290,17 @@ inline Value make_table_value(std::initializer_list<TableEntry> entries)
     return Value{make_table(entries)};
 }
 
+template <typename Getter>
+    requires std::invocable<Getter&, std::size_t>
+Value make_array(std::size_t size, Getter&& getter)
+{
+    ArrayValue values;
+    values.reserve(size);
+    for (std::size_t index = 0; index < size; ++index)
+        values.push_back(to_value(std::invoke(getter, std::size_t{index})));
+    return Value{std::move(values)};
+}
+
 template <typename T>
 Value make_array(const std::vector<T>& values)
 {

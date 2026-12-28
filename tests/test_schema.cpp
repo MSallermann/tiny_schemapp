@@ -877,6 +877,40 @@ TEST_CASE("Owning tensors serialize through ordinary value conversion")
     CHECK_THROWS_AS(to_value(Tensor<int, 1>({1}, {1, 2})), Error);
 }
 
+TEST_CASE("Array callbacks serialize each index in order")
+{
+    const std::vector<int> source{3, 5, 8};
+    std::vector<std::size_t> visited;
+    const auto value = make_array(source.size(),
+                                  [&](std::size_t index) -> const int&
+                                  {
+                                      visited.push_back(index);
+                                      return source[index];
+                                  });
+    CHECK(visited == std::vector<std::size_t>{0, 1, 2});
+    CHECK(get_array<int>(value, "array") == get_array<int>(make_array(source), "source"));
+    const auto nested =
+        make_array(2, [](std::size_t index) { return std::vector<std::size_t>{index, index + 1}; });
+    CHECK(get_nested_array<int>(nested, "nested") == std::vector<std::vector<int>>{{0, 1}, {1, 2}});
+    const auto tables =
+        make_array(2, [](std::size_t index) { return make_table({{"index", index}}); });
+    CHECK(get_single<int>(tables.get<ArrayValue>()[1].get<TableValue>().at("index"), "index") == 1);
+}
+
+TEST_CASE("Array callbacks support move-only state and skip empty arrays")
+{
+    auto getter = [calls = std::make_unique<int>(0)](std::size_t) mutable { return ++*calls; };
+    CHECK(make_array(0, getter).get<ArrayValue>().empty());
+    CHECK(get_array<int>(make_array(2, getter), "array") == std::vector<int>{1, 2});
+    CHECK(get_array<int>(make_array(2, std::move(getter)), "array") == std::vector<int>{3, 4});
+    CHECK_THROWS_AS(
+        make_array(1, [](std::size_t) { return std::numeric_limits<std::uint64_t>::max(); }),
+        Error);
+    CHECK_THROWS_AS(
+        make_array(1, [](std::size_t) -> int { throw std::runtime_error("read failed"); }),
+        std::runtime_error);
+}
+
 TEST_CASE("Value helpers copy spans with fixed and dynamic extents")
 {
     int source[]{1, 2, 3, 4};

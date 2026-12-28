@@ -620,6 +620,22 @@ const auto slice = make_array(std::span{buffer}.subspan(1, 2));
 const auto from_pointer = make_array(std::span{buffer + 1, std::size_t{2}});
 ```
 
+Use `make_array(size, getter)` to read elements through an index:
+
+```cpp
+const auto squares = make_array(4, [](std::size_t index) {
+    return index * index;
+});
+// Produces [0, 1, 4, 9].
+```
+
+The getter receives a `std::size_t` index, once per element from zero to
+`size - 1`, in order. Each result is converted with `to_value`, so it may be a
+scalar, table, nested container, or serializable object. Values are built directly
+without an intermediate buffer. Stateful and move-only callables are invoked as
+lvalues without copying them. A zero size produces an empty array without calling
+the getter. Exceptions from the getter or conversion propagate to the caller.
+
 Conversion accepts `Value`, `Scalar`, `TableValue`, `Config`, scalar C++ values,
 and objects providing `Config to_config() const`. It recurses through:
 
