@@ -442,6 +442,25 @@ in that method decides which members are persisted; returning a `Config` applies
 the schema supplied by the method. Check your mappings with a load/save/load test,
 as the [simulation example](../examples/simulation_settings.hpp) does.
 
+## Compile-time helpers
+
+The scalar-kind helpers `raw_single_to_kind`, `single_kind_to_str`, `is_same_kind`,
+and `is_numeric_kind` support constant evaluation, as do `Extent` construction
+and tensor element-count and stride calculations. `Tensor` construction, accessors,
+and indexing can also be used inside a constant expression:
+
+```cpp
+static_assert([] {
+    const Tensor<int, 2> tensor({2, 2}, {1, 2, 3, 4});
+    return tensor(1, 0) == 3;
+}());
+```
+
+Under C++20, the tensor's vector allocation must be released within the same
+constant evaluation, as in this example. Bounds errors and arithmetic overflow
+still throw at runtime; evaluating those error paths in a constant expression
+fails compilation. Schema construction and config validation remain runtime operations.
+
 ## Constructing values
 
 `to_value` converts ordinary C++ values into `Value`. `make_table` creates a

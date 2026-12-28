@@ -140,7 +140,7 @@ Value to_value(const std::unordered_map<std::string, T, Hash, Equal, Allocator>&
 namespace detail
 {
 template <std::size_t Rank>
-std::size_t tensor_element_count(const std::array<std::size_t, Rank>& shape)
+constexpr std::size_t tensor_element_count(const std::array<std::size_t, Rank>& shape)
 {
     static_assert(Rank > 0, "A tensor must have at least one dimension");
     if (std::find(shape.begin(), shape.end(), 0) != shape.end())
@@ -156,7 +156,8 @@ std::size_t tensor_element_count(const std::array<std::size_t, Rank>& shape)
 }
 
 template <std::size_t Rank>
-std::array<std::size_t, Rank> tensor_row_major_strides(const std::array<std::size_t, Rank>& shape)
+constexpr std::array<std::size_t, Rank> tensor_row_major_strides(
+    const std::array<std::size_t, Rank>& shape)
 {
     std::array<std::size_t, Rank> strides{};
     // Also checks multiplication before computing the strides.

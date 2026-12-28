@@ -130,17 +130,17 @@ class Tensor
    public:
     using shape_type = std::array<std::size_t, Rank>;
 
-    Tensor(shape_type shape, std::vector<T> values)
+    constexpr Tensor(shape_type shape, std::vector<T> values)
         : shape_(std::move(shape)), values_(std::move(values))
     {
     }
 
-    const shape_type& shape() const
+    constexpr const shape_type& shape() const
     {
         return shape_;
     }
 
-    const std::vector<T>& data() const
+    constexpr const std::vector<T>& data() const
     {
         return values_;
     }
@@ -148,7 +148,7 @@ class Tensor
     template <typename... Indices>
         requires(sizeof...(Indices) == Rank &&
                  (std::is_integral_v<std::remove_cvref_t<Indices>> && ...))
-    T operator()(Indices... indices) const
+    constexpr T operator()(Indices... indices) const
     {
         const std::array<std::size_t, Rank> coordinates{checked_index(indices)...};
         std::size_t offset = 0;
@@ -163,7 +163,7 @@ class Tensor
 
    private:
     template <typename Index>
-    static std::size_t checked_index(Index index)
+    static constexpr std::size_t checked_index(Index index)
     {
         if constexpr (std::is_signed_v<Index>)
         {

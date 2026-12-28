@@ -411,7 +411,7 @@ inline Value::storage_t Value::clone_storage(const Value& source)
         });
 }
 
-inline SingleParameterKind raw_single_to_kind(const Scalar& raw)
+constexpr SingleParameterKind raw_single_to_kind(const Scalar& raw)
 {
     return std::visit(
         [](const auto& x) -> SingleParameterKind
@@ -422,7 +422,7 @@ inline SingleParameterKind raw_single_to_kind(const Scalar& raw)
         raw);
 }
 
-inline std::string_view single_kind_to_str(const SingleParameterKind& kind)
+constexpr std::string_view single_kind_to_str(const SingleParameterKind& kind)
 {
     return std::visit(
         [](const auto& x) -> std::string_view
@@ -433,7 +433,7 @@ inline std::string_view single_kind_to_str(const SingleParameterKind& kind)
         kind);
 }
 
-inline bool is_same_kind(const SingleParameterKind& a, const SingleParameterKind& b)
+constexpr bool is_same_kind(const SingleParameterKind& a, const SingleParameterKind& b)
 {
     return a.index() == b.index();
 }
@@ -528,7 +528,7 @@ inline std::optional<SingleParameterKind> scalar_leaf_kind(const Type& type)
     return std::nullopt;
 }
 
-inline bool is_numeric_kind(const SingleParameterKind& kind)
+constexpr bool is_numeric_kind(const SingleParameterKind& kind)
 {
     return std::holds_alternative<FloatKind>(kind) || std::holds_alternative<IntKind>(kind);
 }
@@ -1017,17 +1017,17 @@ class Tensor
    public:
     using shape_type = std::array<std::size_t, Rank>;
 
-    Tensor(shape_type shape, std::vector<T> values)
+    constexpr Tensor(shape_type shape, std::vector<T> values)
         : shape_(std::move(shape)), values_(std::move(values))
     {
     }
 
-    const shape_type& shape() const
+    constexpr const shape_type& shape() const
     {
         return shape_;
     }
 
-    const std::vector<T>& data() const
+    constexpr const std::vector<T>& data() const
     {
         return values_;
     }
@@ -1035,7 +1035,7 @@ class Tensor
     template <typename... Indices>
         requires(sizeof...(Indices) == Rank &&
                  (std::is_integral_v<std::remove_cvref_t<Indices>> && ...))
-    T operator()(Indices... indices) const
+    constexpr T operator()(Indices... indices) const
     {
         const std::array<std::size_t, Rank> coordinates{checked_index(indices)...};
         std::size_t offset = 0;
@@ -1050,7 +1050,7 @@ class Tensor
 
    private:
     template <typename Index>
-    static std::size_t checked_index(Index index)
+    static constexpr std::size_t checked_index(Index index)
     {
         if constexpr (std::is_signed_v<Index>)
         {
@@ -1898,7 +1898,7 @@ Value to_value(const std::unordered_map<std::string, T, Hash, Equal, Allocator>&
 namespace detail
 {
 template <std::size_t Rank>
-std::size_t tensor_element_count(const std::array<std::size_t, Rank>& shape)
+constexpr std::size_t tensor_element_count(const std::array<std::size_t, Rank>& shape)
 {
     static_assert(Rank > 0, "A tensor must have at least one dimension");
     if (std::find(shape.begin(), shape.end(), 0) != shape.end())
@@ -1914,7 +1914,8 @@ std::size_t tensor_element_count(const std::array<std::size_t, Rank>& shape)
 }
 
 template <std::size_t Rank>
-std::array<std::size_t, Rank> tensor_row_major_strides(const std::array<std::size_t, Rank>& shape)
+constexpr std::array<std::size_t, Rank> tensor_row_major_strides(
+    const std::array<std::size_t, Rank>& shape)
 {
     std::array<std::size_t, Rank> strides{};
     // Also checks multiplication before computing the strides.

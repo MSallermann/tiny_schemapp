@@ -394,7 +394,7 @@ inline Value::storage_t Value::clone_storage(const Value& source)
         });
 }
 
-inline SingleParameterKind raw_single_to_kind(const Scalar& raw)
+constexpr SingleParameterKind raw_single_to_kind(const Scalar& raw)
 {
     return std::visit(
         [](const auto& x) -> SingleParameterKind
@@ -405,7 +405,7 @@ inline SingleParameterKind raw_single_to_kind(const Scalar& raw)
         raw);
 }
 
-inline std::string_view single_kind_to_str(const SingleParameterKind& kind)
+constexpr std::string_view single_kind_to_str(const SingleParameterKind& kind)
 {
     return std::visit(
         [](const auto& x) -> std::string_view
@@ -416,7 +416,7 @@ inline std::string_view single_kind_to_str(const SingleParameterKind& kind)
         kind);
 }
 
-inline bool is_same_kind(const SingleParameterKind& a, const SingleParameterKind& b)
+constexpr bool is_same_kind(const SingleParameterKind& a, const SingleParameterKind& b)
 {
     return a.index() == b.index();
 }
@@ -511,7 +511,7 @@ inline std::optional<SingleParameterKind> scalar_leaf_kind(const Type& type)
     return std::nullopt;
 }
 
-inline bool is_numeric_kind(const SingleParameterKind& kind)
+constexpr bool is_numeric_kind(const SingleParameterKind& kind)
 {
     return std::holds_alternative<FloatKind>(kind) || std::holds_alternative<IntKind>(kind);
 }
