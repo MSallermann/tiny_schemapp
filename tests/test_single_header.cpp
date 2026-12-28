@@ -23,7 +23,11 @@ int main()
     const auto updated = config.with_values({{"count", 2}}, Schema{Field::Int("count")});
     if (updated.get_single<int>("count") != 2 || config.get_single<int>("count") != 1)
         return 1;
-    const auto tagged = Schema::Tagged("kind", {{"counted", Schema{Field::Int("count")}}});
+    auto tagged = Schema::Tagged("kind", {{"counted", Schema{Field::Int("count")}}});
+    tagged.add_case("empty", Schema{});
+    const Config empty(make_table({{"kind", "empty"}}), tagged);
+    if (empty.get_single<std::string>("kind") != "empty")
+        return 1;
     const Config root(make_table({{"kind", "counted"}, {"count", 2}}), tagged);
     if (root.get_single<int>("count") != 2)
         return 1;

@@ -638,6 +638,54 @@ TEST_CASE("Tagged schemas embed in tables arrays and maps")
     }
 }
 
+TEST_CASE("Tagged schemas add cases with defaults and validators")
+{
+    auto schema = Schema::Tagged("kind", {{"none", Schema{}}});
+    int calls = 0;
+    Schema sum{Field::Int("value").min(0).default_value(2)};
+    sum.add_validator(
+        [&](const Config& config)
+        {
+            ++calls;
+            CHECK(config.get_single<std::string>("kind") == "sum");
+            if (config.get_single<int>("value") > 5)
+                throw Error("Sum is too large");
+        });
+    CHECK(&schema.add_case("sum", sum).add_case("other", Schema{}) == &schema);
+    const Config config(make_table({{"kind", "sum"}}), schema);
+    CHECK(config.get_single<int>("value") == 2);
+    CHECK(calls == 1);
+    CHECK_NOTHROW(Config(make_table({{"kind", "none"}}), schema));
+    CHECK_NOTHROW(Config(make_table({{"kind", "other"}}), schema));
+    CHECK_THROWS_AS(Config(make_table({{"kind", "sum"}, {"value", -1}}), schema), Error);
+    CHECK_THROWS_AS(Config(make_table({{"kind", "sum"}, {"value", 6}}), schema), Error);
+    CHECK(schema.known_names().contains("value"));
+
+    auto copy = schema;
+    copy.add_case("copy_only", Schema{});
+    CHECK_NOTHROW(Config(make_table({{"kind", "copy_only"}}), copy));
+    CHECK_THROWS_AS(Config(make_table({{"kind", "copy_only"}}), schema), Error);
+    const Schema parent{Field::Table("child", schema)};
+    CHECK(Config(make_table({{"child", make_table({{"kind", "sum"}})}}), parent)
+              .get_table("child")
+              .get_single<int>("value") == 2);
+}
+
+TEST_CASE("add_case rejects invalid registrations without changing the schema")
+{
+    Schema ordinary{Field::Int("value")};
+    CHECK_THROWS_AS(ordinary.add_case("sum", Schema{}), Error);
+    CHECK_NOTHROW(Config(make_table({{"value", 1}}), ordinary));
+    auto schema = Schema::Tagged("kind", {{"sum", Schema{Field::Int("value")}}});
+    CHECK_THROWS_AS(schema.add_case("sum", Schema{}), Error);
+    CHECK_THROWS_AS(schema.add_case("", Schema{}), Error);
+    CHECK_THROWS_AS(schema.add_case("bad", Schema{Field::String("kind")}), Error);
+    CHECK_THROWS_AS(schema.add_case("nested", Schema::Tagged("type", {{"none", Schema{}}})), Error);
+    CHECK(schema.tagged->alternatives.size() == 1);
+    CHECK_NOTHROW(Config(make_table({{"kind", "sum"}, {"value", 1}}), schema));
+    CHECK_THROWS_AS(Config(make_table({{"kind", "sum"}}), schema), Error);
+}
+
 TEST_CASE("Root tagged schema definitions reject invalid alternatives")
 {
     CHECK_THROWS_AS(Schema::Tagged("", {{"none", Schema{}}}), Error);

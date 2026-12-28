@@ -1497,6 +1497,8 @@ struct Schema
     static Schema Tagged(const std::string& discriminator,
                          const std::unordered_map<std::string, Schema>& alternatives);
 
+    Schema& add_case(const std::string& tag, const Schema& schema);
+
     void validate() const;
 
     std::unordered_set<std::string> known_names() const
@@ -1520,35 +1522,39 @@ struct Schema
     }
 };
 
+inline Schema& Schema::add_case(const std::string& tag, const Schema& payload)
+{
+    if (!tagged)
+        throw Error("Cannot add a case to a non-tagged schema");
+    if (tag.empty())
+        throw Error("A tagged table alternative cannot have an empty tag");
+    if (tagged->alternatives.contains(tag))
+        throw Error("Tagged schema already contains case '" + tag + "'");
+    if (payload.tagged)
+        throw Error("A tagged alternative must be a field-based schema");
+    if (payload.known_names().contains(tagged->discriminator))
+        throw Error("Tagged table payload must not declare '" + tagged->discriminator + "'");
+
+    auto alternative = std::make_shared<Schema>(payload);
+    alternative->fields.insert(alternative->fields.begin(), Field::String(tagged->discriminator)
+                                                                .allowed_values({Scalar{tag}})
+                                                                .default_value(Scalar{tag}));
+    tagged->alternatives.emplace(tag, std::move(alternative));
+    return *this;
+}
+
 inline Schema Schema::Tagged(const std::string& discriminator,
                              const std::unordered_map<std::string, Schema>& alternatives)
 {
-    std::unordered_map<std::string, std::shared_ptr<Schema>> tagged_alternatives;
-    tagged_alternatives.reserve(alternatives.size());
-
-    for (const auto& [tag, payload] : alternatives)
-    {
-        if (tag.empty())
-            throw Error("A tagged table alternative cannot have an empty tag");
-        if (payload.tagged)
-            throw Error("A tagged alternative must be a field-based schema");
-        if (payload.known_names().contains(discriminator))
-            throw Error("Tagged table payload must not declare '" + discriminator + "'");
-
-        auto schema = std::make_shared<Schema>();
-        schema->fields.emplace_back(
-            Field::String(discriminator).allowed_values({Scalar{tag}}).default_value(Scalar{tag}));
-        schema->fields.insert(schema->fields.end(), payload.fields.begin(), payload.fields.end());
-        schema->allow_extra_entries = payload.allow_extra_entries;
-        schema->extra_entry_type = payload.extra_entry_type;
-        schema->extra_entry_field = payload.extra_entry_field;
-        schema->validators = payload.validators;
-        tagged_alternatives.emplace(tag, std::move(schema));
-    }
+    if (discriminator.empty())
+        throw Error("A tagged table discriminator cannot be empty");
+    if (alternatives.empty())
+        throw Error("A tagged table needs at least one alternative");
 
     Schema result;
-    result.tagged =
-        Type::tagged(discriminator, std::move(tagged_alternatives)).get<TaggedTableType>();
+    result.tagged = TaggedTableType{discriminator, {}};
+    result.tagged->alternatives.reserve(alternatives.size());
+    for (const auto& [tag, payload] : alternatives) result.add_case(tag, payload);
     return result;
 }
 

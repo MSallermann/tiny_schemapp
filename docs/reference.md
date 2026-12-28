@@ -290,6 +290,23 @@ Validators added to the tagged schema run after the selected alternative's valid
 and receive the complete normalized table, including the discriminator. All
 alternative definitions are checked even when an alternative is not selected.
 
+Add variants to an existing tagged schema with the chainable `add_case` method:
+
+```cpp
+auto schema = Schema::Tagged("kind", {
+    {"three_atom", ThreeAtomFrame::schema()},
+    {"water_frame", WaterFrame::schema()}});
+schema.add_case("sum", Sum::schema());
+```
+
+`add_case(tag, payload_schema)` mutates the schema and returns `Schema&`. It uses
+the same payload rules as `Schema::Tagged`, preserving defaults, constraints,
+extra-entry rules, and validators. Duplicate or empty tags, a non-tagged receiver,
+and payloads that redeclare the discriminator or are themselves tagged throw
+`Error` without inserting a case. Payload definition checks still occur during
+`schema.validate()` or config construction. Register cases before copying or
+embedding the schema; registration does not update earlier copies.
+
 ## Schema options
 
 These are members of `Schema`, not chained `Field` methods.
