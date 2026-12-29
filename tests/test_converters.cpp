@@ -203,3 +203,130 @@ TEST_CASE("value views expose checked array and table access without storage con
         CHECK(format_error(error).find("items[1]") != std::string::npos);
     }
 }
+
+TEST_CASE("default string converters own their output independently of borrowed inputs")
+{
+    char text[] = "hello";
+    char* pointer = text;
+    const char* const_pointer = text;
+    const std::string_view slice(text + 1, 3);
+    const Config config(
+        make_table({{"array", text},
+                    {"pointer", pointer},
+                    {"const_pointer", const_pointer},
+                    {"view", slice},
+                    {"literal", "hello"}}),
+        Schema{Field::String("array"), Field::String("pointer"), Field::String("const_pointer"),
+               Field::String("view"), Field::String("literal")});
+    text[1] = 'a';
+    CHECK(config.get<std::string>("array") == "hello");
+    CHECK(config.get<std::string>("pointer") == "hello");
+    CHECK(config.get<std::string>("const_pointer") == "hello");
+    CHECK(config.get<std::string>("view") == "ell");
+    CHECK(config.get<std::string>("literal") == "hello");
+}
+
+TEST_CASE("write-only domain converters compose in containers and record getters")
+{
+    struct Label
+    {
+        std::string text;
+        Config to_config() const
+        {
+            return Config(make_table({{"text", text}}), Schema{Field::String("text")});
+        }
+    };
+    struct Record
+    {
+        Label label;
+    };
+    const auto binding =
+        bind<Record>()
+            .field(Field::Table("label", {Field::String("text")}),
+                   [](const Record& record) { return record.label; })
+            .construct(
+                [](const Config& config)
+                { return Record{Label{config.get<Config>("label").get<std::string>("text")}}; });
+    const auto restored = binding.from_config(binding.to_config(Record{Label{"hello"}}));
+    CHECK(restored.label.text == "hello");
+    const auto encoded = to_value(std::vector<Label>{{"first"}, {"second"}});
+    CHECK(ValueView(encoded).as_array()[1].as<Config>().get<std::string>("text") == "second");
+}
+
+TEST_CASE("floating-point writers check the range of schema scalar storage")
+{
+    const auto value = to_value(1.25L);
+    CHECK(ValueView(value).as<double>() == 1.25);
+    if constexpr (std::numeric_limits<long double>::max() > std::numeric_limits<double>::max())
+    {
+        CHECK_THROWS_AS(to_value(std::numeric_limits<long double>::max()), Error);
+        CHECK_THROWS_AS(to_value(std::numeric_limits<long double>::lowest()), Error);
+    }
+}
+
+TEST_CASE("explicit converters support each direction independently through nested containers")
+{
+    const std::string_view text = "text";
+    const auto encoded = to_value(text, converter<std::string_view>{});
+    CHECK(ValueView(encoded).as<std::string>() == text);
+    struct ReadOnly
+    {
+        int read(ValueView view) const
+        {
+            return view.as<int>() + 1;
+        }
+    };
+    struct WriteOnly
+    {
+        Value write(const int& value) const
+        {
+            return to_value(value - 1);
+        }
+    };
+    using Nested = std::map<std::string, std::vector<std::array<int, 2>>>;
+    const Nested source{{"a", {{{2, 3}}, {{4, 5}}}}};
+    const auto values = to_value(source, WriteOnly{});
+    CHECK(ValueView(values).as<Nested>(ReadOnly{}) == source);
+    CHECK(ValueView(values).as<Nested>().at("a")[0][0] == 1);
+}
+
+TEST_CASE("container conversion borrows a noncopyable element converter")
+{
+    struct Conversion
+    {
+        Conversion() = default;
+        Conversion(const Conversion&) = delete;
+        int read(ValueView view) const
+        {
+            return view.as<int>();
+        }
+        Value write(const int& value) const
+        {
+            return to_value(value);
+        }
+    };
+    const Conversion conversion;
+    const Config config(make_table({{"items", std::vector<int>{1, 2, 3}}}),
+                        Schema{Field::Int("items").array()});
+    const auto items = config.get<std::vector<int>>("items", conversion);
+    const auto encoded = to_value(items, conversion);
+    CHECK(ValueView(encoded).as<std::vector<int>>(conversion) == items);
+}
+
+TEST_CASE("a complete container converter takes precedence over element conversion")
+{
+    struct Conversion
+    {
+        std::vector<int> read(ValueView view) const
+        {
+            return {view.as<int>()};
+        }
+        Value write(const std::vector<int>& value) const
+        {
+            return to_value(value.at(0));
+        }
+    };
+    const auto value = to_value(std::vector<int>{7}, Conversion{});
+    CHECK(ValueView(value).as<int>() == 7);
+    CHECK(ValueView(value).as<std::vector<int>>(Conversion{}) == std::vector<int>{7});
+}

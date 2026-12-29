@@ -47,70 +47,11 @@ Value to_value(const T& value)
 
 namespace detail
 {
-inline Value write_value(const Value& value)
-{
-    return value;
-}
-inline Value write_value(const Scalar& value)
-{
-    return Value{value};
-}
-inline Value write_value(const TableValue& values)
-{
-    return Value{values};
-}
-inline Value write_value(const char* value)
-{
-    return Value{Scalar{std::string{value}}};
-}
-inline Value write_value(std::string_view value)
-{
-    return Value{Scalar{std::string{value}}};
-}
-inline Value write_value(const std::string& value)
-{
-    return Value{Scalar{value}};
-}
-inline Value write_value(bool value)
-{
-    return Value{Scalar{value}};
-}
-inline Value write_value(double value)
-{
-    return Value{Scalar{value}};
-}
-inline Value write_value(float value)
-{
-    return Value{Scalar{static_cast<double>(value)}};
-}
-
-template <typename T>
-    requires(std::is_integral_v<T> && !std::is_same_v<T, bool>)
-Value write_value(T value)
-{
-    if (!std::in_range<std::int64_t>(value))
-        throw Error("Integral value is outside tiny_schema's supported signed 64-bit range");
-    return Value{Scalar{static_cast<std::int64_t>(value)}};
-}
-
-template <ConvertibleToConfig T>
-Value write_value(const T& value)
-{
-    return to_value(value.to_config());
-}
-
-template <typename T, std::size_t Rank>
-Value write_value(const Tensor<T, Rank>& tensor);
-
-template <typename T, std::size_t Extent>
-Value write_value(std::span<T, Extent> values)
-{
-    ArrayValue result;
-    result.reserve(values.size());
-    for (const auto& value : values) result.push_back(to_value(value));
-    return Value{std::move(result)};
-}
-
+/**
+ * @internal
+ * @brief Computes the number of tensor leaves with overflow checks.
+ * Empty tensors have zero leaves regardless of the other extents.
+ */
 template <std::size_t Rank>
 constexpr std::size_t tensor_element_count(const std::array<std::size_t, Rank>& shape)
 {
@@ -127,6 +68,7 @@ constexpr std::size_t tensor_element_count(const std::array<std::size_t, Rank>& 
     return count;
 }
 
+/** @internal @brief Computes contiguous element strides after checking shape overflow. */
 template <std::size_t Rank>
 constexpr std::array<std::size_t, Rank> tensor_row_major_strides(
     const std::array<std::size_t, Rank>& shape)
@@ -144,6 +86,11 @@ constexpr std::array<std::size_t, Rank> tensor_row_major_strides(
     return strides;
 }
 
+/**
+ * @internal
+ * @brief Builds nested arrays, asking read for each leaf by its logical coordinates.
+ * The caller checks the shape and returns an owned Value from read.
+ */
 template <std::size_t Rank, typename Read>
 Value tensor_to_nested_values(const std::array<std::size_t, Rank>& shape, Read&& read)
 {
@@ -164,6 +111,11 @@ Value tensor_to_nested_values(const std::array<std::size_t, Rank>& shape, Read&&
     return visit(0, visit);
 }
 
+/**
+ * @internal
+ * @brief Maps logical coordinates to element offsets for a strided leaf reader.
+ * The caller checks that the shape and strides stay within its backing storage.
+ */
 template <std::size_t Rank, typename Read>
 Value tensor_to_nested_values(const std::array<std::size_t, Rank>& shape,
                               const std::array<std::size_t, Rank>& strides, Read&& read)
@@ -226,16 +178,6 @@ Value make_tensor(std::span<T, Extent> buffer, const std::array<std::size_t, Ran
     return make_tensor(buffer, shape, detail::tensor_row_major_strides(shape));
 }
 
-template <typename T, std::size_t Rank>
-Value detail::write_value(const Tensor<T, Rank>& tensor)
-{
-    if (detail::tensor_element_count(tensor.shape()) != tensor.data().size())
-        throw Error("Tensor shape does not match its stored element count");
-    return detail::tensor_to_nested_values(
-        tensor.shape(), detail::tensor_row_major_strides(tensor.shape()),
-        [&](std::size_t offset) { return to_value(tensor.data()[offset]); });
-}
-
 struct TableEntry
 {
     std::string key;
@@ -270,93 +212,6 @@ Value make_array(std::size_t size, Getter&& getter)
     for (std::size_t index = 0; index < size; ++index)
         values.push_back(to_value(std::invoke(getter, std::size_t{index})));
     return Value{std::move(values)};
-}
-
-template <typename T>
-Value make_array(const std::vector<T>& values)
-{
-    return to_value(values);
-}
-
-template <typename T, std::size_t N>
-Value make_array(const std::array<T, N>& values)
-{
-    return to_value(values);
-}
-
-template <typename T, std::size_t Extent>
-Value make_array(std::span<T, Extent> values)
-{
-    return to_value(values);
-}
-
-// we need this forward declaration to be able to create
-// a map schema before knowing the full type
-inline std::shared_ptr<Schema> make_open_table_schema(const Type& value_type)
-{
-    auto res = std::make_shared<Schema>();
-    res->allow_extra_entries = true;
-    res->extra_entry_type = value_type;
-    return res;
-}
-
-inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field)
-{
-    if (!entry_field.m_unnamed)
-        throw Error("A map entry field must be created with `no_name` as its name");
-
-    auto res = std::make_shared<Schema>();
-    res->allow_extra_entries = true;
-    res->extra_entry_field = entry_field;
-    return res;
-}
-
-inline std::string as_comma_separated_list(std::vector<std::string> values)
-{
-    std::sort(values.begin(), values.end());
-    std::string res;
-
-    for (std::size_t i = 0; i < values.size(); ++i)
-    {
-        if (i != 0)
-            res += ", ";
-        res += values[i];
-    }
-
-    return res;
-}
-
-inline std::string scalar_to_string(const Scalar& scalar)
-{
-    return std::visit(
-        [](const auto& value) -> std::string
-        {
-            using T = std::decay_t<decltype(value)>;
-            if constexpr (std::is_same_v<T, std::string>)
-                return "'" + value + "'";
-            else if constexpr (std::is_same_v<T, bool>)
-                return value ? "true" : "false";
-            else
-                return std::to_string(value);
-        },
-        scalar);
-}
-
-inline std::vector<std::string> sorted_names(const std::unordered_set<std::string>& names)
-{
-    std::vector<std::string> result{names.begin(), names.end()};
-    std::sort(result.begin(), result.end());
-    return result;
-}
-
-inline std::vector<std::string> sorted_names(
-    const std::unordered_map<std::string, std::shared_ptr<Schema>>& values)
-{
-    std::vector<std::string> names;
-    names.reserve(values.size());
-    for (const auto& [name, value] : values) names.push_back(name);
-    std::sort(names.begin(), names.end());
-    return names;
 }
 
 }  // namespace tiny_schema

@@ -66,6 +66,27 @@ struct Schema
     }
 };
 
+/** @internal @brief Represents arbitrary map keys using a schema with one extra-entry type. */
+inline std::shared_ptr<Schema> make_open_table_schema(const Type& value_type)
+{
+    auto res = std::make_shared<Schema>();
+    res->allow_extra_entries = true;
+    res->extra_entry_type = value_type;
+    return res;
+}
+
+/** @internal @brief Represents constrained map values using an unnamed entry field. */
+inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field)
+{
+    if (!entry_field.m_unnamed)
+        throw Error("A map entry field must be created with `no_name` as its name");
+
+    auto res = std::make_shared<Schema>();
+    res->allow_extra_entries = true;
+    res->extra_entry_field = entry_field;
+    return res;
+}
+
 inline Schema& Schema::add_case(const std::string& tag, const Schema& payload)
 {
     if (!tagged)
@@ -114,17 +135,10 @@ inline Field Field::Map(const std::string& name, const Field& entry_field)
         throw Error("A map entry field must be created with `no_name` as its name");
     if (entry_field.m_default_value.has_value() || entry_field.m_optional)
         throw Error("An unnamed field cannot have a default or be optional");
-    if (!has_scalar_leaves_only(entry_field.m_type))
+    if (!scalar_leaf_kind(entry_field.m_type))
         throw Error("A constrained map entry must contain scalar values or arrays");
 
     return Field{name, Type::table(make_open_table_schema(entry_field))};
-}
-
-inline std::string child_parameter_path(std::string_view parent, std::string_view child)
-{
-    if (parent.empty())
-        return std::string{child};
-    return std::string{parent} + "." + std::string{child};
 }
 
 inline void validate_type_definition(const Type& type, std::string_view path);
@@ -134,6 +148,7 @@ inline void validate_field_definition(const Field& field, std::string_view path,
     const std::string field_path =
         field.m_unnamed ? std::string{path} : child_parameter_path(path, field.m_name);
 
+    const auto leaf_kind = scalar_leaf_kind(field.m_type);
     if (field.m_unnamed)
     {
         if (!allow_unnamed)
@@ -142,7 +157,7 @@ inline void validate_field_definition(const Field& field, std::string_view path,
             throw Error("An unnamed schema field cannot also have a name");
         if (field.m_default_value.has_value() || field.m_optional)
             throw Error("An unnamed field cannot have a default or be optional");
-        if (!has_scalar_leaves_only(field.m_type))
+        if (!leaf_kind)
             throw Error("Unnamed fields are only valid for scalar map entries or array elements");
     }
     else if (field.m_name.empty())
@@ -150,7 +165,6 @@ inline void validate_field_definition(const Field& field, std::string_view path,
         throw Error("Schema field names cannot be empty");
     }
 
-    const auto leaf_kind = scalar_leaf_kind(field.m_type);
     const auto check_bound = [&](const std::optional<Scalar>& bound, std::string_view bound_name)
     {
         if (!bound.has_value())
@@ -220,8 +234,8 @@ inline void validate_field_definition(const Field& field, std::string_view path,
 
     if (field.m_default_value.has_value())
     {
-        validate_value_against_field(field, field.m_default_value.value(),
-                                     field_path + " (default)");
+        detail::normalize_value(*field.m_default_value, field.m_type, field_path + " (default)",
+                                &field, nullptr, false);
     }
 }
 

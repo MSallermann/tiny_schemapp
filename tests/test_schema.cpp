@@ -715,14 +715,14 @@ TEST_CASE("Value helpers construct tables and nested scalar arrays")
     REQUIRE(table.holds<TableValue>());
     CHECK(read_value<std::string>(table.get<TableValue>().at("kind"), "kind") == "constant");
 
-    const auto matrix = make_array(std::vector<std::vector<int>>{{0, 1, 2}, {3, 4, 5}});
+    const auto matrix = to_value(std::vector<std::vector<int>>{{0, 1, 2}, {3, 4, 5}});
     CHECK(read_value<std::vector<std::vector<int>>>(matrix, "exponents") ==
           std::vector<std::vector<int>>{{0, 1, 2}, {3, 4, 5}});
     const auto tensor = read_value<Tensor<int, 2>>(matrix, "exponents");
     CHECK(tensor.shape() == std::array<std::size_t, 2>{2, 3});
     CHECK(tensor(1, 2) == 5);
     CHECK_THROWS_AS(
-        read_value<std::vector<std::vector<int>>>(make_array(std::vector<int>{0, 1}), "exponents"),
+        read_value<std::vector<std::vector<int>>>(to_value(std::vector<int>{0, 1}), "exponents"),
         Error);
 }
 
@@ -749,9 +749,9 @@ TEST_CASE("Config provides rectangular tensor access")
     CHECK_THROWS_AS(Config(jagged_raw, schema), Error);
 
     const auto mixed_raw =
-        make_table({{"grid", make_array(std::vector<Value>{Value{Scalar{std::int64_t{1}}},
-                                                           Value{Scalar{std::int64_t{2}}},
-                                                           Value{Scalar{std::string{"bla"}}}})}});
+        make_table({{"grid", to_value(std::vector<Value>{Value{Scalar{std::int64_t{1}}},
+                                                         Value{Scalar{std::int64_t{2}}},
+                                                         Value{Scalar{std::string{"bla"}}}})}});
     const Schema vector_schema{Field::Int("grid").tensor({Extent::Dynamic})};
     CHECK_THROWS_AS(Config(mixed_raw, vector_schema), Error);
 }
@@ -899,7 +899,7 @@ TEST_CASE("Array callbacks serialize each index in order")
                                   });
     CHECK(visited == std::vector<std::size_t>{0, 1, 2});
     CHECK(read_value<std::vector<int>>(value, "array") ==
-          read_value<std::vector<int>>(make_array(source), "source"));
+          read_value<std::vector<int>>(to_value(source), "source"));
     const auto nested =
         make_array(2, [](std::size_t index) { return std::vector<std::size_t>{index, index + 1}; });
     CHECK(read_value<std::vector<std::vector<int>>>(nested, "nested") ==
@@ -927,9 +927,9 @@ TEST_CASE("Array callbacks support move-only state and skip empty arrays")
 TEST_CASE("Value helpers copy spans with fixed and dynamic extents")
 {
     int source[]{1, 2, 3, 4};
-    const auto fixed = make_array(std::span{source});
-    const auto slice = make_array(std::span{source}.subspan(1, 2));
-    const auto pointers = make_array(std::span{source + 1, std::size_t{2}});
+    const auto fixed = to_value(std::span{source});
+    const auto slice = to_value(std::span{source}.subspan(1, 2));
+    const auto pointers = to_value(std::span{source + 1, std::size_t{2}});
     const auto readonly = to_value(std::span<const int, 4>{source});
     source[1] = 9;
 
@@ -937,15 +937,15 @@ TEST_CASE("Value helpers copy spans with fixed and dynamic extents")
     CHECK(read_value<std::vector<int>>(slice, "slice") == std::vector<int>{2, 3});
     CHECK(read_value<std::vector<int>>(pointers, "pointers") == std::vector<int>{2, 3});
     CHECK(read_value<std::vector<int>>(readonly, "readonly") == std::vector<int>{1, 2, 3, 4});
-    CHECK(make_array(std::span<const int>{}).get<ArrayValue>().empty());
-    CHECK(make_array(std::span<int, 0>{}).get<ArrayValue>().empty());
+    CHECK(to_value(std::span<const int>{}).get<ArrayValue>().empty());
+    CHECK(to_value(std::span<int, 0>{}).get<ArrayValue>().empty());
 
     const std::vector<std::span<const int>> rows{std::span{source}.first(2),
                                                  std::span{source}.last(2)};
     CHECK(read_value<std::vector<std::vector<int>>>(to_value(rows), "rows") ==
           std::vector<std::vector<int>>{{1, 9}, {3, 4}});
     const std::array<std::vector<int>, 2> nested{{{1, 2}, {3, 4}}};
-    CHECK(read_value<std::vector<std::vector<int>>>(make_array(std::span{nested}), "nested") ==
+    CHECK(read_value<std::vector<std::vector<int>>>(to_value(std::span{nested}), "nested") ==
           std::vector<std::vector<int>>{{1, 2}, {3, 4}});
 }
 
@@ -992,7 +992,7 @@ TEST_CASE("Value helpers serialize objects and configs inside arrays and maps")
 TEST_CASE("Value helpers convert mixed nested containers and preserve empty shapes")
 {
     const std::vector<std::map<std::string, std::array<Entry, 2>>> groups{{{"pair", {{{1}, {2}}}}}};
-    const auto grouped = make_array(groups);
+    const auto grouped = to_value(groups);
     const auto& pair = grouped.get<ArrayValue>().at(0).get<TableValue>().at("pair");
     REQUIRE(pair.get<ArrayValue>().size() == 2);
     CHECK(read_value<int>(pair.get<ArrayValue>()[0].get<TableValue>().at("value"), "value") == 1);
@@ -1001,7 +1001,7 @@ TEST_CASE("Value helpers convert mixed nested containers and preserve empty shap
     const std::array<std::unordered_map<std::string, std::vector<int>>, 2> rows{
         std::unordered_map<std::string, std::vector<int>>{{"values", {3, 4}}},
         std::unordered_map<std::string, std::vector<int>>{{"values", {}}}};
-    const auto row_values = make_array(rows);
+    const auto row_values = to_value(rows);
     CHECK(read_value<std::vector<int>>(
               row_values.get<ArrayValue>()[0].get<TableValue>().at("values"), "values") ==
           std::vector<int>{3, 4});
@@ -1021,7 +1021,7 @@ TEST_CASE("Value helpers convert mixed nested containers and preserve empty shap
 TEST_CASE("Recursive serialization preserves validation and integer range checks")
 {
     CHECK_THROWS_AS(to_value(Entry{0}), Error);
-    CHECK_THROWS_AS(make_array(std::vector<Entry>{{1}, {0}}), Error);
+    CHECK_THROWS_AS(to_value(std::vector<Entry>{{1}, {0}}), Error);
     const std::map<std::string, std::vector<Entry>> invalid{{"entries", {{1}, {0}}}};
     CHECK_THROWS_AS(make_table({{"group", invalid}}), Error);
     const std::unordered_map<std::string, unsigned long long> too_large{
@@ -1091,4 +1091,38 @@ TEST_CASE("Floating-point array and map access also check narrowing")
     CHECK_THROWS_AS((p.get<std::unordered_map<std::string, float>>("weights")), std::runtime_error);
     CHECK(p.get<std::vector<double>>("values").at(1) == 1e100);
     CHECK(p.get<std::unordered_map<std::string, double>>("weights").at("large") == -1e100);
+}
+
+TEST_CASE("normalization preserves inherited scalar constraints and per-entry array lengths")
+{
+    const auto row = Field::Int(no_name).array(2).min(2);
+    const Schema schema{Field::Array("grid", row)
+                            .min_elements(2)
+                            .max(8)
+                            .allowed_values({Scalar{2}, Scalar{4}, Scalar{6}, Scalar{8}})};
+    const auto valid = make_table({{"grid", std::vector<std::vector<int>>{{2, 4}, {6, 8}}}});
+    CHECK(Config(valid, schema).get<std::vector<std::vector<int>>>("grid")[1][1] == 8);
+    for (const auto& rows : std::vector<std::vector<std::vector<int>>>{
+             {{2, 4}}, {{2, 4}, {6}}, {{2, 4}, {0, 8}}, {{2, 4}, {6, 10}}, {{2, 4}, {3, 8}}})
+    {
+        CHECK_THROWS_AS(Config(make_table({{"grid", rows}}), schema), Error);
+    }
+    int validations = 0;
+    Schema child{Field::Int("value").default_value(4)};
+    child.add_validator(
+        [&](const Config& config)
+        {
+            ++validations;
+            CHECK(config.get<int>("value") == 4);
+        });
+    const Schema tables{
+        Field::Table("children", child)
+            .array()
+            .default_value(Value{ArrayValue{Value{TableValue{}}, Value{TableValue{}}}})};
+    tables.validate();
+    CHECK(validations == 0);
+    const Config config({}, tables);
+    CHECK(validations == 2);
+    CHECK(config.get<std::vector<Config>>("children").size() == 2);
+    CHECK(validations == 2);
 }

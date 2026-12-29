@@ -411,7 +411,7 @@ The supplied scalar, domain, and container defaults live in
 [`impl/default_value_converters.hpp`](../include/tiny_schema++/impl/default_value_converters.hpp).
 The public `schema.hpp` header includes both.
 
-A converter has two const operations: `read(ValueView) -> T` and
+A bidirectional converter provides two const operations: `read(ValueView) -> T` and
 `write(const T&) -> Value`. Specialize `tiny_schema::converter<T>` outside the
 application type for its default representation. No schema methods, inheritance,
 or global registration are required. For example, given an application-owned
@@ -439,7 +439,10 @@ struct tiny_schema::converter<AtomList>
 That specialization serves `config.get<AtomList>()`, `view.as<AtomList>()`,
 `to_value(atoms)`, `make_table({{"atoms", atoms}})`, and automatic binding fields.
 Declare it in a shared header before first use. Schema constraints remain explicit
-in `Field`; converters handle representation and construction.
+in `Field`; converters handle representation and construction. Reads require only `read()`;
+writes require only `write()`. The same rule applies when an explicit converter
+composes through nested containers. Converters are borrowed for a call, so these
+operations also accept noncopyable converter objects.
 
 Use a local converter when one type needs another representation. A converter
 object can be written directly, or assembled with `make_converter<T>(read, write)`:
@@ -583,10 +586,11 @@ struct Entry
 };
 ```
 
-`tiny_schema::toml::load<T>(filename)` requires `static Schema schema()` and
-`static T from_config(const Config&)`. It parses and validates with the filename
-as the root diagnostic path, then calls `from_config`. Neither a default
-constructor nor `to_config()` is required for loading.
+`tiny_schema::toml::load<T>(filename)` validates with `T::schema()` and reads
+through `converter<T>`. The default domain converter calls `T::from_config()`.
+Use `load<T>(filename, schema, conversion)` to supply an explicit schema and
+local converter for an unmodified application type. The filename is the root
+diagnostic path. Neither a default constructor nor a writer is required.
 
 `config.get<T>(name)` and containers of `T` use this default converter to call
 `T::from_config` on normalized child tables. Reading requires only `from_config`;
@@ -681,8 +685,10 @@ case-specific checks on the concrete record binding and shared checks on the
 tagged binding.
 
 `add_validator` returns the binding for chaining and rejects empty callbacks.
-Bindings own their validators, which must be copyable. Validators must tolerate
-repeated calls: nesting, extraction, and serialization can each validate values.
+Bindings own their validators, which must be copyable. A tagged binding runs the
+selected payload validators once, followed by its tagged validators, per read or
+write. Separate operations, including config construction and later extraction,
+can each validate values; validators should not depend on prior calls.
 
 ### Arrays, tensors, maps, and tables
 
@@ -881,7 +887,7 @@ fails compilation. Schema construction and config validation remain runtime oper
 
 `to_value` converts ordinary C++ values into `Value`. `make_table` creates a
 `TableValue` from named entries, and `make_table_value` creates a table already
-wrapped in a `Value` for nesting. `make_array` accepts a `std::vector`, `std::array`, or `std::span`:
+wrapped in a `Value` for nesting. Existing containers are converted with `to_value`:
 
 ```cpp
 const auto table = make_table({
@@ -889,10 +895,10 @@ const auto table = make_table({
     {"value", 1.0},
     {"shape", std::array{3, 3}},
     {"output", make_table_value({{"file", "trajectory.xyz"}})}});
-const auto samples = make_array(std::vector<double>{1.0, 2.0});
+const auto samples = to_value(std::vector<double>{1.0, 2.0});
 const double buffer[]{1.0, 2.0, 3.0, 4.0};
-const auto slice = make_array(std::span{buffer}.subspan(1, 2));
-const auto from_pointer = make_array(std::span{buffer + 1, std::size_t{2}});
+const auto slice = to_value(std::span{buffer}.subspan(1, 2));
+const auto from_pointer = to_value(std::span{buffer + 1, std::size_t{2}});
 ```
 
 Use `make_array(size, getter)` to read elements through an index:
@@ -911,6 +917,10 @@ without an intermediate buffer. Stateful and move-only callables are invoked as
 lvalues without copying them. A zero size produces an empty array without calling
 the getter. Exceptions from the getter or conversion propagate to the caller.
 
+`to_value(value)` calls `converter<T>::write(value)`. The default implementations
+live in `default_value_converters.hpp`; applications can specialize `converter<T>`
+or pass a local converter to `to_value(value, conversion)`.
+
 Conversion accepts `Value`, `Scalar`, `TableValue`, `Config`, scalar C++ values,
 and types with an external `converter<T>`. Objects providing `Config to_config() const`
 are supported by the default converter. Conversion recurses through:
@@ -920,7 +930,7 @@ are supported by the default converter. Conversion recurses through:
 
 These containers can be mixed and nested. Each element uses its default converter;
 no container loop is needed in the caller. A domain object's `to_config()` can
-supply its mapping, validation, and defaults through the default adapter.
+supply its mapping, validation, and defaults through the default converter.
 Spans support mutable or const elements and fixed or dynamic extents. Conversion
 copies their elements into owned values; the result does not retain the span.
 Converting a `Config` copies its normalized values. Empty arrays remain arrays,
@@ -991,7 +1001,8 @@ types and parser remain in the global `::toml` namespace.
 | --- | --- |
 | `tiny_schema::toml::from_file(filename)` | Parse a file into a `TableValue`, without schema validation. |
 | `tiny_schema::toml::to_raw_parameters(table)` | Convert a `toml::table` to a `TableValue`. |
-| `tiny_schema::toml::load<T>(filename)` | Parse, validate using `T::schema()`, and construct `T`. |
+| `tiny_schema::toml::load<T>(filename)` | Parse, validate using `T::schema()`, and read through `converter<T>`. |
+| `tiny_schema::toml::load<T>(filename, schema, conversion)` | Parse, validate with an explicit schema, and use a local converter. |
 
 For TOML already in memory:
 
@@ -1005,8 +1016,9 @@ use the same schema and validation API.
 
 ### Writing
 
-The output helpers accept a `TableValue`, a `Config`, or an object providing
-`Config to_config() const`:
+The output helpers use default or explicit converters and require a table at the
+root. They accept `TableValue`, `Config`, and application types with a table-producing
+converter:
 
 | Helper | Result |
 | --- | --- |
@@ -1016,13 +1028,16 @@ The output helpers accept a `TableValue`, a `Config`, or an object providing
 
 Writing raw values does not perform schema validation. Writing a `Config`
 includes its normalized values and defaults, including those in nested tables.
-Writing a domain object calls its `to_config()` first.
+Writing a domain object uses `converter<T>`, including external specializations.
+The default domain converter uses `to_config()` when available. Supply a local
+converter with `to_table(value, conversion)`, `to_string(value, conversion)`, or
+`write_file(value, filename, conversion)`.
 
 All supported shapes can be written: scalars, nested arrays, tables, arrays of
 tables, and maps. Scalar types and array order are preserved. Comments, original
 formatting, and original table-key order are not retained.
 
-File writing finishes serialization and any `to_config()` validation before
+File writing finishes conversion and any converter validation before
 opening the destination. Conversion or validation failures therefore leave an
 existing file untouched. Writing does not create parent directories and is not
 atomic: an I/O failure may leave a partial file. File errors include the filename

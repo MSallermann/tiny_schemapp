@@ -84,23 +84,22 @@ class RecordBinding
     RecordBinding& field(Field declaration, Getter getter, Setter setter, Conversion conversion)
     {
         using Member = std::remove_cvref_t<std::invoke_result_t<Getter&, const T&>>;
-        auto adapted = detail::adapt_value_converter<Member>(std::move(conversion));
         Access access;
-        access.get = [adapted, getter = std::move(getter)](const T& value)
-        { return adapted.write(std::invoke(getter, value)); };
-        access.set = [adapted, setter = std::move(setter), name = declaration.m_name](
+        access.get = [conversion, getter = std::move(getter)](const T& value)
+        { return to_value(std::invoke(getter, value), conversion); };
+        access.set = [conversion, setter = std::move(setter), name = declaration.m_name](
                          T& value, const Config& config) mutable
         {
             if (config.contains(name))
-                std::invoke(setter, value, config.get<Member>(name, adapted));
+                std::invoke(setter, value, config.get<Member>(name, conversion));
         };
         return add_field(std::move(declaration), std::move(access));
     }
 
     /// @brief Binds a writable member with an explicit local converter.
     template <typename Member, typename Owner, typename Conversion>
-        requires std::is_assignable_v<Member&, Member> &&
-                 detail::locally_convertible<Member, Conversion>
+        requires std::is_assignable_v<Member&, Member> && detail::ReadableAs<Member, Conversion> &&
+                 detail::WritableAs<Member, Conversion>
     RecordBinding& field(Field declaration, Member Owner::* member, Conversion conversion)
     {
         return field(
@@ -180,6 +179,24 @@ class RecordBinding
     T from_config(const Config& config) const
     {
         const Config validated(config.values(), schema_);
+        return construct_normalized(validated);
+    }
+
+    /// @brief Serializes every declared field and validates the resulting payload.
+    Config to_config(const T& value) const
+    {
+        return Config(serialize_fields(value), schema_);
+    }
+
+   private:
+    /**
+     * @internal
+     * @brief Constructs from this binding's already-normalized payload.
+     * TaggedBinding uses this after validating the selected schema, so callbacks
+     * and defaults are applied only once per tagged conversion.
+     */
+    T construct_normalized(const Config& validated) const
+    {
         if (constructor_)
             return constructor_(validated);
         if constexpr (std::default_initializable<T>)
@@ -200,21 +217,22 @@ class RecordBinding
         }
     }
 
-    /// @brief Serializes every declared field and validates the resulting payload.
-    Config to_config(const T& value) const
+    /** @internal @brief Collects getter output; the owning binding validates it once. */
+    TableValue serialize_fields(const T& value) const
     {
-        auto payload = make_table({});
+        TableValue payload;
         for (std::size_t i = 0; i < accessors_.size(); ++i)
             payload.emplace(schema_.fields[i].m_name, accessors_[i].get(value));
-        return Config(payload, schema_);
+        return payload;
     }
 
-   private:
+    /** @internal @brief Stores the getter and optional assignment operation for one field. */
     struct Access
     {
         std::function<Value(const T&)> get;
         std::function<void(T&, const Config&)> set;
     };
+    /** @internal @brief Checks a candidate declaration before changing the binding. */
     RecordBinding& add_field(Field declaration, Access access)
     {
         auto candidate = schema_;
@@ -224,6 +242,9 @@ class RecordBinding
         schema_ = std::move(candidate);
         return *this;
     }
+
+    template <typename Base>
+    friend class TaggedBinding;
 
     Schema schema_;
     std::vector<Access> accessors_;
@@ -283,13 +304,13 @@ class TaggedBinding
         cases_.emplace(
             std::move(tag),
             Case{binding.schema(), [binding](const Config& config) -> std::unique_ptr<Base>
-                 { return std::make_unique<T>(binding.from_config(config)); },
+                 { return std::make_unique<T>(binding.construct_normalized(config)); },
                  [binding](const Base& value)
                  {
                      const auto* concrete = dynamic_cast<const T*>(&value);
                      if (!concrete)
                          throw Error("Tagged binding kind does not match the concrete type");
-                     return binding.to_config(*concrete);
+                     return binding.serialize_fields(*concrete);
                  }});
         return *this;
     }
@@ -323,8 +344,8 @@ class TaggedBinding
     /**
      * @brief Dispatches by tag and constructs an owned concrete value.
      *
-     * The discriminator is removed from a payload copy before payload validation
-     * and construction. The source config is unchanged.
+     * Validates the selected schema once, then removes the discriminator before
+     * constructing the payload. The source config is unchanged.
      * @throws Error For missing/invalid/unknown tags or invalid payloads.
      */
     std::unique_ptr<Base> from_config(const Config& config) const
@@ -334,7 +355,7 @@ class TaggedBinding
         const auto& entry = find_case(tag);
         auto payload = validated.values();
         payload.erase(discriminator_);
-        return entry.construct(Config(payload, entry.payload));
+        return entry.construct(Config(std::move(payload)));
     }
 
     /// @brief Converter entry point for an owning polymorphic value from a table.
@@ -358,19 +379,21 @@ class TaggedBinding
     Config to_config(const Base& value) const
     {
         const std::string tag{value.kind()};
-        auto payload = find_case(tag).serialize(value).values();
+        auto payload = find_case(tag).serialize(value);
         payload.emplace(discriminator_, to_value(tag));
         return Config(payload, schema());
     }
 
    private:
+    /** @internal @brief Couples a payload schema to construction and unvalidated field output. */
     struct Case
     {
         Schema payload;
         std::function<std::unique_ptr<Base>(const Config&)> construct;
-        std::function<Config(const Base&)> serialize;
+        std::function<TableValue(const Base&)> serialize;
     };
 
+    /** @internal @brief Finds the case or reports an unknown discriminator value. */
     const Case& find_case(const std::string& tag) const
     {
         const auto it = cases_.find(tag);

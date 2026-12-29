@@ -12,11 +12,6 @@
 namespace tiny_schema
 {
 template <typename T>
-concept HasSchema = requires(Schema schema) {
-    { T::schema() } -> std::same_as<Schema>;
-};
-
-template <typename T>
 concept ConstructibleFromConfig = requires(const Config& config) {
     { T::from_config(config) } -> std::same_as<T>;
 };
@@ -59,9 +54,9 @@ struct Config
      * @see ValueConverterFor, make_converter, ValueView::as
      */
     template <typename T, typename Converter = converter<T>>
-    T get(std::string_view name, Converter conversion = {}) const
+    T get(std::string_view name, const Converter& conversion = {}) const
     {
-        return ValueView(at(name), std::string{name}).template as<T>(std::move(conversion));
+        return ValueView(at(name), std::string{name}).template as<T>(conversion);
     }
 
     const Value& at(std::string_view name) const
@@ -100,11 +95,16 @@ struct Config
     Config(TableValue values) : values_(std::move(values)) {}
 
     friend struct converter<Config>;
+    // Tagged bindings strip the discriminator from a payload they have already validated.
+    template <typename Base>
+    friend class TaggedBinding;
 
     friend TableValue run_schema_validators(TableValue values, const Schema& schema,
                                             std::string_view path);
 };
 
+/** @internal @brief Runs table callbacks once after field normalization, preserving nested causes.
+ */
 inline TableValue run_schema_validators(TableValue values, const Schema& schema,
                                         std::string_view path)
 {

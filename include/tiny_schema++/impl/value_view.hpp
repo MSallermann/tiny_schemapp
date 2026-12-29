@@ -11,12 +11,6 @@
 
 namespace tiny_schema
 {
-namespace detail
-{
-template <typename T, typename Converter>
-auto adapt_value_converter(Converter conversion);
-}
-
 class ArrayView;
 class TableView;
 
@@ -49,11 +43,17 @@ class ValueView
      *               includes the original nested cause.
      */
     template <typename T, typename Converter = converter<T>>
-    T as(Converter conversion = {}) const
+    T as(const Converter& conversion = {}) const
     {
         try
         {
-            return detail::adapt_value_converter<T>(std::move(conversion)).read(*this);
+            // Reading only needs read(); a converter may intentionally have no writer.
+            if constexpr (requires {
+                              { conversion.read(*this) } -> std::same_as<T>;
+                          })
+                return conversion.read(*this);
+            else
+                return converter<T>{}.read(*this, conversion);
         }
         catch (...)
         {

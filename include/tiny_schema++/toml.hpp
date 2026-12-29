@@ -82,15 +82,20 @@ inline TableValue from_file(const std::string_view filename)
     }
 }
 
-// Load a domain object through the same schema and construction protocol used by Config.
-template <typename T>
-    requires HasSchema<T> && ConstructibleFromConfig<T>
-T load(std::string_view filename)
+/**
+ * @brief Loads a table under an explicit schema, then uses the default or local converter.
+ * Omitting the schema uses T::schema(). Converters do not infer schema constraints.
+ */
+template <typename T, typename Conversion = converter<T>>
+    requires tiny_schema::detail::ReadableAs<T, Conversion>
+T load(std::string_view filename, const Schema& schema = T::schema(),
+       const Conversion& conversion = {})
 {
     try
     {
-        const Config config(from_file(filename), T::schema(), std::string{filename});
-        return T::from_config(config);
+        const Config config(from_file(filename), schema, std::string{filename});
+        const Value value{config.values()};
+        return ValueView(value, std::string{filename}).template as<T>(conversion);
     }
     catch (...)
     {
@@ -150,45 +155,38 @@ inline ::toml::table to_table(const TableValue& values)
     return result;
 }
 
-// Normalized values include defaults, including those in nested tables.
-inline ::toml::table to_table(const Config& parameters)
+/** @brief Serializes through a converter; the converted root must be a table. */
+template <typename T, typename Conversion = converter<T>>
+    requires(tiny_schema::detail::WritableAs<T, Conversion>)::toml::table
+to_table(const T& value, const Conversion& conversion = {})
 {
-    return to_table(parameters.values());
+    const auto encoded = to_value(value, conversion);
+    if (!encoded.template holds<TableValue>())
+        throw Error("TOML serialization requires a table at the root");
+    return to_table(encoded.template get<TableValue>());
 }
 
-template <ConvertibleToConfig T>
-::toml::table to_table(const T& value)
-{
-    return to_table(value.to_config());
-}
-
-inline std::string to_string(const TableValue& values)
+/** @brief Formats the same converter-produced table used by to_table() and write_file(). */
+template <typename T, typename Conversion = converter<T>>
+    requires(tiny_schema::detail::WritableAs<T, Conversion>)
+std::string to_string(const T& value, const Conversion& conversion = {})
 {
     std::ostringstream output;
     output.exceptions(std::ios::failbit | std::ios::badbit);
-    output << ::toml::toml_formatter{to_table(values)};
+    output << ::toml::toml_formatter{to_table(value, conversion)};
     return output.str();
-}
-
-inline std::string to_string(const Config& parameters)
-{
-    return to_string(parameters.values());
-}
-
-template <ConvertibleToConfig T>
-std::string to_string(const T& value)
-{
-    return to_string(value.to_config());
 }
 
 // Creates or overwrites the file. I/O failures (including close) are reported;
 // writing is not atomic, so an I/O failure may leave a partial file.
-inline void write_file(const TableValue& values, std::string_view filename)
+template <typename T, typename Conversion = converter<T>>
+    requires(tiny_schema::detail::WritableAs<T, Conversion>)
+void write_file(const T& value, std::string_view filename, const Conversion& conversion = {})
 {
     try
     {
         // Finish conversion before opening/truncating the destination.
-        const auto text = to_string(values);
+        const auto text = to_string(value, conversion);
         std::ofstream output;
         output.exceptions(std::ios::failbit | std::ios::badbit);
         output.open(std::string{filename}, std::ios::out | std::ios::binary | std::ios::trunc);
@@ -199,17 +197,6 @@ inline void write_file(const TableValue& values, std::string_view filename)
     {
         std::throw_with_nested(Error("Error when trying to write " + std::string{filename}));
     }
-}
-
-inline void write_file(const Config& parameters, std::string_view filename)
-{
-    write_file(parameters.values(), filename);
-}
-
-template <ConvertibleToConfig T>
-void write_file(const T& value, std::string_view filename)
-{
-    write_file(value.to_config(), filename);
 }
 
 }  // namespace toml

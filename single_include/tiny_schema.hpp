@@ -498,36 +498,13 @@ inline std::string raw_value_type_name(const Value& value)
         });
 }
 
-inline std::string raw_parameter_table_to_string(const TableValue& tbl)
-{
-    std::string result{};
-    std::vector<std::string> keys;
-    keys.reserve(tbl.size());
-    for (const auto& [key, value] : tbl) keys.push_back(key);
-    std::sort(keys.begin(), keys.end());
-
-    for (const auto& key : keys)
-    {
-        result += key + ": " + raw_value_type_name(tbl.at(key)) + "\n";
-    }
-    return result;
-}
-
 inline std::shared_ptr<Schema> make_open_table_schema(
     const Type& value_type);  // we need this forward declaration to be able to
                               // create a map schema before knowing the full type
 struct Field;
 inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field);
 
-inline bool has_scalar_leaves_only(const Type& type)
-{
-    if (type.holds<SingleType>())
-        return true;
-    if (type.holds<ArrayType>())
-        return has_scalar_leaves_only(*type.get<ArrayType>().element_type);
-    return false;
-}
-
+/** @brief Returns the scalar kind reached through array elements, or no kind for tables. */
 inline std::optional<SingleParameterKind> scalar_leaf_kind(const Type& type)
 {
     if (type.holds<SingleType>())
@@ -541,12 +518,6 @@ constexpr bool is_numeric_kind(const SingleParameterKind& kind)
 {
     return std::holds_alternative<FloatKind>(kind) || std::holds_alternative<IntKind>(kind);
 }
-
-inline std::string scalar_to_string(const Scalar& scalar);
-inline std::string as_comma_separated_list(std::vector<std::string> values);
-inline std::vector<std::string> sorted_names(const std::unordered_set<std::string>& names);
-inline std::vector<std::string> sorted_names(
-    const std::unordered_map<std::string, std::shared_ptr<Schema>>& values);
 
 }  // namespace tiny_schema
 // SPDX-License-Identifier: MIT
@@ -812,7 +783,7 @@ struct Field
 
     Field& min(std::optional<Scalar> min)
     {
-        if (min.has_value() && !has_scalar_leaves_only(m_type))
+        if (min.has_value() && !scalar_leaf_kind(m_type))
             throw Error("`min` is not valid for table-valued parameter '" + m_name + "'");
         this->m_min = std::move(min);
         m_min_exclusive = false;
@@ -821,7 +792,7 @@ struct Field
 
     Field& max(std::optional<Scalar> max)
     {
-        if (max.has_value() && !has_scalar_leaves_only(m_type))
+        if (max.has_value() && !scalar_leaf_kind(m_type))
             throw Error("`max` is not valid for table-valued parameter '" + m_name + "'");
         this->m_max = std::move(max);
         m_max_exclusive = false;
@@ -860,7 +831,7 @@ struct Field
 
     Field& allowed_values(std::initializer_list<Scalar> values)
     {
-        if (!has_scalar_leaves_only(m_type))
+        if (!scalar_leaf_kind(m_type))
             throw Error("`allowed_values` is not valid for table-valued parameter '" + m_name +
                         "'");
         this->m_allowed_values = std::vector<Scalar>{values};
@@ -877,7 +848,7 @@ struct Field
 
     Field& allowed_values(std::vector<Scalar> values)
     {
-        if (!has_scalar_leaves_only(m_type))
+        if (!scalar_leaf_kind(m_type))
             throw Error("`allowed_values` is not valid for table-valued parameter '" + m_name +
                         "'");
         this->m_allowed_values = std::move(values);
@@ -891,7 +862,7 @@ inline Field Field::Array(const std::string& name, const Field& element_field)
         throw Error("An array element field must be created with `no_name` as its name");
     if (element_field.m_default_value.has_value() || element_field.m_optional)
         throw Error("An unnamed field cannot have a default or be optional");
-    if (!has_scalar_leaves_only(element_field.m_type))
+    if (!scalar_leaf_kind(element_field.m_type))
         throw Error("A constrained array element must contain scalar values or arrays");
 
     Field result{name, Type::array(element_field.m_type)};
@@ -1019,347 +990,187 @@ class Tensor
 
 
 /** @file
- * @brief Runtime checks for value types, container shapes, and field constraints.
+ * @brief Scalar and array constraint checks used by the single value-normalization traversal.
+ */
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Moritz Sallermann
+
+
+/** @file
+ * @brief Deterministic labels and paths for schema and value diagnostics.
  */
 
 namespace tiny_schema
 {
-inline void validate_single_against_kind(const SingleParameterKind& expected, const Scalar& scalar,
-                                         std::string_view path)
+/** @internal @brief Sorts and joins labels for deterministic diagnostics. */
+inline std::string as_comma_separated_list(std::vector<std::string> values)
 {
-    auto actual = raw_single_to_kind(scalar);
+    std::sort(values.begin(), values.end());
+    std::string res;
 
-    if (!is_same_kind(expected, actual))
+    for (std::size_t i = 0; i < values.size(); ++i)
     {
+        if (i != 0)
+            res += ", ";
+        res += values[i];
+    }
+
+    return res;
+}
+
+/** @internal @brief Formats a scalar for error messages, quoting strings. */
+inline std::string scalar_to_string(const Scalar& scalar)
+{
+    return std::visit(
+        [](const auto& value) -> std::string
+        {
+            using T = std::decay_t<decltype(value)>;
+            if constexpr (std::is_same_v<T, std::string>)
+                return "'" + value + "'";
+            else if constexpr (std::is_same_v<T, bool>)
+                return value ? "true" : "false";
+            else
+                return std::to_string(value);
+        },
+        scalar);
+}
+
+/** @internal @brief Returns keys in stable order for schema checks and diagnostics. */
+inline std::vector<std::string> sorted_names(const std::unordered_set<std::string>& names)
+{
+    std::vector<std::string> result{names.begin(), names.end()};
+    std::sort(result.begin(), result.end());
+    return result;
+}
+
+/** @internal @brief Returns keys in stable order for schema checks and diagnostics. */
+inline std::vector<std::string> sorted_names(
+    const std::unordered_map<std::string, std::shared_ptr<Schema>>& values)
+{
+    std::vector<std::string> names;
+    names.reserve(values.size());
+    for (const auto& [name, value] : values) names.push_back(name);
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+/** @internal @brief Extends a table path without adding a dot before a root key. */
+inline std::string child_parameter_path(std::string_view parent, std::string_view child)
+{
+    if (parent.empty())
+        return std::string{child};
+    return std::string{parent} + "." + std::string{child};
+}
+}  // namespace tiny_schema
+
+namespace tiny_schema::detail
+{
+/**
+ * @internal
+ * @brief Borrows the scalar constraints inherited from enclosing array fields.
+ * Links live on the traversal's call stack. Length constraints apply only at the
+ * declaring array, while bounds and allowed values also apply to scalar leaves.
+ */
+struct FieldConstraints
+{
+    const Field* field;
+    const FieldConstraints* parent;
+};
+
+/**
+ * @internal
+ * @brief Checks shape and constraints while producing owned, normalized values.
+ * Defined after Schema. Schema-definition checks set apply_table_schemas=false:
+ * they check default shapes and scalar constraints without running table validators.
+ */
+inline Value normalize_value(const Value& value, const Type& type, std::string_view path,
+                             const Field* field = nullptr,
+                             const FieldConstraints* inherited = nullptr,
+                             bool apply_table_schemas = true);
+
+/** @internal @brief Checks one scalar's declared kind and rejects non-finite floating values. */
+inline void validate_scalar(const SingleParameterKind& expected, const Scalar& scalar,
+                            std::string_view path)
+{
+    const auto actual = raw_single_to_kind(scalar);
+    if (!is_same_kind(expected, actual))
         throw Error("Validation error for '" + std::string{path} + "': expected " +
                     std::string{single_kind_to_str(expected)} + ", got " +
                     std::string{single_kind_to_str(actual)});
+    if (const auto* x = std::get_if<double>(&scalar))
+    {
+        static_assert(std::numeric_limits<double>::is_iec559 &&
+                      sizeof(double) == sizeof(std::uint64_t));
+        // Bit inspection remains reliable when callers compile with -ffast-math.
+        if ((std::bit_cast<std::uint64_t>(*x) & UINT64_C(0x7ff0000000000000)) ==
+            UINT64_C(0x7ff0000000000000))
+            throw Error("Validation error for '" + std::string{path} +
+                        "': floating-point value must be finite");
     }
 }
 
-inline void validate_value_against_type(const Type& parameter_type, const Value& value,
+/** @internal @brief Applies one field's allowed values and numeric bounds to one scalar leaf. */
+inline void validate_scalar_constraints(const Field& field, const Scalar& scalar,
                                         std::string_view path)
 {
-    parameter_type.visit(
-        [&](const auto& t)
+    if (field.m_allowed_values &&
+        std::find(field.m_allowed_values->begin(), field.m_allowed_values->end(), scalar) ==
+            field.m_allowed_values->end())
+    {
+        std::vector<std::string> allowed;
+        for (const auto& entry : *field.m_allowed_values)
+            allowed.push_back(scalar_to_string(entry));
+        throw Error("Validation error for '" + std::string{path} + "': expected one of [" +
+                    as_comma_separated_list(std::move(allowed)) + "], got " +
+                    scalar_to_string(scalar));
+    }
+    if (!field.m_min && !field.m_max)
+        return;
+    std::visit(
+        [&](const auto& x)
         {
-            using T = std::decay_t<decltype(t)>;
-
-            if constexpr (std::is_same_v<T, SingleType>)
+            using T = std::decay_t<decltype(x)>;
+            if constexpr (std::same_as<T, double> || std::same_as<T, std::int64_t>)
             {
-                if (!value.holds<Scalar>())
+                if (field.m_min)
                 {
-                    throw Error("Validation error for parameter " + std::string{path} +
-                                ": expected single, got " + raw_value_type_name(value));
+                    const auto bound = read_scalar<T>(*field.m_min, path);
+                    if (field.m_min_exclusive ? x <= bound : x < bound)
+                        throw Error("Validation error for '" + std::string{path} +
+                                    (field.m_min_exclusive ? "': must be greater than "
+                                                           : "': below minimum value of ") +
+                                    std::to_string(bound));
                 }
-
-                validate_single_against_kind(t.kind, value.get<Scalar>(), path);
-            }
-            else if constexpr (std::is_same_v<T, ArrayType>)
-            {
-                if (!value.holds<ArrayValue>())
+                if (field.m_max)
                 {
-                    throw Error("Validation error for parameter " + std::string{path} +
-                                ": expected array, got " + raw_value_type_name(value));
-                }
-
-                const auto& arr = value.get<ArrayValue>();
-
-                if (t.exact_elements.has_value() && arr.size() != t.exact_elements.value())
-                {
-                    throw Error("Validation error for '" + std::string{path} + "': expected " +
-                                std::to_string(t.exact_elements.value()) + " elements, got " +
-                                std::to_string(arr.size()));
-                }
-
-                if (t.rectangular && t.element_type->template holds<ArrayType>())
-                {
-                    std::optional<std::size_t> expected_nested_elements;
-                    for (std::size_t i = 0; i < arr.size(); ++i)
-                    {
-                        if (!arr[i].holds<ArrayValue>())
-                            continue;
-
-                        const auto nested_elements = arr[i].get<ArrayValue>().size();
-                        if (!expected_nested_elements.has_value())
-                            expected_nested_elements = nested_elements;
-                        else if (*expected_nested_elements != nested_elements)
-                        {
-                            throw Error("Validation error for '" + std::string{path} +
-                                        "': nested arrays are not rectangular");
-                        }
-                    }
-                }
-
-                for (std::size_t i = 0; i < arr.size(); ++i)
-                {
-                    validate_value_against_type(*t.element_type, arr[i],
-                                                std::string{path} + "[" + std::to_string(i) + "]");
+                    const auto bound = read_scalar<T>(*field.m_max, path);
+                    if (field.m_max_exclusive ? x >= bound : x > bound)
+                        throw Error("Validation error for '" + std::string{path} +
+                                    (field.m_max_exclusive ? "': must be less than "
+                                                           : "': above maximum value of ") +
+                                    std::to_string(bound));
                 }
             }
-            else if constexpr (std::is_same_v<T, TableType>)
-            {
-                if (!value.holds<TableValue>())
-                {
-                    throw Error("Validation error for '" + std::string{path} +
-                                "': expected table, got " + raw_value_type_name(value));
-                }
-                // No further validation is needed here because it will be called in the recursive
-                // `apply_schema` function
-            }
-            else if constexpr (std::is_same_v<T, TaggedTableType>)
-            {
-                if (!value.holds<TableValue>())
-                {
-                    throw Error("Validation error for '" + std::string{path} +
-                                "': expected table, got " + raw_value_type_name(value));
-                }
-
-                const auto& table = value.get<TableValue>();
-                const auto it = table.find(t.discriminator);
-                if (it == table.end() || !it->second.template holds<Scalar>() ||
-                    !std::holds_alternative<std::string>(it->second.template get<Scalar>()))
-                {
-                    throw Error("Tagged table '" + std::string{path} +
-                                "' needs a string discriminator '" + t.discriminator + "'");
-                }
-
-                const auto& tag = std::get<std::string>(it->second.template get<Scalar>());
-                if (!t.alternatives.contains(tag))
-                {
-                    throw Error("Unknown tag '" + tag + "' for tagged table '" + std::string{path} +
-                                "'. Available tags: [" +
-                                as_comma_separated_list(sorted_names(t.alternatives)) + "]");
-                }
-            }
-        });
+            else
+                throw Error("Validation error for '" + std::string{path} +
+                            "': bounds require numeric parameters");
+        },
+        scalar);
 }
 
-// Takes a Value and applies a function to each scalar leaf value
-// NOTE: this will recurse into `Scalar` and arrays of `Scalar`, but *not*
-// into the values of a `TableValue`
-template <typename Func>
-void for_each_scalar_leaf(const Value& value, std::string_view path, Func&& func)
+/** @internal @brief Checks the declaring field's length limits without revisiting its elements. */
+inline void validate_array_length(const Field& field, std::size_t size, std::string_view path)
 {
-    if (value.holds<Scalar>())
-    {
-        func(value.get<Scalar>(), path);
-    }
-    else if (value.holds<ArrayValue>())
-    {
-        const auto& arr = value.get<ArrayValue>();
-        for (std::size_t i = 0; i < arr.size(); ++i)
-        {
-            for_each_scalar_leaf(arr[i], std::string{path} + "[" + std::to_string(i) + "]", func);
-        }
-    }
-}
-
-inline void validate_allowed_values(const Field& desc, const Value& value, std::string_view path)
-{
-    if (!desc.m_allowed_values.has_value())
-        return;
-
-    for_each_scalar_leaf(value, path,
-                         [&](const Scalar& x, std::string_view leaf_path)
-                         {
-                             const bool ok = std::any_of(
-                                 desc.m_allowed_values->begin(), desc.m_allowed_values->end(),
-                                 [&](const Scalar& allowed) { return x == allowed; });
-
-                             if (!ok)
-                             {
-                                 throw Error("Validation error for '" + std::string{leaf_path} +
-                                             "': expected one of [" +
-                                             [&]()
-                                             {
-                                                 std::vector<std::string> allowed;
-                                                 allowed.reserve(desc.m_allowed_values->size());
-                                                 for (const auto& entry : *desc.m_allowed_values)
-                                                     allowed.push_back(scalar_to_string(entry));
-                                                 return as_comma_separated_list(std::move(allowed));
-                                             }() +
-                                             "], got " + scalar_to_string(x));
-                             }
-                         });
-}
-
-inline void validate_finite(const Value& value, std::string_view path)
-{
-    for_each_scalar_leaf(value, path,
-                         [](const Scalar& scalar, std::string_view leaf_path)
-                         {
-                             const auto* x = std::get_if<double>(&scalar);
-                             if (x)
-                             {
-                                 static_assert(std::numeric_limits<double>::is_iec559 &&
-                                               sizeof(double) == sizeof(std::uint64_t));
-                                 constexpr std::uint64_t exponent_mask =
-                                     UINT64_C(0x7ff0000000000000);
-                                 const auto bits = std::bit_cast<std::uint64_t>(*x);
-
-                                 // Inspect the exponent bits directly because this project is built
-                                 // with -ffast-math, under which std::isfinite may be optimized to
-                                 // always return true.
-                                 if ((bits & exponent_mask) == exponent_mask)
-                                 {
-                                     throw Error("Validation error for '" + std::string{leaf_path} +
-                                                 "': floating-point value must be finite");
-                                 }
-                             }
-                         });
-}
-
-inline void validate_min_value(const Field& desc, const Value& value, std::string_view path)
-{
-    if (!desc.m_min.has_value())
-    {
-        return;
-    }
-
-    const Scalar& min_raw = desc.m_min.value();
-
-    for_each_scalar_leaf(
-        value, path,
-        [&](const Scalar& scalar, const std::string_view leaf_path)
-        {
-            std::visit(
-                [&](const auto& x)
-                {
-                    using T = std::decay_t<decltype(x)>;
-
-                    if constexpr (!std::is_same_v<T, double> && !std::is_same_v<T, std::int64_t>)
-                    {
-                        throw Error("Validation error for '" + std::string{leaf_path} +
-                                    "': min is only valid for numeric parameters");
-                    }
-                    else
-                    {
-                        const T min_ = detail::read_scalar<T>(min_raw, std::string{path} + "_min");
-
-                        if (desc.m_min_exclusive ? x <= min_ : x < min_)
-                        {
-                            throw Error("Validation error for '" + std::string{leaf_path} +
-                                        (desc.m_min_exclusive ? "': must be greater than "
-                                                              : "': below minimum value of ") +
-                                        std::to_string(min_));
-                        }
-                    }
-                },
-                scalar);
-        });
-}
-
-inline void validate_max_value(const Field& desc, const Value& value, std::string_view path)
-{
-    if (!desc.m_max.has_value())
-    {
-        return;
-    }
-
-    const Scalar& max_raw = desc.m_max.value();
-
-    for_each_scalar_leaf(
-        value, path,
-        [&](const Scalar& scalar, const std::string_view leaf_path)
-        {
-            std::visit(
-                [&](const auto& x)
-                {
-                    using T = std::decay_t<decltype(x)>;
-
-                    if constexpr (std::is_same_v<T, double> || std::is_same_v<T, std::int64_t>)
-                    {
-                        const T max_ = detail::read_scalar<T>(max_raw, std::string{path} + "_max");
-
-                        if (desc.m_max_exclusive ? x >= max_ : x > max_)
-                        {
-                            throw Error("Validation error for parameter " + std::string{leaf_path} +
-                                        (desc.m_max_exclusive ? ": must be less than "
-                                                              : ": above maximum value of ") +
-                                        std::to_string(max_));
-                        }
-                    }
-                    else
-                    {
-                        throw Error("Validation error for parameter " + std::string{leaf_path} +
-                                    ": max is only valid for numeric parameters");
-                    }
-                },
-                scalar);
-        });
-}
-
-inline void validate_min_elements(const Field& desc, const Value& value, std::string_view path)
-{
-    if (!desc.m_min_elements.has_value())
-    {
-        return;
-    }
-
-    if (!value.holds<ArrayValue>())
-    {
-        throw Error("Validation error for parameter " + std::string{path} +
-                    ": min_elements is only valid for arrays");
-    }
-
-    const auto size = static_cast<int>(value.get<ArrayValue>().size());
-    const auto min_elements = desc.m_min_elements.value();
-
-    if (size < min_elements)
-    {
+    if (field.m_min_elements && size < static_cast<std::size_t>(*field.m_min_elements))
         throw Error("Validation error for '" + std::string{path} +
                     "': less than minimum number of elements, which is " +
-                    std::to_string(min_elements));
-    }
-}
-
-inline void validate_max_elements(const Field& desc, const Value& value, std::string_view path)
-{
-    if (!desc.m_max_elements.has_value())
-    {
-        return;
-    }
-
-    if (!value.holds<ArrayValue>())
-    {
-        throw Error("Validation error for parameter " + std::string{path} +
-                    ": max_elements is only valid for arrays");
-    }
-
-    const auto size = static_cast<int>(value.get<ArrayValue>().size());
-    const auto max_elements = desc.m_max_elements.value();
-
-    if (size > max_elements)
-    {
+                    std::to_string(*field.m_min_elements));
+    if (field.m_max_elements && size > static_cast<std::size_t>(*field.m_max_elements))
         throw Error("Validation error for '" + std::string{path} +
                     "': more than maximum number of elements, which is " +
-                    std::to_string(max_elements));
-    }
+                    std::to_string(*field.m_max_elements));
 }
-
-inline void validate_value_against_field(const Field& desc, const Value& value,
-                                         std::string_view path)
-{
-    validate_value_against_type(desc.m_type, value, path);
-    if (desc.m_array_element_field)
-    {
-        const auto& elements = value.get<ArrayValue>();
-        for (std::size_t i = 0; i < elements.size(); ++i)
-        {
-            validate_value_against_field(*desc.m_array_element_field, elements[i],
-                                         std::string{path} + "[" + std::to_string(i) + "]");
-        }
-    }
-    validate_finite(value, path);
-    validate_min_elements(desc, value, path);
-    validate_max_elements(desc, value, path);
-    validate_allowed_values(desc, value, path);
-    validate_min_value(desc, value, path);
-    validate_max_value(desc, value, path);
-}
-
-}  // namespace tiny_schema
+}  // namespace tiny_schema::detail
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Moritz Sallermann
 
@@ -1426,6 +1237,27 @@ struct Schema
     }
 };
 
+/** @internal @brief Represents arbitrary map keys using a schema with one extra-entry type. */
+inline std::shared_ptr<Schema> make_open_table_schema(const Type& value_type)
+{
+    auto res = std::make_shared<Schema>();
+    res->allow_extra_entries = true;
+    res->extra_entry_type = value_type;
+    return res;
+}
+
+/** @internal @brief Represents constrained map values using an unnamed entry field. */
+inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field)
+{
+    if (!entry_field.m_unnamed)
+        throw Error("A map entry field must be created with `no_name` as its name");
+
+    auto res = std::make_shared<Schema>();
+    res->allow_extra_entries = true;
+    res->extra_entry_field = entry_field;
+    return res;
+}
+
 inline Schema& Schema::add_case(const std::string& tag, const Schema& payload)
 {
     if (!tagged)
@@ -1474,17 +1306,10 @@ inline Field Field::Map(const std::string& name, const Field& entry_field)
         throw Error("A map entry field must be created with `no_name` as its name");
     if (entry_field.m_default_value.has_value() || entry_field.m_optional)
         throw Error("An unnamed field cannot have a default or be optional");
-    if (!has_scalar_leaves_only(entry_field.m_type))
+    if (!scalar_leaf_kind(entry_field.m_type))
         throw Error("A constrained map entry must contain scalar values or arrays");
 
     return Field{name, Type::table(make_open_table_schema(entry_field))};
-}
-
-inline std::string child_parameter_path(std::string_view parent, std::string_view child)
-{
-    if (parent.empty())
-        return std::string{child};
-    return std::string{parent} + "." + std::string{child};
 }
 
 inline void validate_type_definition(const Type& type, std::string_view path);
@@ -1494,6 +1319,7 @@ inline void validate_field_definition(const Field& field, std::string_view path,
     const std::string field_path =
         field.m_unnamed ? std::string{path} : child_parameter_path(path, field.m_name);
 
+    const auto leaf_kind = scalar_leaf_kind(field.m_type);
     if (field.m_unnamed)
     {
         if (!allow_unnamed)
@@ -1502,7 +1328,7 @@ inline void validate_field_definition(const Field& field, std::string_view path,
             throw Error("An unnamed schema field cannot also have a name");
         if (field.m_default_value.has_value() || field.m_optional)
             throw Error("An unnamed field cannot have a default or be optional");
-        if (!has_scalar_leaves_only(field.m_type))
+        if (!leaf_kind)
             throw Error("Unnamed fields are only valid for scalar map entries or array elements");
     }
     else if (field.m_name.empty())
@@ -1510,7 +1336,6 @@ inline void validate_field_definition(const Field& field, std::string_view path,
         throw Error("Schema field names cannot be empty");
     }
 
-    const auto leaf_kind = scalar_leaf_kind(field.m_type);
     const auto check_bound = [&](const std::optional<Scalar>& bound, std::string_view bound_name)
     {
         if (!bound.has_value())
@@ -1580,8 +1405,8 @@ inline void validate_field_definition(const Field& field, std::string_view path,
 
     if (field.m_default_value.has_value())
     {
-        validate_value_against_field(field, field.m_default_value.value(),
-                                     field_path + " (default)");
+        detail::normalize_value(*field.m_default_value, field.m_type, field_path + " (default)",
+                                &field, nullptr, false);
     }
 }
 
@@ -1715,70 +1540,11 @@ Value to_value(const T& value)
 
 namespace detail
 {
-inline Value write_value(const Value& value)
-{
-    return value;
-}
-inline Value write_value(const Scalar& value)
-{
-    return Value{value};
-}
-inline Value write_value(const TableValue& values)
-{
-    return Value{values};
-}
-inline Value write_value(const char* value)
-{
-    return Value{Scalar{std::string{value}}};
-}
-inline Value write_value(std::string_view value)
-{
-    return Value{Scalar{std::string{value}}};
-}
-inline Value write_value(const std::string& value)
-{
-    return Value{Scalar{value}};
-}
-inline Value write_value(bool value)
-{
-    return Value{Scalar{value}};
-}
-inline Value write_value(double value)
-{
-    return Value{Scalar{value}};
-}
-inline Value write_value(float value)
-{
-    return Value{Scalar{static_cast<double>(value)}};
-}
-
-template <typename T>
-    requires(std::is_integral_v<T> && !std::is_same_v<T, bool>)
-Value write_value(T value)
-{
-    if (!std::in_range<std::int64_t>(value))
-        throw Error("Integral value is outside tiny_schema's supported signed 64-bit range");
-    return Value{Scalar{static_cast<std::int64_t>(value)}};
-}
-
-template <ConvertibleToConfig T>
-Value write_value(const T& value)
-{
-    return to_value(value.to_config());
-}
-
-template <typename T, std::size_t Rank>
-Value write_value(const Tensor<T, Rank>& tensor);
-
-template <typename T, std::size_t Extent>
-Value write_value(std::span<T, Extent> values)
-{
-    ArrayValue result;
-    result.reserve(values.size());
-    for (const auto& value : values) result.push_back(to_value(value));
-    return Value{std::move(result)};
-}
-
+/**
+ * @internal
+ * @brief Computes the number of tensor leaves with overflow checks.
+ * Empty tensors have zero leaves regardless of the other extents.
+ */
 template <std::size_t Rank>
 constexpr std::size_t tensor_element_count(const std::array<std::size_t, Rank>& shape)
 {
@@ -1795,6 +1561,7 @@ constexpr std::size_t tensor_element_count(const std::array<std::size_t, Rank>& 
     return count;
 }
 
+/** @internal @brief Computes contiguous element strides after checking shape overflow. */
 template <std::size_t Rank>
 constexpr std::array<std::size_t, Rank> tensor_row_major_strides(
     const std::array<std::size_t, Rank>& shape)
@@ -1812,6 +1579,11 @@ constexpr std::array<std::size_t, Rank> tensor_row_major_strides(
     return strides;
 }
 
+/**
+ * @internal
+ * @brief Builds nested arrays, asking read for each leaf by its logical coordinates.
+ * The caller checks the shape and returns an owned Value from read.
+ */
 template <std::size_t Rank, typename Read>
 Value tensor_to_nested_values(const std::array<std::size_t, Rank>& shape, Read&& read)
 {
@@ -1832,6 +1604,11 @@ Value tensor_to_nested_values(const std::array<std::size_t, Rank>& shape, Read&&
     return visit(0, visit);
 }
 
+/**
+ * @internal
+ * @brief Maps logical coordinates to element offsets for a strided leaf reader.
+ * The caller checks that the shape and strides stay within its backing storage.
+ */
 template <std::size_t Rank, typename Read>
 Value tensor_to_nested_values(const std::array<std::size_t, Rank>& shape,
                               const std::array<std::size_t, Rank>& strides, Read&& read)
@@ -1894,16 +1671,6 @@ Value make_tensor(std::span<T, Extent> buffer, const std::array<std::size_t, Ran
     return make_tensor(buffer, shape, detail::tensor_row_major_strides(shape));
 }
 
-template <typename T, std::size_t Rank>
-Value detail::write_value(const Tensor<T, Rank>& tensor)
-{
-    if (detail::tensor_element_count(tensor.shape()) != tensor.data().size())
-        throw Error("Tensor shape does not match its stored element count");
-    return detail::tensor_to_nested_values(
-        tensor.shape(), detail::tensor_row_major_strides(tensor.shape()),
-        [&](std::size_t offset) { return to_value(tensor.data()[offset]); });
-}
-
 struct TableEntry
 {
     std::string key;
@@ -1940,93 +1707,6 @@ Value make_array(std::size_t size, Getter&& getter)
     return Value{std::move(values)};
 }
 
-template <typename T>
-Value make_array(const std::vector<T>& values)
-{
-    return to_value(values);
-}
-
-template <typename T, std::size_t N>
-Value make_array(const std::array<T, N>& values)
-{
-    return to_value(values);
-}
-
-template <typename T, std::size_t Extent>
-Value make_array(std::span<T, Extent> values)
-{
-    return to_value(values);
-}
-
-// we need this forward declaration to be able to create
-// a map schema before knowing the full type
-inline std::shared_ptr<Schema> make_open_table_schema(const Type& value_type)
-{
-    auto res = std::make_shared<Schema>();
-    res->allow_extra_entries = true;
-    res->extra_entry_type = value_type;
-    return res;
-}
-
-inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field)
-{
-    if (!entry_field.m_unnamed)
-        throw Error("A map entry field must be created with `no_name` as its name");
-
-    auto res = std::make_shared<Schema>();
-    res->allow_extra_entries = true;
-    res->extra_entry_field = entry_field;
-    return res;
-}
-
-inline std::string as_comma_separated_list(std::vector<std::string> values)
-{
-    std::sort(values.begin(), values.end());
-    std::string res;
-
-    for (std::size_t i = 0; i < values.size(); ++i)
-    {
-        if (i != 0)
-            res += ", ";
-        res += values[i];
-    }
-
-    return res;
-}
-
-inline std::string scalar_to_string(const Scalar& scalar)
-{
-    return std::visit(
-        [](const auto& value) -> std::string
-        {
-            using T = std::decay_t<decltype(value)>;
-            if constexpr (std::is_same_v<T, std::string>)
-                return "'" + value + "'";
-            else if constexpr (std::is_same_v<T, bool>)
-                return value ? "true" : "false";
-            else
-                return std::to_string(value);
-        },
-        scalar);
-}
-
-inline std::vector<std::string> sorted_names(const std::unordered_set<std::string>& names)
-{
-    std::vector<std::string> result{names.begin(), names.end()};
-    std::sort(result.begin(), result.end());
-    return result;
-}
-
-inline std::vector<std::string> sorted_names(
-    const std::unordered_map<std::string, std::shared_ptr<Schema>>& values)
-{
-    std::vector<std::string> names;
-    names.reserve(values.size());
-    for (const auto& [name, value] : values) names.push_back(name);
-    std::sort(names.begin(), names.end());
-    return names;
-}
-
 }  // namespace tiny_schema
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Moritz Sallermann
@@ -2042,113 +1722,122 @@ namespace tiny_schema
 inline TableValue run_schema_validators(TableValue values, const Schema& schema,
                                         std::string_view path);
 
+/** @internal @brief Normalizes each table entry once, then runs this table's validators. */
 inline TableValue normalize_table_against_schema(const TableValue& raw_values, const Schema& schema,
                                                  std::string_view path);
 
-inline Value normalize_value_against_type(const Value& value, const Type& type,
+namespace detail
+{
+/** @internal @brief Checks a discriminator and returns the selected schema without copying it. */
+inline const Schema& select_tagged_schema(const TableValue& table, const TaggedTableType& tagged,
                                           std::string_view path)
 {
-    // Normalization recursively validates container shape and applies nested table schemas. It
-    // returns a separate value tree so defaults can be inserted without mutating parser output.
-    validate_value_against_type(type, value, path);
+    const auto it = table.find(tagged.discriminator);
+    if (it == table.end() || !it->second.holds<Scalar>() ||
+        !std::holds_alternative<std::string>(it->second.get<Scalar>()))
+        throw Error("Tagged table '" + std::string{path} + "' needs a string discriminator '" +
+                    tagged.discriminator + "'");
+    const auto& tag = std::get<std::string>(it->second.get<Scalar>());
+    const auto alternative = tagged.alternatives.find(tag);
+    if (alternative == tagged.alternatives.end())
+        throw Error("Unknown tag '" + tag + "' for tagged table '" + std::string{path} +
+                    "'. Available tags: [" +
+                    as_comma_separated_list(sorted_names(tagged.alternatives)) + "]");
+    return *alternative->second;
+}
 
+inline Value normalize_value(const Value& value, const Type& type, std::string_view path,
+                             const Field* field, const FieldConstraints* inherited,
+                             bool apply_table_schemas)
+{
     if (type.holds<SingleType>())
     {
-        // Typed map entries reach normalization without a named field.
-        validate_finite(value, path);
+        if (!value.holds<Scalar>())
+            throw Error("Validation error for '" + std::string{path} + "': expected single, got " +
+                        raw_value_type_name(value));
+        const auto& scalar = value.get<Scalar>();
+        validate_scalar(type.get<SingleType>().kind, scalar, path);
+        if (field)
+            validate_scalar_constraints(*field, scalar, path);
+        for (auto constraints = inherited; constraints; constraints = constraints->parent)
+            validate_scalar_constraints(*constraints->field, scalar, path);
         return value;
     }
-
     if (type.holds<ArrayType>())
     {
-        const auto& array_type = type.get<ArrayType>();
-        const auto& arr = value.get<ArrayValue>();
-
-        ArrayValue out;
-        out.reserve(arr.size());
-
-        for (std::size_t i = 0; i < arr.size(); ++i)
+        if (!value.holds<ArrayValue>())
+            throw Error("Validation error for '" + std::string{path} + "': expected array, got " +
+                        raw_value_type_name(value));
+        const auto& array = value.get<ArrayValue>();
+        const auto& declaration = type.get<ArrayType>();
+        if (declaration.exact_elements && array.size() != *declaration.exact_elements)
+            throw Error("Validation error for '" + std::string{path} + "': expected " +
+                        std::to_string(*declaration.exact_elements) + " elements, got " +
+                        std::to_string(array.size()));
+        if (field)
+            validate_array_length(*field, array.size(), path);
+        const FieldConstraints constraints{field, inherited};
+        const auto* element_field = field ? field->m_array_element_field.get() : nullptr;
+        std::optional<std::size_t> width;
+        ArrayValue result;
+        result.reserve(array.size());
+        for (std::size_t index = 0; index < array.size(); ++index)
         {
-            out.push_back(
-                normalize_value_against_type(arr[i], *array_type.element_type,
-                                             std::string{path} + "[" + std::to_string(i) + "]"));
+            if (declaration.rectangular && declaration.element_type->holds<ArrayType>() &&
+                array[index].holds<ArrayValue>())
+            {
+                const auto size = array[index].get<ArrayValue>().size();
+                if (width && *width != size)
+                    throw Error("Validation error for '" + std::string{path} +
+                                "': nested arrays are not rectangular");
+                width = size;
+            }
+            result.push_back(normalize_value(array[index], *declaration.element_type,
+                                             std::string{path} + "[" + std::to_string(index) + "]",
+                                             element_field, field ? &constraints : inherited,
+                                             apply_table_schemas));
         }
-
-        return Value{std::move(out)};
+        return Value{std::move(result)};
     }
-
-    if (type.holds<TableType>())
-    {
-        const auto& table_type = type.get<TableType>();
-
-        try
-        {
-            return Value{
-                normalize_table_against_schema(value.get<TableValue>(), *table_type.schema, path)};
-        }
-        catch (...)
-        {
-            std::throw_with_nested(
-                Error("Validation error when applying schema to '" + std::string{path} + "'"));
-        }
-    }
-
-    if (type.holds<TaggedTableType>())
-    {
-        const auto& tagged = type.get<TaggedTableType>();
-        const auto& table = value.get<TableValue>();
-        const auto& tag = std::get<std::string>(table.at(tagged.discriminator).get<Scalar>());
-        const auto& schema = *tagged.alternatives.at(tag);
-
-        try
-        {
-            return Value{normalize_table_against_schema(table, schema, path)};
-        }
-        catch (...)
-        {
-            std::throw_with_nested(Error("Validation error when applying tagged schema to '" +
-                                         std::string{path} + "'"));
-        }
-    }
-
-    throw Error("Internal error: unknown parameter type for parameter '" + std::string{path} + "'");
+    if (!value.holds<TableValue>())
+        throw Error("Validation error for '" + std::string{path} + "': expected table, got " +
+                    raw_value_type_name(value));
+    const auto& table = value.get<TableValue>();
+    const auto& schema = type.holds<TaggedTableType>()
+                             ? select_tagged_schema(table, type.get<TaggedTableType>(), path)
+                             : *type.get<TableType>().schema;
+    if (!apply_table_schemas)
+        return value;
+    // Table children start their own field constraints; array bounds never cross into tables.
+    return Value{normalize_table_against_schema(table, schema, path)};
 }
+}  // namespace detail
 
 inline TableValue normalize_table_against_schema(const TableValue& raw_values, const Schema& schema,
                                                  std::string_view path)
 {
     if (schema.tagged)
     {
-        auto values =
-            normalize_value_against_type(
-                raw_values, Type::tagged(schema.tagged->discriminator, schema.tagged->alternatives),
-                path)
-                .get<TableValue>();
+        auto values = normalize_table_against_schema(
+            raw_values, detail::select_tagged_schema(raw_values, *schema.tagged, path), path);
         return run_schema_validators(std::move(values), schema, path);
     }
 
     TableValue values_out{};
     std::unordered_set<std::string> known_names;
 
-    for (const auto& desc : schema.fields)
-    {
-        if (!known_names.insert(desc.m_name).second)
-        {
-            throw Error("Duplicate parameter field '" + child_parameter_path(path, desc.m_name) +
-                        "'");
-        }
-    }
+    for (const auto& desc : schema.fields) known_names.insert(desc.m_name);
 
     for (const auto& desc : schema.fields)
     {
         const std::string field_path = child_parameter_path(path, desc.m_name);
         const auto it = raw_values.find(desc.m_name);
 
-        Value value;
+        const Value* value;
         if (it != raw_values.end())
-            value = it->second;
+            value = &it->second;
         else if (desc.m_default_value.has_value())
-            value = desc.m_default_value.value();
+            value = &*desc.m_default_value;
         else if (desc.m_optional)
             continue;
         else
@@ -2157,9 +1846,8 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
 
         try
         {
-            validate_value_against_field(desc, value, field_path);
             values_out.emplace(desc.m_name,
-                               normalize_value_against_type(value, desc.m_type, field_path));
+                               detail::normalize_value(*value, desc.m_type, field_path, &desc));
         }
         catch (...)
         {
@@ -2191,15 +1879,14 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
         if (schema.extra_entry_field.has_value())
         {
             const auto entry_path = child_parameter_path(path, name);
-            validate_value_against_field(*schema.extra_entry_field, value, entry_path);
-            values_out.emplace(name, normalize_value_against_type(
-                                         value, schema.extra_entry_field->m_type, entry_path));
+            values_out.emplace(
+                name, detail::normalize_value(value, schema.extra_entry_field->m_type, entry_path,
+                                              &*schema.extra_entry_field));
         }
         else if (schema.extra_entry_type.has_value())
         {
-            values_out.emplace(name,
-                               normalize_value_against_type(value, schema.extra_entry_type.value(),
-                                                            child_parameter_path(path, name)));
+            values_out.emplace(name, detail::normalize_value(value, schema.extra_entry_type.value(),
+                                                             child_parameter_path(path, name)));
         }
         else
         {
@@ -2210,14 +1897,15 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
     return run_schema_validators(std::move(values_out), schema, path);
 }
 
+/** @internal @brief Checks the schema definition and reports full diagnostic chains at the Config
+ * boundary. */
 inline TableValue normalize_config_values(const TableValue& raw_values, const Schema& schema,
                                           std::string_view path)
 {
     try
     {
         schema.validate();
-        return normalize_value_against_type(raw_values, Type::table(schema), path)
-            .get<TableValue>();
+        return normalize_table_against_schema(raw_values, schema, path);
     }
     catch (const std::exception& error)
     {
@@ -2259,12 +1947,6 @@ inline TableValue normalize_config_values(const TableValue& raw_values, const Sc
 
 namespace tiny_schema
 {
-namespace detail
-{
-template <typename T, typename Converter>
-auto adapt_value_converter(Converter conversion);
-}
-
 class ArrayView;
 class TableView;
 
@@ -2297,11 +1979,17 @@ class ValueView
      *               includes the original nested cause.
      */
     template <typename T, typename Converter = converter<T>>
-    T as(Converter conversion = {}) const
+    T as(const Converter& conversion = {}) const
     {
         try
         {
-            return detail::adapt_value_converter<T>(std::move(conversion)).read(*this);
+            // Reading only needs read(); a converter may intentionally have no writer.
+            if constexpr (requires {
+                              { conversion.read(*this) } -> std::same_as<T>;
+                          })
+                return conversion.read(*this);
+            else
+                return converter<T>{}.read(*this, conversion);
         }
         catch (...)
         {
@@ -2575,8 +2263,9 @@ struct ValueConverter
  * @return An object owning both callbacks, usable with get<T>(), as<T>(),
  *         to_value(value, conversion), and binding fields.
  *
- * Bindings and nested container adapters copy converter objects, so callbacks
- * used there must be copyable. Captured references must outlive the converter.
+ * Bindings own copies, so callbacks used in bindings must be copyable. Reads,
+ * writes, and container composition borrow converters for the duration of a call.
+ * Captured references must outlive the converter.
  * @code
  * auto distance = make_converter<Distance>(
  *     [](ValueView v) { return Distance{v.as<double>()}; },
@@ -2594,35 +2283,24 @@ namespace detail
 {
 /**
  * @internal
- * @brief Dispatches a local converter for a complete destination type.
- *
- * The defaults header specializes this helper for recursive container conversion.
- * This is library plumbing, not an application customization point: applications
- * specialize converter<T> or pass a converter object instead.
+ * @brief Checks reading in the requested direction, including container composition.
+ * Container converters use this recursively to expose read() only when their
+ * elements can be read. An explicit converter for the complete T takes precedence.
  */
 template <typename T, typename Conversion>
-struct ConverterAdapter
-{
-    static constexpr bool supported = ValueConverterFor<Conversion, T>;
-
-    static auto adapt(Conversion conversion)
-    {
-        static_assert(supported,
-                      "The converter must match the value type or its container elements");
-        return conversion;
-    }
+concept ReadableAs = requires(const Conversion& c, ValueView v) {
+    { c.read(v) } -> std::same_as<T>;
+} || requires(const Conversion& c, ValueView v) {
+    { converter<T>{}.read(v, c) } -> std::same_as<T>;
 };
 
-/// @internal Whether direct conversion or a supplied composition rule supports T.
+/** @internal @brief Checks writing independently of whether a reader exists. */
 template <typename T, typename Conversion>
-inline constexpr bool locally_convertible = ConverterAdapter<T, Conversion>::supported;
-
-/// @internal Selects direct conversion first, otherwise a supported container adapter.
-template <typename T, typename Conversion>
-auto adapt_value_converter(Conversion conversion)
-{
-    return ConverterAdapter<T, Conversion>::adapt(std::move(conversion));
-}
+concept WritableAs = requires(const Conversion& c, const T& v) {
+    { c.write(v) } -> std::same_as<Value>;
+} || requires(const Conversion& c, const T& v) {
+    { converter<T>{}.write(v, c) } -> std::same_as<Value>;
+};
 }  // namespace detail
 
 /**
@@ -2636,17 +2314,17 @@ auto adapt_value_converter(Conversion conversion)
 template <typename T, typename Converter>
 Value to_value(const T& value, const Converter& conversion)
 {
-    return detail::adapt_value_converter<T>(conversion).write(value);
+    if constexpr (requires {
+                      { conversion.write(value) } -> std::same_as<Value>;
+                  })
+        return conversion.write(value);
+    else
+        return converter<T>{}.write(value, conversion);
 }
 }  // namespace tiny_schema
 
 namespace tiny_schema
 {
-template <typename T>
-concept HasSchema = requires(Schema schema) {
-    { T::schema() } -> std::same_as<Schema>;
-};
-
 template <typename T>
 concept ConstructibleFromConfig = requires(const Config& config) {
     { T::from_config(config) } -> std::same_as<T>;
@@ -2690,9 +2368,9 @@ struct Config
      * @see ValueConverterFor, make_converter, ValueView::as
      */
     template <typename T, typename Converter = converter<T>>
-    T get(std::string_view name, Converter conversion = {}) const
+    T get(std::string_view name, const Converter& conversion = {}) const
     {
-        return ValueView(at(name), std::string{name}).template as<T>(std::move(conversion));
+        return ValueView(at(name), std::string{name}).template as<T>(conversion);
     }
 
     const Value& at(std::string_view name) const
@@ -2731,11 +2409,16 @@ struct Config
     Config(TableValue values) : values_(std::move(values)) {}
 
     friend struct converter<Config>;
+    // Tagged bindings strip the discriminator from a payload they have already validated.
+    template <typename Base>
+    friend class TaggedBinding;
 
     friend TableValue run_schema_validators(TableValue values, const Schema& schema,
                                             std::string_view path);
 };
 
+/** @internal @brief Runs table callbacks once after field normalization, preserving nested causes.
+ */
 inline TableValue run_schema_validators(TableValue values, const Schema& schema,
                                         std::string_view path)
 {
@@ -2768,12 +2451,12 @@ inline TableValue run_schema_validators(TableValue values, const Schema& schema,
 
 /**
  * @file
- * @brief Supplied converter<T> implementations and internal container adapters.
+ * @brief Default converters for scalars, domain objects, and explicitly supported containers.
  *
  * Defaults cover scalars, schema values, Config, domain conversion methods,
  * supported standard containers, and Tensor. They select representations from
  * the requested C++ type, independently of schema declarations. Applications
- * customize converter<T>; the traits in detail are implementation-only.
+ * customize converter<T> or supply a local converter.
  */
 
 namespace tiny_schema
@@ -2788,19 +2471,14 @@ namespace tiny_schema
  * application type. It is shared by Config::get<T>(), ValueView::as<T>(),
  * to_value(), builders, and automatic binding fields.
  *
- * This primary template supplies only a write fallback for types supported by
- * the low-level writer, such as strings, spans, and objects with to_config().
- * It does not invent a reader for an arbitrary type. Write-only getters can be
- * used in records whose loading is handled by a custom construct() callback.
+ * The primary template has no operations. Specializations provide the supported
+ * directions explicitly; borrowed strings and spans can be written but not read.
+ * Write-only getters can be used in records with a custom construct() callback.
  * @see ValueConverterFor, make_converter
  */
 template <typename T, typename Enable>
 struct converter
 {
-    Value write(const T& value) const
-    {
-        return detail::write_value(value);
-    }
 };
 
 /// @brief Default scalar conversion; reads check scalar kind and destination range.
@@ -2816,7 +2494,53 @@ struct converter<T>
     }
     Value write(const T& value) const
     {
-        return detail::write_value(value);
+        if constexpr (std::is_integral_v<T> && !std::same_as<T, bool>)
+        {
+            if (!std::in_range<std::int64_t>(value))
+                throw Error(
+                    "Integral value is outside tiny_schema's supported signed 64-bit range");
+            return Value{Scalar{static_cast<std::int64_t>(value)}};
+        }
+        else if constexpr (std::is_floating_point_v<T>)
+        {
+            // Scalar storage uses double; wider floating-point inputs must fit.
+            if constexpr (std::numeric_limits<T>::max() > std::numeric_limits<double>::max())
+            {
+                if (value < std::numeric_limits<double>::lowest() ||
+                    value > std::numeric_limits<double>::max())
+                    throw Error(
+                        "Floating-point value is outside tiny_schema's supported double range");
+            }
+            return Value{Scalar{static_cast<double>(value)}};
+        }
+        else
+            return Value{Scalar{value}};
+    }
+};
+
+/** @brief Copies borrowed string storage into an owned scalar; reading uses std::string. */
+template <typename T>
+    requires(std::same_as<T, std::string_view> || std::same_as<T, const char*> ||
+             std::same_as<T, char*> ||
+             (std::is_array_v<T> && std::same_as<std::remove_extent_t<T>, char>))
+struct converter<T>
+{
+    Value write(const T& value) const
+    {
+        return Value{Scalar{std::string{value}}};
+    }
+};
+
+/** @brief Copies span elements with their default converters; reading requires owning storage. */
+template <typename T, std::size_t Extent>
+struct converter<std::span<T, Extent>>
+{
+    Value write(std::span<T, Extent> values) const
+    {
+        ArrayValue result;
+        result.reserve(values.size());
+        for (const auto& value : values) result.push_back(to_value(value));
+        return Value{std::move(result)};
     }
 };
 
@@ -2846,7 +2570,7 @@ struct converter<Scalar>
     }
     Value write(const Scalar& value) const
     {
-        return detail::write_value(value);
+        return Value{value};
     }
 };
 
@@ -2872,22 +2596,25 @@ struct converter<Config>
 };
 
 /**
- * @brief Default adapter for types exposing static T::from_config(const Config&).
+ * @brief Converts domain types through their from_config() and/or to_config() methods.
  *
  * Reading supplies an owning child Config and does not call T::schema().
  * Writing uses T::to_config() when available. External converter<T>
  * specializations and local converters do not require these domain methods.
  */
-template <ConstructibleFromConfig T>
+template <typename T>
+    requires(ConstructibleFromConfig<T> || ConvertibleToConfig<T>)
 struct converter<T>
 {
     T read(ValueView view) const
+        requires ConstructibleFromConfig<T>
     {
         return T::from_config(converter<Config>{}.read(view));
     }
     Value write(const T& value) const
+        requires ConvertibleToConfig<T>
     {
-        return detail::write_value(value);
+        return to_value(value.to_config());
     }
 };
 
@@ -2930,241 +2657,127 @@ struct converter<Tensor<T, Rank>>
 
     Value write(const Tensor<T, Rank>& value) const
     {
-        return detail::write_value(value);
+        if (detail::tensor_element_count(value.shape()) != value.data().size())
+            throw Error("Tensor shape does not match its stored element count");
+        return detail::tensor_to_nested_values(
+            value.shape(), detail::tensor_row_major_strides(value.shape()),
+            [&](std::size_t offset) { return to_value(value.data()[offset]); });
     }
 };
 
-namespace detail
-{
-/// @internal Categories used to share the supplied container implementations.
-enum class ValueShape
-{
-    leaf,
-    vector,
-    array,
-    map
-};
-
-/**
- * @internal
- * @brief Describes supported container types for the built-in converters.
- *
- * Specializations expose shape, element, and, where applicable, size or rank.
- * The primary template marks all other types as leaves. This is explicit type
- * classification, not reflection or schema inference. It is not public API:
- * adapt application containers with converter<T> or a local converter instead
- * of specializing this trait.
- */
-template <typename T>
-struct ValueContainer
-{
-    static constexpr auto shape = ValueShape::leaf;
-};
-
+/** @brief Converts an ordered sequence, recursively using default or local element conversion. */
 template <typename T, typename Allocator>
-struct ValueContainer<std::vector<T, Allocator>>
+struct converter<std::vector<T, Allocator>>
 {
-    static constexpr auto shape = ValueShape::vector;
-    using element = T;
-};
+    using container_type = std::vector<T, Allocator>;
 
-template <typename T, std::size_t N>
-struct ValueContainer<std::array<T, N>>
-{
-    static constexpr auto shape = ValueShape::array;
-    static constexpr auto size = N;
-    using element = T;
-};
-
-template <typename T, typename Compare, typename Allocator>
-struct ValueContainer<std::map<std::string, T, Compare, Allocator>>
-{
-    static constexpr auto shape = ValueShape::map;
-    using element = T;
-};
-
-template <typename T, typename Hash, typename Equal, typename Allocator>
-struct ValueContainer<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
-{
-    static constexpr auto shape = ValueShape::map;
-    using element = T;
-};
-
-/**
- * @internal
- * @brief Builds owned container storage using the supplied element-reading policy.
- *
- * Fixed arrays check their extent and construct elements directly (no default
- * element constructor is required). Maps preserve keys, not iteration order.
- * Allocator/comparator/hash state is default-constructed, not deserialized.
- */
-template <typename T, typename Elements>
-T read_container(ValueView view, const Elements& elements)
-{
-    using Container = ValueContainer<T>;
-    if constexpr (Container::shape == ValueShape::vector || Container::shape == ValueShape::array)
+    template <typename Conversion = converter<T>>
+        requires detail::ReadableAs<T, Conversion>
+    container_type read(ValueView view, const Conversion& conversion = {}) const
     {
         const auto array = view.as_array();
-        auto read = [&](std::size_t index)
-        { return elements.template read<typename Container::element>(array[index]); };
-        if constexpr (Container::shape == ValueShape::vector)
-        {
-            T result;
-            result.reserve(array.size());
-            for (std::size_t i = 0; i < array.size(); ++i) result.push_back(read(i));
-            return result;
-        }
-        else
-        {
-            if (array.size() != Container::size)
-                throw Error("Wrong array length at '" + std::string{view.path()} + "'");
-            return [&]<std::size_t... I>(std::index_sequence<I...>)
-            { return T{read(I)...}; }(std::make_index_sequence<Container::size>{});
-        }
-    }
-    else if constexpr (Container::shape == ValueShape::map)
-    {
-        T result;
-        for (const auto& entry : view.as_table())
-            result.emplace(std::string{entry.key},
-                           elements.template read<typename Container::element>(entry.value));
+        container_type result;
+        result.reserve(array.size());
+        for (auto element : array) result.push_back(element.template as<T>(conversion));
         return result;
     }
-}
 
-/// @internal Writes each array element or map value with the supplied converter.
-template <typename T, typename Elements>
-Value write_container(const T& value, const Elements& elements)
-{
-    using Container = ValueContainer<T>;
-    if constexpr (Container::shape == ValueShape::vector || Container::shape == ValueShape::array)
+    template <typename Conversion = converter<T>>
+        requires detail::WritableAs<T, Conversion>
+    Value write(const container_type& value, const Conversion& conversion = {}) const
     {
         ArrayValue result;
         result.reserve(value.size());
-        for (const auto& element : value) result.push_back(elements.write(element));
+        for (const auto& element : value) result.push_back(to_value(element, conversion));
         return Value{std::move(result)};
     }
-    else if constexpr (Container::shape == ValueShape::map)
+};
+
+/** @brief Converts a fixed array, checking its extent without requiring default-constructible
+ * elements. */
+template <typename T, std::size_t N>
+struct converter<std::array<T, N>>
+{
+    using container_type = std::array<T, N>;
+
+    template <typename Conversion = converter<T>>
+        requires detail::ReadableAs<T, Conversion>
+    container_type read(ValueView view, const Conversion& conversion = {}) const
+    {
+        const auto array = view.as_array();
+        if (array.size() != N)
+            throw Error("Wrong array length at '" + std::string{view.path()} + "'");
+        return [&]<std::size_t... I>(std::index_sequence<I...>)
+        {
+            return container_type{array[I].template as<T>(conversion)...};
+        }(std::make_index_sequence<N>{});
+    }
+
+    template <typename Conversion = converter<T>>
+        requires detail::WritableAs<T, Conversion>
+    Value write(const container_type& value, const Conversion& conversion = {}) const
+    {
+        ArrayValue result;
+        result.reserve(value.size());
+        for (const auto& element : value) result.push_back(to_value(element, conversion));
+        return Value{std::move(result)};
+    }
+};
+
+/** @brief Converts a string-keyed table; comparator, hash, and allocator state are
+ * default-constructed. */
+template <typename T, typename Compare, typename Allocator>
+struct converter<std::map<std::string, T, Compare, Allocator>>
+{
+    using container_type = std::map<std::string, T, Compare, Allocator>;
+
+    template <typename Conversion = converter<T>>
+        requires detail::ReadableAs<T, Conversion>
+    container_type read(ValueView view, const Conversion& conversion = {}) const
+    {
+        container_type result;
+        for (auto entry : view.as_table())
+            result.emplace(std::string{entry.key}, entry.value.template as<T>(conversion));
+        return result;
+    }
+
+    template <typename Conversion = converter<T>>
+        requires detail::WritableAs<T, Conversion>
+    Value write(const container_type& value, const Conversion& conversion = {}) const
     {
         TableValue result;
-        for (const auto& [key, element] : value) result.emplace(key, elements.write(element));
+        for (const auto& [key, element] : value) result.emplace(key, to_value(element, conversion));
         return Value{std::move(result)};
     }
-}
+};
 
-/// @internal Element policy selecting each element type's converter<T>.
-struct DefaultElements
+/** @brief Converts a string-keyed table; comparator, hash, and allocator state are
+ * default-constructed. */
+template <typename T, typename Hash, typename Equal, typename Allocator>
+struct converter<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
 {
-    template <typename T>
-    T read(ValueView view) const
+    using container_type = std::unordered_map<std::string, T, Hash, Equal, Allocator>;
+
+    template <typename Conversion = converter<T>>
+        requires detail::ReadableAs<T, Conversion>
+    container_type read(ValueView view, const Conversion& conversion = {}) const
     {
-        return view.template as<T>();
+        container_type result;
+        for (auto entry : view.as_table())
+            result.emplace(std::string{entry.key}, entry.value.template as<T>(conversion));
+        return result;
     }
-    template <typename T>
-    Value write(const T& value) const
+
+    template <typename Conversion = converter<T>>
+        requires detail::WritableAs<T, Conversion>
+    Value write(const container_type& value, const Conversion& conversion = {}) const
     {
-        return converter<T>{}.write(value);
+        TableValue result;
+        for (const auto& [key, element] : value) result.emplace(key, to_value(element, conversion));
+        return Value{std::move(result)};
     }
 };
 
-/// @internal Keeps write-only containers from advertising automatic reading.
-template <typename T>
-inline constexpr bool default_readable = []
-{
-    using Container = ValueContainer<T>;
-    if constexpr (Container::shape == ValueShape::leaf)
-        return requires(ValueView view) {
-            { converter<T>{}.read(view) } -> std::same_as<T>;
-        };
-    else
-        return requires(ValueView view) {
-            {
-                converter<typename Container::element>{}.read(view)
-            } -> std::same_as<typename Container::element>;
-        };
-}();
-}  // namespace detail
-
-/**
- * @brief Default converter for vectors, fixed arrays, and string-keyed maps.
- *
- * Arrays and maps recursively use each element's default converter. Fixed arrays
- * check their C++ extent even without a schema constraint. Conversion checks
- * representation; it does not apply a schema.
- */
-template <typename T>
-    requires(detail::ValueContainer<T>::shape != detail::ValueShape::leaf)
-struct converter<T>
-{
-    T read(ValueView view) const
-        requires detail::default_readable<T>
-    {
-        return detail::read_container<T>(view, detail::DefaultElements{});
-    }
-    Value write(const T& value) const
-    {
-        return detail::write_container(value, detail::DefaultElements{});
-    }
-};
-
-namespace detail
-{
-/// @internal Applies the same explicit converter recursively at matching leaves.
-template <typename Conversion>
-struct LocalElements
-{
-    Conversion conversion;
-    template <typename T>
-    T read(ValueView view) const
-    {
-        return view.template as<T>(conversion);
-    }
-    template <typename T>
-    Value write(const T& value) const
-    {
-        return adapt_value_converter<T>(conversion).write(value);
-    }
-};
-
-/// @internal Owns an element converter and presents the complete container contract.
-template <typename T, typename Conversion>
-struct ContainerConversion
-{
-    Conversion conversion;
-    T read(ValueView view) const
-    {
-        return read_container<T>(view, LocalElements<Conversion>{conversion});
-    }
-    Value write(const T& value) const
-    {
-        return write_container(value, LocalElements<Conversion>{conversion});
-    }
-};
-
-/**
- * @internal
- * @brief Composes a local converter only when it does not already convert all of T.
- *
- * Recursive composition supports vectors, fixed arrays, and string-keyed maps.
- * Tensors require a converter for the complete tensor or the scalar defaults.
- */
-template <typename T, typename Conversion>
-    requires(!ValueConverterFor<Conversion, T> && (ValueContainer<T>::shape == ValueShape::vector ||
-                                                   ValueContainer<T>::shape == ValueShape::array ||
-                                                   ValueContainer<T>::shape == ValueShape::map))
-struct ConverterAdapter<T, Conversion>
-{
-    static constexpr bool supported =
-        locally_convertible<typename ValueContainer<T>::element, Conversion>;
-
-    static auto adapt(Conversion conversion)
-    {
-        static_assert(supported,
-                      "The converter must match the value type or its container elements");
-        return ContainerConversion<T, Conversion>{std::move(conversion)};
-    }
-};
-}  // namespace detail
 }  // namespace tiny_schema
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Moritz Sallermann
@@ -3250,23 +2863,22 @@ class RecordBinding
     RecordBinding& field(Field declaration, Getter getter, Setter setter, Conversion conversion)
     {
         using Member = std::remove_cvref_t<std::invoke_result_t<Getter&, const T&>>;
-        auto adapted = detail::adapt_value_converter<Member>(std::move(conversion));
         Access access;
-        access.get = [adapted, getter = std::move(getter)](const T& value)
-        { return adapted.write(std::invoke(getter, value)); };
-        access.set = [adapted, setter = std::move(setter), name = declaration.m_name](
+        access.get = [conversion, getter = std::move(getter)](const T& value)
+        { return to_value(std::invoke(getter, value), conversion); };
+        access.set = [conversion, setter = std::move(setter), name = declaration.m_name](
                          T& value, const Config& config) mutable
         {
             if (config.contains(name))
-                std::invoke(setter, value, config.get<Member>(name, adapted));
+                std::invoke(setter, value, config.get<Member>(name, conversion));
         };
         return add_field(std::move(declaration), std::move(access));
     }
 
     /// @brief Binds a writable member with an explicit local converter.
     template <typename Member, typename Owner, typename Conversion>
-        requires std::is_assignable_v<Member&, Member> &&
-                 detail::locally_convertible<Member, Conversion>
+        requires std::is_assignable_v<Member&, Member> && detail::ReadableAs<Member, Conversion> &&
+                 detail::WritableAs<Member, Conversion>
     RecordBinding& field(Field declaration, Member Owner::* member, Conversion conversion)
     {
         return field(
@@ -3346,6 +2958,24 @@ class RecordBinding
     T from_config(const Config& config) const
     {
         const Config validated(config.values(), schema_);
+        return construct_normalized(validated);
+    }
+
+    /// @brief Serializes every declared field and validates the resulting payload.
+    Config to_config(const T& value) const
+    {
+        return Config(serialize_fields(value), schema_);
+    }
+
+   private:
+    /**
+     * @internal
+     * @brief Constructs from this binding's already-normalized payload.
+     * TaggedBinding uses this after validating the selected schema, so callbacks
+     * and defaults are applied only once per tagged conversion.
+     */
+    T construct_normalized(const Config& validated) const
+    {
         if (constructor_)
             return constructor_(validated);
         if constexpr (std::default_initializable<T>)
@@ -3366,21 +2996,22 @@ class RecordBinding
         }
     }
 
-    /// @brief Serializes every declared field and validates the resulting payload.
-    Config to_config(const T& value) const
+    /** @internal @brief Collects getter output; the owning binding validates it once. */
+    TableValue serialize_fields(const T& value) const
     {
-        auto payload = make_table({});
+        TableValue payload;
         for (std::size_t i = 0; i < accessors_.size(); ++i)
             payload.emplace(schema_.fields[i].m_name, accessors_[i].get(value));
-        return Config(payload, schema_);
+        return payload;
     }
 
-   private:
+    /** @internal @brief Stores the getter and optional assignment operation for one field. */
     struct Access
     {
         std::function<Value(const T&)> get;
         std::function<void(T&, const Config&)> set;
     };
+    /** @internal @brief Checks a candidate declaration before changing the binding. */
     RecordBinding& add_field(Field declaration, Access access)
     {
         auto candidate = schema_;
@@ -3390,6 +3021,9 @@ class RecordBinding
         schema_ = std::move(candidate);
         return *this;
     }
+
+    template <typename Base>
+    friend class TaggedBinding;
 
     Schema schema_;
     std::vector<Access> accessors_;
@@ -3449,13 +3083,13 @@ class TaggedBinding
         cases_.emplace(
             std::move(tag),
             Case{binding.schema(), [binding](const Config& config) -> std::unique_ptr<Base>
-                 { return std::make_unique<T>(binding.from_config(config)); },
+                 { return std::make_unique<T>(binding.construct_normalized(config)); },
                  [binding](const Base& value)
                  {
                      const auto* concrete = dynamic_cast<const T*>(&value);
                      if (!concrete)
                          throw Error("Tagged binding kind does not match the concrete type");
-                     return binding.to_config(*concrete);
+                     return binding.serialize_fields(*concrete);
                  }});
         return *this;
     }
@@ -3489,8 +3123,8 @@ class TaggedBinding
     /**
      * @brief Dispatches by tag and constructs an owned concrete value.
      *
-     * The discriminator is removed from a payload copy before payload validation
-     * and construction. The source config is unchanged.
+     * Validates the selected schema once, then removes the discriminator before
+     * constructing the payload. The source config is unchanged.
      * @throws Error For missing/invalid/unknown tags or invalid payloads.
      */
     std::unique_ptr<Base> from_config(const Config& config) const
@@ -3500,7 +3134,7 @@ class TaggedBinding
         const auto& entry = find_case(tag);
         auto payload = validated.values();
         payload.erase(discriminator_);
-        return entry.construct(Config(payload, entry.payload));
+        return entry.construct(Config(std::move(payload)));
     }
 
     /// @brief Converter entry point for an owning polymorphic value from a table.
@@ -3524,19 +3158,21 @@ class TaggedBinding
     Config to_config(const Base& value) const
     {
         const std::string tag{value.kind()};
-        auto payload = find_case(tag).serialize(value).values();
+        auto payload = find_case(tag).serialize(value);
         payload.emplace(discriminator_, to_value(tag));
         return Config(payload, schema());
     }
 
    private:
+    /** @internal @brief Couples a payload schema to construction and unvalidated field output. */
     struct Case
     {
         Schema payload;
         std::function<std::unique_ptr<Base>(const Config&)> construct;
-        std::function<Config(const Base&)> serialize;
+        std::function<TableValue(const Base&)> serialize;
     };
 
+    /** @internal @brief Finds the case or reports an unknown discriminator value. */
     const Case& find_case(const std::string& tag) const
     {
         const auto it = cases_.find(tag);
@@ -3639,15 +3275,20 @@ inline TableValue from_file(const std::string_view filename)
     }
 }
 
-// Load a domain object through the same schema and construction protocol used by Config.
-template <typename T>
-    requires HasSchema<T> && ConstructibleFromConfig<T>
-T load(std::string_view filename)
+/**
+ * @brief Loads a table under an explicit schema, then uses the default or local converter.
+ * Omitting the schema uses T::schema(). Converters do not infer schema constraints.
+ */
+template <typename T, typename Conversion = converter<T>>
+    requires tiny_schema::detail::ReadableAs<T, Conversion>
+T load(std::string_view filename, const Schema& schema = T::schema(),
+       const Conversion& conversion = {})
 {
     try
     {
-        const Config config(from_file(filename), T::schema(), std::string{filename});
-        return T::from_config(config);
+        const Config config(from_file(filename), schema, std::string{filename});
+        const Value value{config.values()};
+        return ValueView(value, std::string{filename}).template as<T>(conversion);
     }
     catch (...)
     {
@@ -3707,45 +3348,38 @@ inline ::toml::table to_table(const TableValue& values)
     return result;
 }
 
-// Normalized values include defaults, including those in nested tables.
-inline ::toml::table to_table(const Config& parameters)
+/** @brief Serializes through a converter; the converted root must be a table. */
+template <typename T, typename Conversion = converter<T>>
+    requires(tiny_schema::detail::WritableAs<T, Conversion>)::toml::table
+to_table(const T& value, const Conversion& conversion = {})
 {
-    return to_table(parameters.values());
+    const auto encoded = to_value(value, conversion);
+    if (!encoded.template holds<TableValue>())
+        throw Error("TOML serialization requires a table at the root");
+    return to_table(encoded.template get<TableValue>());
 }
 
-template <ConvertibleToConfig T>
-::toml::table to_table(const T& value)
-{
-    return to_table(value.to_config());
-}
-
-inline std::string to_string(const TableValue& values)
+/** @brief Formats the same converter-produced table used by to_table() and write_file(). */
+template <typename T, typename Conversion = converter<T>>
+    requires(tiny_schema::detail::WritableAs<T, Conversion>)
+std::string to_string(const T& value, const Conversion& conversion = {})
 {
     std::ostringstream output;
     output.exceptions(std::ios::failbit | std::ios::badbit);
-    output << ::toml::toml_formatter{to_table(values)};
+    output << ::toml::toml_formatter{to_table(value, conversion)};
     return output.str();
-}
-
-inline std::string to_string(const Config& parameters)
-{
-    return to_string(parameters.values());
-}
-
-template <ConvertibleToConfig T>
-std::string to_string(const T& value)
-{
-    return to_string(value.to_config());
 }
 
 // Creates or overwrites the file. I/O failures (including close) are reported;
 // writing is not atomic, so an I/O failure may leave a partial file.
-inline void write_file(const TableValue& values, std::string_view filename)
+template <typename T, typename Conversion = converter<T>>
+    requires(tiny_schema::detail::WritableAs<T, Conversion>)
+void write_file(const T& value, std::string_view filename, const Conversion& conversion = {})
 {
     try
     {
         // Finish conversion before opening/truncating the destination.
-        const auto text = to_string(values);
+        const auto text = to_string(value, conversion);
         std::ofstream output;
         output.exceptions(std::ios::failbit | std::ios::badbit);
         output.open(std::string{filename}, std::ios::out | std::ios::binary | std::ios::trunc);
@@ -3756,17 +3390,6 @@ inline void write_file(const TableValue& values, std::string_view filename)
     {
         std::throw_with_nested(Error("Error when trying to write " + std::string{filename}));
     }
-}
-
-inline void write_file(const Config& parameters, std::string_view filename)
-{
-    write_file(parameters.values(), filename);
-}
-
-template <ConvertibleToConfig T>
-void write_file(const T& value, std::string_view filename)
-{
-    write_file(value.to_config(), filename);
 }
 
 }  // namespace toml

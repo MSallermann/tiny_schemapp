@@ -141,7 +141,8 @@ const auto settings = tiny_schema::toml::load<Settings>("input.toml");
 tiny_schema::toml::write_file(settings, "effective.toml");
 ```
 
-`tiny_schema::toml::load<T>` applies `T::schema()` before calling `T::from_config()`.
+`tiny_schema::toml::load<T>` applies `T::schema()` before reading through `converter<T>`.
+Pass an explicit schema and converter to load types without these member functions.
 The writer calls `to_config()`. `make_table` handles ordinary C++ values and
 recurses through containers and other objects with `to_config()`.
 

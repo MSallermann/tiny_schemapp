@@ -75,14 +75,12 @@ TEST_CASE("Inclusive bounds stay inclusive and the last bound setter wins")
 TEST_CASE("Exclusive bounds apply to nested array leaves and used defaults")
 {
     const Schema schema{Field::Float("values").array().array().greater_than(0.0).less_than(1.0)};
-    CHECK_NOTHROW(
-        Config({{"values", make_array(std::vector<std::vector<double>>{{0.5}})}}, schema));
+    CHECK_NOTHROW(Config({{"values", to_value(std::vector<std::vector<double>>{{0.5}})}}, schema));
     CHECK_THROWS_AS(
-        Config({{"values", make_array(std::vector<std::vector<double>>{{0.5, 0.0}})}}, schema),
+        Config({{"values", to_value(std::vector<std::vector<double>>{{0.5, 0.0}})}}, schema),
         std::runtime_error);
-    CHECK_THROWS_AS(
-        Config({{"values", make_array(std::vector<std::vector<double>>{{1.0}})}}, schema),
-        std::runtime_error);
+    CHECK_THROWS_AS(Config({{"values", to_value(std::vector<std::vector<double>>{{1.0}})}}, schema),
+                    std::runtime_error);
 
     CHECK_NOTHROW(Config({}, {Field::Float("value").greater_than(0.0).default_value(1.0)}));
     CHECK_THROWS_AS(Config({}, {Field::Float("value").greater_than(0.0).default_value(0.0)}),
@@ -102,6 +100,7 @@ TEST_CASE("Exclusive bounds preserve numeric type checks and error messages")
     CHECK_THROWS_AS(Config({{"value", scalar(true)}}, {Field::Bool("value").less_than(true)}),
                     std::runtime_error);
     CHECK_THROWS_WITH_AS(
-        validate_value_against_field(Field::Float("value").greater_than(0.0), scalar(0.0), "value"),
-        "Validation error for 'value': must be greater than 0.000000", std::runtime_error);
+        Config({{"value", scalar(0.0)}}, Schema{Field::Float("value").greater_than(0.0)}),
+        doctest::Contains("Validation error for 'value': must be greater than 0.000000"),
+        std::runtime_error);
 }

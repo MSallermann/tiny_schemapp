@@ -60,8 +60,9 @@ struct ValueConverter
  * @return An object owning both callbacks, usable with get<T>(), as<T>(),
  *         to_value(value, conversion), and binding fields.
  *
- * Bindings and nested container adapters copy converter objects, so callbacks
- * used there must be copyable. Captured references must outlive the converter.
+ * Bindings own copies, so callbacks used in bindings must be copyable. Reads,
+ * writes, and container composition borrow converters for the duration of a call.
+ * Captured references must outlive the converter.
  * @code
  * auto distance = make_converter<Distance>(
  *     [](ValueView v) { return Distance{v.as<double>()}; },
@@ -79,35 +80,24 @@ namespace detail
 {
 /**
  * @internal
- * @brief Dispatches a local converter for a complete destination type.
- *
- * The defaults header specializes this helper for recursive container conversion.
- * This is library plumbing, not an application customization point: applications
- * specialize converter<T> or pass a converter object instead.
+ * @brief Checks reading in the requested direction, including container composition.
+ * Container converters use this recursively to expose read() only when their
+ * elements can be read. An explicit converter for the complete T takes precedence.
  */
 template <typename T, typename Conversion>
-struct ConverterAdapter
-{
-    static constexpr bool supported = ValueConverterFor<Conversion, T>;
-
-    static auto adapt(Conversion conversion)
-    {
-        static_assert(supported,
-                      "The converter must match the value type or its container elements");
-        return conversion;
-    }
+concept ReadableAs = requires(const Conversion& c, ValueView v) {
+    { c.read(v) } -> std::same_as<T>;
+} || requires(const Conversion& c, ValueView v) {
+    { converter<T>{}.read(v, c) } -> std::same_as<T>;
 };
 
-/// @internal Whether direct conversion or a supplied composition rule supports T.
+/** @internal @brief Checks writing independently of whether a reader exists. */
 template <typename T, typename Conversion>
-inline constexpr bool locally_convertible = ConverterAdapter<T, Conversion>::supported;
-
-/// @internal Selects direct conversion first, otherwise a supported container adapter.
-template <typename T, typename Conversion>
-auto adapt_value_converter(Conversion conversion)
-{
-    return ConverterAdapter<T, Conversion>::adapt(std::move(conversion));
-}
+concept WritableAs = requires(const Conversion& c, const T& v) {
+    { c.write(v) } -> std::same_as<Value>;
+} || requires(const Conversion& c, const T& v) {
+    { converter<T>{}.write(v, c) } -> std::same_as<Value>;
+};
 }  // namespace detail
 
 /**
@@ -121,6 +111,11 @@ auto adapt_value_converter(Conversion conversion)
 template <typename T, typename Converter>
 Value to_value(const T& value, const Converter& conversion)
 {
-    return detail::adapt_value_converter<T>(conversion).write(value);
+    if constexpr (requires {
+                      { conversion.write(value) } -> std::same_as<Value>;
+                  })
+        return conversion.write(value);
+    else
+        return converter<T>{}.write(value, conversion);
 }
 }  // namespace tiny_schema

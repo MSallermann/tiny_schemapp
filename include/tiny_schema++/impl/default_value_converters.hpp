@@ -5,12 +5,12 @@
 
 /**
  * @file
- * @brief Supplied converter<T> implementations and internal container adapters.
+ * @brief Default converters for scalars, domain objects, and explicitly supported containers.
  *
  * Defaults cover scalars, schema values, Config, domain conversion methods,
  * supported standard containers, and Tensor. They select representations from
  * the requested C++ type, independently of schema declarations. Applications
- * customize converter<T>; the traits in detail are implementation-only.
+ * customize converter<T> or supply a local converter.
  */
 #include "value_converters.hpp"
 #include "config.hpp"
@@ -27,19 +27,14 @@ namespace tiny_schema
  * application type. It is shared by Config::get<T>(), ValueView::as<T>(),
  * to_value(), builders, and automatic binding fields.
  *
- * This primary template supplies only a write fallback for types supported by
- * the low-level writer, such as strings, spans, and objects with to_config().
- * It does not invent a reader for an arbitrary type. Write-only getters can be
- * used in records whose loading is handled by a custom construct() callback.
+ * The primary template has no operations. Specializations provide the supported
+ * directions explicitly; borrowed strings and spans can be written but not read.
+ * Write-only getters can be used in records with a custom construct() callback.
  * @see ValueConverterFor, make_converter
  */
 template <typename T, typename Enable>
 struct converter
 {
-    Value write(const T& value) const
-    {
-        return detail::write_value(value);
-    }
 };
 
 /// @brief Default scalar conversion; reads check scalar kind and destination range.
@@ -55,7 +50,53 @@ struct converter<T>
     }
     Value write(const T& value) const
     {
-        return detail::write_value(value);
+        if constexpr (std::is_integral_v<T> && !std::same_as<T, bool>)
+        {
+            if (!std::in_range<std::int64_t>(value))
+                throw Error(
+                    "Integral value is outside tiny_schema's supported signed 64-bit range");
+            return Value{Scalar{static_cast<std::int64_t>(value)}};
+        }
+        else if constexpr (std::is_floating_point_v<T>)
+        {
+            // Scalar storage uses double; wider floating-point inputs must fit.
+            if constexpr (std::numeric_limits<T>::max() > std::numeric_limits<double>::max())
+            {
+                if (value < std::numeric_limits<double>::lowest() ||
+                    value > std::numeric_limits<double>::max())
+                    throw Error(
+                        "Floating-point value is outside tiny_schema's supported double range");
+            }
+            return Value{Scalar{static_cast<double>(value)}};
+        }
+        else
+            return Value{Scalar{value}};
+    }
+};
+
+/** @brief Copies borrowed string storage into an owned scalar; reading uses std::string. */
+template <typename T>
+    requires(std::same_as<T, std::string_view> || std::same_as<T, const char*> ||
+             std::same_as<T, char*> ||
+             (std::is_array_v<T> && std::same_as<std::remove_extent_t<T>, char>))
+struct converter<T>
+{
+    Value write(const T& value) const
+    {
+        return Value{Scalar{std::string{value}}};
+    }
+};
+
+/** @brief Copies span elements with their default converters; reading requires owning storage. */
+template <typename T, std::size_t Extent>
+struct converter<std::span<T, Extent>>
+{
+    Value write(std::span<T, Extent> values) const
+    {
+        ArrayValue result;
+        result.reserve(values.size());
+        for (const auto& value : values) result.push_back(to_value(value));
+        return Value{std::move(result)};
     }
 };
 
@@ -85,7 +126,7 @@ struct converter<Scalar>
     }
     Value write(const Scalar& value) const
     {
-        return detail::write_value(value);
+        return Value{value};
     }
 };
 
@@ -111,22 +152,25 @@ struct converter<Config>
 };
 
 /**
- * @brief Default adapter for types exposing static T::from_config(const Config&).
+ * @brief Converts domain types through their from_config() and/or to_config() methods.
  *
  * Reading supplies an owning child Config and does not call T::schema().
  * Writing uses T::to_config() when available. External converter<T>
  * specializations and local converters do not require these domain methods.
  */
-template <ConstructibleFromConfig T>
+template <typename T>
+    requires(ConstructibleFromConfig<T> || ConvertibleToConfig<T>)
 struct converter<T>
 {
     T read(ValueView view) const
+        requires ConstructibleFromConfig<T>
     {
         return T::from_config(converter<Config>{}.read(view));
     }
     Value write(const T& value) const
+        requires ConvertibleToConfig<T>
     {
-        return detail::write_value(value);
+        return to_value(value.to_config());
     }
 };
 
@@ -169,239 +213,125 @@ struct converter<Tensor<T, Rank>>
 
     Value write(const Tensor<T, Rank>& value) const
     {
-        return detail::write_value(value);
+        if (detail::tensor_element_count(value.shape()) != value.data().size())
+            throw Error("Tensor shape does not match its stored element count");
+        return detail::tensor_to_nested_values(
+            value.shape(), detail::tensor_row_major_strides(value.shape()),
+            [&](std::size_t offset) { return to_value(value.data()[offset]); });
     }
 };
 
-namespace detail
-{
-/// @internal Categories used to share the supplied container implementations.
-enum class ValueShape
-{
-    leaf,
-    vector,
-    array,
-    map
-};
-
-/**
- * @internal
- * @brief Describes supported container types for the built-in converters.
- *
- * Specializations expose shape, element, and, where applicable, size or rank.
- * The primary template marks all other types as leaves. This is explicit type
- * classification, not reflection or schema inference. It is not public API:
- * adapt application containers with converter<T> or a local converter instead
- * of specializing this trait.
- */
-template <typename T>
-struct ValueContainer
-{
-    static constexpr auto shape = ValueShape::leaf;
-};
-
+/** @brief Converts an ordered sequence, recursively using default or local element conversion. */
 template <typename T, typename Allocator>
-struct ValueContainer<std::vector<T, Allocator>>
+struct converter<std::vector<T, Allocator>>
 {
-    static constexpr auto shape = ValueShape::vector;
-    using element = T;
-};
+    using container_type = std::vector<T, Allocator>;
 
-template <typename T, std::size_t N>
-struct ValueContainer<std::array<T, N>>
-{
-    static constexpr auto shape = ValueShape::array;
-    static constexpr auto size = N;
-    using element = T;
-};
-
-template <typename T, typename Compare, typename Allocator>
-struct ValueContainer<std::map<std::string, T, Compare, Allocator>>
-{
-    static constexpr auto shape = ValueShape::map;
-    using element = T;
-};
-
-template <typename T, typename Hash, typename Equal, typename Allocator>
-struct ValueContainer<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
-{
-    static constexpr auto shape = ValueShape::map;
-    using element = T;
-};
-
-/**
- * @internal
- * @brief Builds owned container storage using the supplied element-reading policy.
- *
- * Fixed arrays check their extent and construct elements directly (no default
- * element constructor is required). Maps preserve keys, not iteration order.
- * Allocator/comparator/hash state is default-constructed, not deserialized.
- */
-template <typename T, typename Elements>
-T read_container(ValueView view, const Elements& elements)
-{
-    using Container = ValueContainer<T>;
-    if constexpr (Container::shape == ValueShape::vector || Container::shape == ValueShape::array)
+    template <typename Conversion = converter<T>>
+        requires detail::ReadableAs<T, Conversion>
+    container_type read(ValueView view, const Conversion& conversion = {}) const
     {
         const auto array = view.as_array();
-        auto read = [&](std::size_t index)
-        { return elements.template read<typename Container::element>(array[index]); };
-        if constexpr (Container::shape == ValueShape::vector)
-        {
-            T result;
-            result.reserve(array.size());
-            for (std::size_t i = 0; i < array.size(); ++i) result.push_back(read(i));
-            return result;
-        }
-        else
-        {
-            if (array.size() != Container::size)
-                throw Error("Wrong array length at '" + std::string{view.path()} + "'");
-            return [&]<std::size_t... I>(std::index_sequence<I...>)
-            { return T{read(I)...}; }(std::make_index_sequence<Container::size>{});
-        }
-    }
-    else if constexpr (Container::shape == ValueShape::map)
-    {
-        T result;
-        for (const auto& entry : view.as_table())
-            result.emplace(std::string{entry.key},
-                           elements.template read<typename Container::element>(entry.value));
+        container_type result;
+        result.reserve(array.size());
+        for (auto element : array) result.push_back(element.template as<T>(conversion));
         return result;
     }
-}
 
-/// @internal Writes each array element or map value with the supplied converter.
-template <typename T, typename Elements>
-Value write_container(const T& value, const Elements& elements)
-{
-    using Container = ValueContainer<T>;
-    if constexpr (Container::shape == ValueShape::vector || Container::shape == ValueShape::array)
+    template <typename Conversion = converter<T>>
+        requires detail::WritableAs<T, Conversion>
+    Value write(const container_type& value, const Conversion& conversion = {}) const
     {
         ArrayValue result;
         result.reserve(value.size());
-        for (const auto& element : value) result.push_back(elements.write(element));
+        for (const auto& element : value) result.push_back(to_value(element, conversion));
         return Value{std::move(result)};
     }
-    else if constexpr (Container::shape == ValueShape::map)
+};
+
+/** @brief Converts a fixed array, checking its extent without requiring default-constructible
+ * elements. */
+template <typename T, std::size_t N>
+struct converter<std::array<T, N>>
+{
+    using container_type = std::array<T, N>;
+
+    template <typename Conversion = converter<T>>
+        requires detail::ReadableAs<T, Conversion>
+    container_type read(ValueView view, const Conversion& conversion = {}) const
+    {
+        const auto array = view.as_array();
+        if (array.size() != N)
+            throw Error("Wrong array length at '" + std::string{view.path()} + "'");
+        return [&]<std::size_t... I>(std::index_sequence<I...>)
+        {
+            return container_type{array[I].template as<T>(conversion)...};
+        }(std::make_index_sequence<N>{});
+    }
+
+    template <typename Conversion = converter<T>>
+        requires detail::WritableAs<T, Conversion>
+    Value write(const container_type& value, const Conversion& conversion = {}) const
+    {
+        ArrayValue result;
+        result.reserve(value.size());
+        for (const auto& element : value) result.push_back(to_value(element, conversion));
+        return Value{std::move(result)};
+    }
+};
+
+/** @brief Converts a string-keyed table; comparator, hash, and allocator state are
+ * default-constructed. */
+template <typename T, typename Compare, typename Allocator>
+struct converter<std::map<std::string, T, Compare, Allocator>>
+{
+    using container_type = std::map<std::string, T, Compare, Allocator>;
+
+    template <typename Conversion = converter<T>>
+        requires detail::ReadableAs<T, Conversion>
+    container_type read(ValueView view, const Conversion& conversion = {}) const
+    {
+        container_type result;
+        for (auto entry : view.as_table())
+            result.emplace(std::string{entry.key}, entry.value.template as<T>(conversion));
+        return result;
+    }
+
+    template <typename Conversion = converter<T>>
+        requires detail::WritableAs<T, Conversion>
+    Value write(const container_type& value, const Conversion& conversion = {}) const
     {
         TableValue result;
-        for (const auto& [key, element] : value) result.emplace(key, elements.write(element));
+        for (const auto& [key, element] : value) result.emplace(key, to_value(element, conversion));
         return Value{std::move(result)};
     }
-}
+};
 
-/// @internal Element policy selecting each element type's converter<T>.
-struct DefaultElements
+/** @brief Converts a string-keyed table; comparator, hash, and allocator state are
+ * default-constructed. */
+template <typename T, typename Hash, typename Equal, typename Allocator>
+struct converter<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
 {
-    template <typename T>
-    T read(ValueView view) const
+    using container_type = std::unordered_map<std::string, T, Hash, Equal, Allocator>;
+
+    template <typename Conversion = converter<T>>
+        requires detail::ReadableAs<T, Conversion>
+    container_type read(ValueView view, const Conversion& conversion = {}) const
     {
-        return view.template as<T>();
+        container_type result;
+        for (auto entry : view.as_table())
+            result.emplace(std::string{entry.key}, entry.value.template as<T>(conversion));
+        return result;
     }
-    template <typename T>
-    Value write(const T& value) const
+
+    template <typename Conversion = converter<T>>
+        requires detail::WritableAs<T, Conversion>
+    Value write(const container_type& value, const Conversion& conversion = {}) const
     {
-        return converter<T>{}.write(value);
+        TableValue result;
+        for (const auto& [key, element] : value) result.emplace(key, to_value(element, conversion));
+        return Value{std::move(result)};
     }
 };
 
-/// @internal Keeps write-only containers from advertising automatic reading.
-template <typename T>
-inline constexpr bool default_readable = []
-{
-    using Container = ValueContainer<T>;
-    if constexpr (Container::shape == ValueShape::leaf)
-        return requires(ValueView view) {
-            { converter<T>{}.read(view) } -> std::same_as<T>;
-        };
-    else
-        return requires(ValueView view) {
-            {
-                converter<typename Container::element>{}.read(view)
-            } -> std::same_as<typename Container::element>;
-        };
-}();
-}  // namespace detail
-
-/**
- * @brief Default converter for vectors, fixed arrays, and string-keyed maps.
- *
- * Arrays and maps recursively use each element's default converter. Fixed arrays
- * check their C++ extent even without a schema constraint. Conversion checks
- * representation; it does not apply a schema.
- */
-template <typename T>
-    requires(detail::ValueContainer<T>::shape != detail::ValueShape::leaf)
-struct converter<T>
-{
-    T read(ValueView view) const
-        requires detail::default_readable<T>
-    {
-        return detail::read_container<T>(view, detail::DefaultElements{});
-    }
-    Value write(const T& value) const
-    {
-        return detail::write_container(value, detail::DefaultElements{});
-    }
-};
-
-namespace detail
-{
-/// @internal Applies the same explicit converter recursively at matching leaves.
-template <typename Conversion>
-struct LocalElements
-{
-    Conversion conversion;
-    template <typename T>
-    T read(ValueView view) const
-    {
-        return view.template as<T>(conversion);
-    }
-    template <typename T>
-    Value write(const T& value) const
-    {
-        return adapt_value_converter<T>(conversion).write(value);
-    }
-};
-
-/// @internal Owns an element converter and presents the complete container contract.
-template <typename T, typename Conversion>
-struct ContainerConversion
-{
-    Conversion conversion;
-    T read(ValueView view) const
-    {
-        return read_container<T>(view, LocalElements<Conversion>{conversion});
-    }
-    Value write(const T& value) const
-    {
-        return write_container(value, LocalElements<Conversion>{conversion});
-    }
-};
-
-/**
- * @internal
- * @brief Composes a local converter only when it does not already convert all of T.
- *
- * Recursive composition supports vectors, fixed arrays, and string-keyed maps.
- * Tensors require a converter for the complete tensor or the scalar defaults.
- */
-template <typename T, typename Conversion>
-    requires(!ValueConverterFor<Conversion, T> && (ValueContainer<T>::shape == ValueShape::vector ||
-                                                   ValueContainer<T>::shape == ValueShape::array ||
-                                                   ValueContainer<T>::shape == ValueShape::map))
-struct ConverterAdapter<T, Conversion>
-{
-    static constexpr bool supported =
-        locally_convertible<typename ValueContainer<T>::element, Conversion>;
-
-    static auto adapt(Conversion conversion)
-    {
-        static_assert(supported,
-                      "The converter must match the value type or its container elements");
-        return ContainerConversion<T, Conversion>{std::move(conversion)};
-    }
-};
-}  // namespace detail
 }  // namespace tiny_schema

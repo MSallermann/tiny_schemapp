@@ -396,8 +396,18 @@ TEST_CASE("Typed TOML loading preserves domain construction errors")
     {
         CHECK(std::string{error.what()}.find(filename) != std::string::npos);
         CHECK(format_error(error).find("domain construction failed") != std::string::npos);
-        CHECK_THROWS_WITH_AS(std::rethrow_if_nested(error), "domain construction failed",
-                             std::runtime_error);
+        // Loading uses ValueView conversion, which adds field context around the domain cause.
+        try
+        {
+            std::rethrow_if_nested(error);
+            FAIL("Expected conversion context");
+        }
+        catch (const Error& conversion_error)
+        {
+            CHECK(std::string{conversion_error.what()}.find(filename) != std::string::npos);
+            CHECK_THROWS_WITH_AS(std::rethrow_if_nested(conversion_error),
+                                 "domain construction failed", std::runtime_error);
+        }
     }
 }
 
@@ -547,4 +557,73 @@ TEST_CASE("Root tagged schemas round trip without a wrapper table")
     CHECK(grouped.get<std::unordered_map<std::string, MoleculeFrameSettings>>("named")
               .at("first")
               .j == 4);
+}
+
+namespace converter_regression
+{
+struct Entry
+{
+    int value;
+    static Schema schema()
+    {
+        return {Field::Int("value")};
+    }
+    static Entry from_config(const Config&)
+    {
+        return {-1};
+    }
+    Config to_config() const
+    {
+        return Config(make_table({{"value", -1}}), schema());
+    }
+};
+}  // namespace converter_regression
+namespace tiny_schema
+{
+template <>
+struct converter<converter_regression::Entry>
+{
+    converter_regression::Entry read(ValueView view) const
+    {
+        return {view.as_table()["value"].as<int>()};
+    }
+    Value write(const converter_regression::Entry& entry) const
+    {
+        return make_table_value({{"value", entry.value}});
+    }
+};
+}  // namespace tiny_schema
+
+TEST_CASE("TOML helpers use the same external converter as value conversion")
+{
+    using converter_regression::Entry;
+    const Entry entry{7};
+    const auto raw = to_value(entry);
+    CHECK(ValueView(raw).as_table()["value"].as<int>() == 7);
+    CHECK(schema_toml::to_table(entry)["value"].value<int>() == 7);
+    CHECK(::toml::parse(schema_toml::to_string(entry))["value"].value<int>() == 7);
+    TemporaryDirectory directory;
+    const auto filename = (directory.path / "converter.toml").string();
+    schema_toml::write_file(entry, filename);
+    CHECK(schema_toml::load<Entry>(filename).value == 7);
+}
+
+TEST_CASE("TOML helpers accept local converters for unmodified application types")
+{
+    struct Entry
+    {
+        int value;
+    };
+    const auto conversion = bind<Entry>().field(Field::Int("value").min(1), &Entry::value);
+    const Entry entry{9};
+    CHECK(schema_toml::to_table(entry, conversion)["value"].value<int>() == 9);
+    CHECK(::toml::parse(schema_toml::to_string(entry, conversion))["value"].value<int>() == 9);
+    TemporaryDirectory directory;
+    const auto filename = (directory.path / "local-converter.toml").string();
+    schema_toml::write_file(entry, filename, conversion);
+    CHECK(schema_toml::load<Entry>(filename, conversion.schema(), conversion).value == 9);
+    CHECK_THROWS_AS(schema_toml::write_file(Entry{0}, filename, conversion), Error);
+    CHECK(schema_toml::load<Entry>(filename, conversion.schema(), conversion).value == 9);
+    CHECK_THROWS_AS(schema_toml::write_file(42, filename), Error);
+    CHECK(schema_toml::load<Entry>(filename, conversion.schema(), conversion).value == 9);
 }

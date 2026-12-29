@@ -476,36 +476,13 @@ inline std::string raw_value_type_name(const Value& value)
         });
 }
 
-inline std::string raw_parameter_table_to_string(const TableValue& tbl)
-{
-    std::string result{};
-    std::vector<std::string> keys;
-    keys.reserve(tbl.size());
-    for (const auto& [key, value] : tbl) keys.push_back(key);
-    std::sort(keys.begin(), keys.end());
-
-    for (const auto& key : keys)
-    {
-        result += key + ": " + raw_value_type_name(tbl.at(key)) + "\n";
-    }
-    return result;
-}
-
 inline std::shared_ptr<Schema> make_open_table_schema(
     const Type& value_type);  // we need this forward declaration to be able to
                               // create a map schema before knowing the full type
 struct Field;
 inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field);
 
-inline bool has_scalar_leaves_only(const Type& type)
-{
-    if (type.holds<SingleType>())
-        return true;
-    if (type.holds<ArrayType>())
-        return has_scalar_leaves_only(*type.get<ArrayType>().element_type);
-    return false;
-}
-
+/** @brief Returns the scalar kind reached through array elements, or no kind for tables. */
 inline std::optional<SingleParameterKind> scalar_leaf_kind(const Type& type)
 {
     if (type.holds<SingleType>())
@@ -519,11 +496,5 @@ constexpr bool is_numeric_kind(const SingleParameterKind& kind)
 {
     return std::holds_alternative<FloatKind>(kind) || std::holds_alternative<IntKind>(kind);
 }
-
-inline std::string scalar_to_string(const Scalar& scalar);
-inline std::string as_comma_separated_list(std::vector<std::string> values);
-inline std::vector<std::string> sorted_names(const std::unordered_set<std::string>& names);
-inline std::vector<std::string> sorted_names(
-    const std::unordered_map<std::string, std::shared_ptr<Schema>>& values);
 
 }  // namespace tiny_schema

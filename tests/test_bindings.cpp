@@ -370,19 +370,26 @@ TEST_CASE("record binding validators check normalized values before construction
 
 TEST_CASE("tagged binding validators see normalized cases and run on both conversion directions")
 {
-    bool payload_checked = false;
-    auto water =
-        bind<WaterFrame>()
-            .field(Field::Int("oxygen").default_value(4), &WaterFrame::oxygen)
-            .add_validator([&](const Config&) { payload_checked = true; })
-            .construct([](const Config& config) { return WaterFrame{config.get<int>("oxygen")}; });
+    int payload_checks = 0;
+    int tagged_checks = 0;
+    int constructions = 0;
+    auto water = bind<WaterFrame>()
+                     .field(Field::Int("oxygen").default_value(4), &WaterFrame::oxygen)
+                     .add_validator([&](const Config&) { ++payload_checks; })
+                     .construct(
+                         [&](const Config& config)
+                         {
+                             ++constructions;
+                             CHECK_FALSE(config.contains("kind"));
+                             return WaterFrame{config.get<int>("oxygen")};
+                         });
     auto binding = tagged<MoleculeFrame>("kind")
                        .add_validator(
                            [&](const Config& config)
                            {
                                if (config.get<std::string>("kind") == "water_frame")
                                {
-                                   CHECK(payload_checked);
+                                   CHECK(payload_checks == ++tagged_checks);
                                    if (config.get<int>("oxygen") > 5)
                                        throw Error("oxygen exceeds limit");
                                }
@@ -393,12 +400,18 @@ TEST_CASE("tagged binding validators see normalized cases and run on both conver
     const Config input(make_table({{"kind", "water_frame"}}), Schema{Field::String("kind")});
     const auto loaded = binding.from_config(input);
     CHECK(dynamic_cast<const WaterFrame&>(*loaded).oxygen == 4);
+    CHECK(payload_checks == 1);
+    CHECK(tagged_checks == 1);
+    CHECK(constructions == 1);
     CHECK(binding.to_config(*loaded).get<int>("oxygen") == 4);
+    CHECK(payload_checks == 2);
+    CHECK(tagged_checks == 2);
     CHECK(binding.from_config(binding.to_config(ThreeAtomFrame{1, 2, 3}))->kind() == "three_atom");
     const Config invalid(make_table({{"kind", "water_frame"}, {"oxygen", 6}}),
                          Schema{Field::String("kind"), Field::Int("oxygen")});
     const auto copy = binding;
     CHECK_THROWS_AS(copy.from_config(invalid), Error);
+    CHECK(constructions == 1);
     CHECK_THROWS_AS(copy.to_config(WaterFrame{6}), Error);
     CHECK_THROWS_AS(Config(invalid.values(), copy.schema()), Error);
     CHECK_THROWS_AS(binding.add_validator({}), Error);
