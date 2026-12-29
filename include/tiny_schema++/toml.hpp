@@ -17,8 +17,13 @@ namespace tiny_schema
 {
 namespace toml
 {
+/** @brief Copies a parsed TOML table into the format-independent value model. */
 inline TableValue to_raw_parameters(const ::toml::table& tbl);
 
+namespace detail
+{
+
+/** @internal @brief Reads a supported TOML scalar or reports its key on failure. */
 inline Scalar node_to_raw_single(const ::toml::node& node, const std::string& key)
 {
     if (node.is_floating_point())
@@ -33,6 +38,7 @@ inline Scalar node_to_raw_single(const ::toml::node& node, const std::string& ke
     throw Error("Unsupported scalar value for parameter '" + key + "'");
 }
 
+/** @internal @brief Recursively copies TOML nodes into owned schema values. */
 inline Value node_to_raw_value(const ::toml::node& node, const std::string& key)
 {
     if (const auto* tbl = node.as_table())
@@ -56,6 +62,8 @@ inline Value node_to_raw_value(const ::toml::node& node, const std::string& key)
     return Value{node_to_raw_single(node, key)};
 }
 
+}  // namespace detail
+
 inline TableValue to_raw_parameters(const ::toml::table& tbl)
 {
     TableValue values{};
@@ -63,12 +71,13 @@ inline TableValue to_raw_parameters(const ::toml::table& tbl)
     for (const auto& [name, node] : tbl)
     {
         const auto key = std::string{name.str()};
-        values.emplace(key, node_to_raw_value(node, key));
+        values.emplace(key, detail::node_to_raw_value(node, key));
     }
 
     return values;
 }
 
+/** @brief Parses a TOML file into raw values without applying a schema. */
 inline TableValue from_file(const std::string_view filename)
 {
     try
@@ -84,12 +93,11 @@ inline TableValue from_file(const std::string_view filename)
 
 /**
  * @brief Loads a table under an explicit schema, then uses the default or local converter.
- * Omitting the schema uses T::schema(). Converters do not infer schema constraints.
+ * Converters do not infer schema constraints.
  */
 template <typename T, typename Conversion = converter<T>>
     requires tiny_schema::detail::ReadableAs<T, Conversion>
-T load(std::string_view filename, const Schema& schema = T::schema(),
-       const Conversion& conversion = {})
+T load(std::string_view filename, const Schema& schema, const Conversion& conversion = {})
 {
     try
     {
@@ -104,11 +112,22 @@ T load(std::string_view filename, const Schema& schema = T::schema(),
     }
 }
 
+/** @brief Loads with T::schema() and the type's default converter. */
+template <typename T>
+    requires tiny_schema::detail::ReadableAs<T, converter<T>> && requires {
+        { T::schema() } -> std::convertible_to<Schema>;
+    }
+T load(std::string_view filename)
+{
+    return load<T>(filename, T::schema());
+}
+
 // Convert values to an independent TOML tree. Tables also represent named maps.
 inline ::toml::table to_table(const TableValue& values);
 
 namespace detail
 {
+/** @internal @brief Recursively writes array elements into an owning TOML array. */
 inline ::toml::array raw_array_to_table(const ArrayValue& values)
 {
     ::toml::array result;

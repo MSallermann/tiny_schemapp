@@ -8,7 +8,7 @@
  */
 #include "schema_definition.hpp"
 
-namespace tiny_schema
+namespace tiny_schema::detail
 {
 // Defined after Config so callbacks can use its typed accessors.
 inline TableValue run_schema_validators(TableValue values, const Schema& schema,
@@ -18,8 +18,6 @@ inline TableValue run_schema_validators(TableValue values, const Schema& schema,
 inline TableValue normalize_table_against_schema(const TableValue& raw_values, const Schema& schema,
                                                  std::string_view path);
 
-namespace detail
-{
 /** @internal @brief Checks a discriminator and returns the selected schema without copying it. */
 inline const Schema& select_tagged_schema(const TableValue& table, const TaggedTableType& tagged,
                                           std::string_view path)
@@ -103,7 +101,6 @@ inline Value normalize_value(const Value& value, const Type& type, std::string_v
     // Table children start their own field constraints; array bounds never cross into tables.
     return Value{normalize_table_against_schema(table, schema, path)};
 }
-}  // namespace detail
 
 inline TableValue normalize_table_against_schema(const TableValue& raw_values, const Schema& schema,
                                                  std::string_view path)
@@ -111,7 +108,7 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
     if (schema.tagged)
     {
         auto values = normalize_table_against_schema(
-            raw_values, detail::select_tagged_schema(raw_values, *schema.tagged, path), path);
+            raw_values, select_tagged_schema(raw_values, *schema.tagged, path), path);
         return run_schema_validators(std::move(values), schema, path);
     }
 
@@ -139,7 +136,7 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
         try
         {
             values_out.emplace(desc.m_name,
-                               detail::normalize_value(*value, desc.m_type, field_path, &desc));
+                               normalize_value(*value, desc.m_type, field_path, &desc));
         }
         catch (...)
         {
@@ -171,14 +168,13 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
         if (schema.extra_entry_field.has_value())
         {
             const auto entry_path = child_parameter_path(path, name);
-            values_out.emplace(
-                name, detail::normalize_value(value, schema.extra_entry_field->m_type, entry_path,
-                                              &*schema.extra_entry_field));
+            values_out.emplace(name, normalize_value(value, schema.extra_entry_field->m_type,
+                                                     entry_path, &*schema.extra_entry_field));
         }
         else if (schema.extra_entry_type.has_value())
         {
-            values_out.emplace(name, detail::normalize_value(value, schema.extra_entry_type.value(),
-                                                             child_parameter_path(path, name)));
+            values_out.emplace(name, normalize_value(value, schema.extra_entry_type.value(),
+                                                     child_parameter_path(path, name)));
         }
         else
         {
@@ -207,4 +203,4 @@ inline TableValue normalize_config_values(const TableValue& raw_values, const Sc
     }
 }
 
-}  // namespace tiny_schema
+}  // namespace tiny_schema::detail

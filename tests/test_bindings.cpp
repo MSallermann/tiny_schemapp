@@ -275,8 +275,8 @@ TEST_CASE("explicit child bindings convert domain members and properties without
         Position position_{0.0, 0.0};
     };
     static_assert(!std::default_initializable<Position>);
-    static_assert(!ConstructibleFromConfig<Position>);
-    static_assert(!ConvertibleToConfig<Position>);
+    static_assert(!tiny_schema::detail::ConstructibleFromConfig<Position>);
+    static_assert(!tiny_schema::detail::ConvertibleToConfig<Position>);
     // Return and copy bindings to exercise ownership of temporary child mappings.
     const auto binding = []
     {

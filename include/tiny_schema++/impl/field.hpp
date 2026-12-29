@@ -53,14 +53,14 @@ struct Field
 
     static Field Map(const std::string& name, const Type& value_type)
     {
-        return Field{name, Type::table(make_open_table_schema(value_type))};
+        return Field{name, Type::table(detail::make_open_table_schema(value_type))};
     }
 
     static Field Map(const std::string& name, const Field& entry_field);
 
     static Field Map(const std::string& name, const Schema& schema)
     {
-        return Field{name, Type::table(make_open_table_schema(Type::table(schema)))};
+        return Field{name, Type::table(detail::make_open_table_schema(Type::table(schema)))};
     }
 
     static Field Array(const std::string& name, const Type& parameter_type)
@@ -263,7 +263,7 @@ struct Field
 
     Field& min(std::optional<Scalar> min)
     {
-        if (min.has_value() && !scalar_leaf_kind(m_type))
+        if (min.has_value() && !detail::scalar_leaf_kind(m_type))
             throw Error("`min` is not valid for table-valued parameter '" + m_name + "'");
         this->m_min = std::move(min);
         m_min_exclusive = false;
@@ -272,7 +272,7 @@ struct Field
 
     Field& max(std::optional<Scalar> max)
     {
-        if (max.has_value() && !scalar_leaf_kind(m_type))
+        if (max.has_value() && !detail::scalar_leaf_kind(m_type))
             throw Error("`max` is not valid for table-valued parameter '" + m_name + "'");
         this->m_max = std::move(max);
         m_max_exclusive = false;
@@ -311,7 +311,7 @@ struct Field
 
     Field& allowed_values(std::initializer_list<Scalar> values)
     {
-        if (!scalar_leaf_kind(m_type))
+        if (!detail::scalar_leaf_kind(m_type))
             throw Error("`allowed_values` is not valid for table-valued parameter '" + m_name +
                         "'");
         this->m_allowed_values = std::vector<Scalar>{values};
@@ -328,7 +328,7 @@ struct Field
 
     Field& allowed_values(std::vector<Scalar> values)
     {
-        if (!scalar_leaf_kind(m_type))
+        if (!detail::scalar_leaf_kind(m_type))
             throw Error("`allowed_values` is not valid for table-valued parameter '" + m_name +
                         "'");
         this->m_allowed_values = std::move(values);
@@ -342,7 +342,7 @@ inline Field Field::Array(const std::string& name, const Field& element_field)
         throw Error("An array element field must be created with `no_name` as its name");
     if (element_field.m_default_value.has_value() || element_field.m_optional)
         throw Error("An unnamed field cannot have a default or be optional");
-    if (!scalar_leaf_kind(element_field.m_type))
+    if (!detail::scalar_leaf_kind(element_field.m_type))
         throw Error("A constrained array element must contain scalar values or arrays");
 
     Field result{name, Type::array(element_field.m_type)};

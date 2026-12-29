@@ -20,6 +20,8 @@
 
 /** @file
  * @brief Public entry point for schemas, configurations, converters, and bindings.
+ * Public declarations live in tiny_schema; detail contains implementation helpers.
+ * Specialize tiny_schema::converter<T> for application-owned conversion policies.
  */
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Moritz Sallermann
@@ -61,6 +63,7 @@ class Error : public std::runtime_error
 
 namespace detail
 {
+/** @internal @brief Appends nested exception messages with indentation. */
 inline void append_formatted_error(std::string& output, const std::exception& error,
                                    std::size_t depth)
 {
@@ -139,7 +142,9 @@ struct StringKind
 
 using SingleParameterKind = std::variant<FloatKind, IntKind, BoolKind, StringKind>;
 
-// tagged structs for 'type -> kind'
+namespace detail
+{
+/** @internal @brief Maps scalar storage types to their schema kind tags. */
 template <typename T>
 struct KindOf;
 
@@ -170,6 +175,8 @@ struct KindOf<std::string>
 
 template <typename T>
 using KindOf_t = typename KindOf<std::decay_t<T>>::type;
+
+}  // namespace detail
 
 struct Type;
 
@@ -420,6 +427,11 @@ inline Value::storage_t Value::clone_storage(const Value& source)
         });
 }
 
+struct Field;
+
+namespace detail
+{
+/** @internal @brief Identifies the active scalar storage alternative. */
 constexpr SingleParameterKind raw_single_to_kind(const Scalar& raw)
 {
     return std::visit(
@@ -431,6 +443,7 @@ constexpr SingleParameterKind raw_single_to_kind(const Scalar& raw)
         raw);
 }
 
+/** @internal @brief Returns a scalar kind label for diagnostics. */
 constexpr std::string_view single_kind_to_str(const SingleParameterKind& kind)
 {
     return std::visit(
@@ -442,11 +455,13 @@ constexpr std::string_view single_kind_to_str(const SingleParameterKind& kind)
         kind);
 }
 
+/** @internal @brief Compares scalar kind tags without converting values. */
 constexpr bool is_same_kind(const SingleParameterKind& a, const SingleParameterKind& b)
 {
     return a.index() == b.index();
 }
 
+/** @internal @brief Formats a schema type and its nested array shape. */
 inline std::string parameter_type_name(const Type& type)
 {
     return type.visit(
@@ -476,6 +491,7 @@ inline std::string parameter_type_name(const Type& type)
         });
 }
 
+/** @internal @brief Formats the stored value category for type mismatch diagnostics. */
 inline std::string raw_value_type_name(const Value& value)
 {
     return value.visit(
@@ -498,13 +514,12 @@ inline std::string raw_value_type_name(const Value& value)
         });
 }
 
-inline std::shared_ptr<Schema> make_open_table_schema(
-    const Type& value_type);  // we need this forward declaration to be able to
-                              // create a map schema before knowing the full type
-struct Field;
+// Map field builders need these declarations before Schema is complete.
+inline std::shared_ptr<Schema> make_open_table_schema(const Type& value_type);
 inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field);
 
-/** @brief Returns the scalar kind reached through array elements, or no kind for tables. */
+/** @internal @brief Returns the scalar kind reached through array elements, or no kind for tables.
+ */
 inline std::optional<SingleParameterKind> scalar_leaf_kind(const Type& type)
 {
     if (type.holds<SingleType>())
@@ -514,11 +529,13 @@ inline std::optional<SingleParameterKind> scalar_leaf_kind(const Type& type)
     return std::nullopt;
 }
 
+/** @internal @brief Identifies scalar kinds that support numeric bounds. */
 constexpr bool is_numeric_kind(const SingleParameterKind& kind)
 {
     return std::holds_alternative<FloatKind>(kind) || std::holds_alternative<IntKind>(kind);
 }
 
+}  // namespace detail
 }  // namespace tiny_schema
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Moritz Sallermann
@@ -573,14 +590,14 @@ struct Field
 
     static Field Map(const std::string& name, const Type& value_type)
     {
-        return Field{name, Type::table(make_open_table_schema(value_type))};
+        return Field{name, Type::table(detail::make_open_table_schema(value_type))};
     }
 
     static Field Map(const std::string& name, const Field& entry_field);
 
     static Field Map(const std::string& name, const Schema& schema)
     {
-        return Field{name, Type::table(make_open_table_schema(Type::table(schema)))};
+        return Field{name, Type::table(detail::make_open_table_schema(Type::table(schema)))};
     }
 
     static Field Array(const std::string& name, const Type& parameter_type)
@@ -783,7 +800,7 @@ struct Field
 
     Field& min(std::optional<Scalar> min)
     {
-        if (min.has_value() && !scalar_leaf_kind(m_type))
+        if (min.has_value() && !detail::scalar_leaf_kind(m_type))
             throw Error("`min` is not valid for table-valued parameter '" + m_name + "'");
         this->m_min = std::move(min);
         m_min_exclusive = false;
@@ -792,7 +809,7 @@ struct Field
 
     Field& max(std::optional<Scalar> max)
     {
-        if (max.has_value() && !scalar_leaf_kind(m_type))
+        if (max.has_value() && !detail::scalar_leaf_kind(m_type))
             throw Error("`max` is not valid for table-valued parameter '" + m_name + "'");
         this->m_max = std::move(max);
         m_max_exclusive = false;
@@ -831,7 +848,7 @@ struct Field
 
     Field& allowed_values(std::initializer_list<Scalar> values)
     {
-        if (!scalar_leaf_kind(m_type))
+        if (!detail::scalar_leaf_kind(m_type))
             throw Error("`allowed_values` is not valid for table-valued parameter '" + m_name +
                         "'");
         this->m_allowed_values = std::vector<Scalar>{values};
@@ -848,7 +865,7 @@ struct Field
 
     Field& allowed_values(std::vector<Scalar> values)
     {
-        if (!scalar_leaf_kind(m_type))
+        if (!detail::scalar_leaf_kind(m_type))
             throw Error("`allowed_values` is not valid for table-valued parameter '" + m_name +
                         "'");
         this->m_allowed_values = std::move(values);
@@ -862,7 +879,7 @@ inline Field Field::Array(const std::string& name, const Field& element_field)
         throw Error("An array element field must be created with `no_name` as its name");
     if (element_field.m_default_value.has_value() || element_field.m_optional)
         throw Error("An unnamed field cannot have a default or be optional");
-    if (!scalar_leaf_kind(element_field.m_type))
+    if (!detail::scalar_leaf_kind(element_field.m_type))
         throw Error("A constrained array element must contain scalar values or arrays");
 
     Field result{name, Type::array(element_field.m_type)};
@@ -1000,7 +1017,7 @@ class Tensor
  * @brief Deterministic labels and paths for schema and value diagnostics.
  */
 
-namespace tiny_schema
+namespace tiny_schema::detail
 {
 /** @internal @brief Sorts and joins labels for deterministic diagnostics. */
 inline std::string as_comma_separated_list(std::vector<std::string> values)
@@ -1061,7 +1078,7 @@ inline std::string child_parameter_path(std::string_view parent, std::string_vie
         return std::string{child};
     return std::string{parent} + "." + std::string{child};
 }
-}  // namespace tiny_schema
+}  // namespace tiny_schema::detail
 
 namespace tiny_schema::detail
 {
@@ -1237,6 +1254,8 @@ struct Schema
     }
 };
 
+namespace detail
+{
 /** @internal @brief Represents arbitrary map keys using a schema with one extra-entry type. */
 inline std::shared_ptr<Schema> make_open_table_schema(const Type& value_type)
 {
@@ -1257,6 +1276,8 @@ inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field)
     res->extra_entry_field = entry_field;
     return res;
 }
+
+}  // namespace detail
 
 inline Schema& Schema::add_case(const std::string& tag, const Schema& payload)
 {
@@ -1306,14 +1327,19 @@ inline Field Field::Map(const std::string& name, const Field& entry_field)
         throw Error("A map entry field must be created with `no_name` as its name");
     if (entry_field.m_default_value.has_value() || entry_field.m_optional)
         throw Error("An unnamed field cannot have a default or be optional");
-    if (!scalar_leaf_kind(entry_field.m_type))
+    if (!detail::scalar_leaf_kind(entry_field.m_type))
         throw Error("A constrained map entry must contain scalar values or arrays");
 
-    return Field{name, Type::table(make_open_table_schema(entry_field))};
+    return Field{name, Type::table(detail::make_open_table_schema(entry_field))};
 }
 
+namespace detail
+{
+/** @internal @brief Checks nested schema declarations before any values are normalized. */
 inline void validate_type_definition(const Type& type, std::string_view path);
 
+/** @internal @brief Checks field constraints, element declarations, and defaults for consistency.
+ */
 inline void validate_field_definition(const Field& field, std::string_view path, bool allow_unnamed)
 {
     const std::string field_path =
@@ -1410,6 +1436,7 @@ inline void validate_field_definition(const Field& field, std::string_view path,
     }
 }
 
+/** @internal @brief Checks table keys, validators, and alternative or map declarations. */
 inline void validate_schema_definition(const Schema& schema, std::string_view path)
 {
     std::unordered_set<std::string> names;
@@ -1487,9 +1514,11 @@ inline void validate_type_definition(const Type& type, std::string_view path)
         });
 }
 
+}  // namespace detail
+
 inline void Schema::validate() const
 {
-    validate_schema_definition(*this, "");
+    detail::validate_schema_definition(*this, "");
 }
 
 }  // namespace tiny_schema
@@ -1509,11 +1538,6 @@ namespace tiny_schema
 // layer. Keeping this conversion here lets domain serializers build tables without repeating
 // Scalar/ArrayValue plumbing for every field.
 struct Config;
-
-template <typename T>
-concept ConvertibleToConfig = requires(const T& value) {
-    { value.to_config() } -> std::same_as<Config>;
-};
 
 /**
  * @brief Default conversion customization point, declared early for value builders.
@@ -1716,7 +1740,7 @@ Value make_array(std::size_t size, Getter&& getter)
  * @brief Recursive schema validation and default insertion into an owned value tree.
  */
 
-namespace tiny_schema
+namespace tiny_schema::detail
 {
 // Defined after Config so callbacks can use its typed accessors.
 inline TableValue run_schema_validators(TableValue values, const Schema& schema,
@@ -1726,8 +1750,6 @@ inline TableValue run_schema_validators(TableValue values, const Schema& schema,
 inline TableValue normalize_table_against_schema(const TableValue& raw_values, const Schema& schema,
                                                  std::string_view path);
 
-namespace detail
-{
 /** @internal @brief Checks a discriminator and returns the selected schema without copying it. */
 inline const Schema& select_tagged_schema(const TableValue& table, const TaggedTableType& tagged,
                                           std::string_view path)
@@ -1811,7 +1833,6 @@ inline Value normalize_value(const Value& value, const Type& type, std::string_v
     // Table children start their own field constraints; array bounds never cross into tables.
     return Value{normalize_table_against_schema(table, schema, path)};
 }
-}  // namespace detail
 
 inline TableValue normalize_table_against_schema(const TableValue& raw_values, const Schema& schema,
                                                  std::string_view path)
@@ -1819,7 +1840,7 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
     if (schema.tagged)
     {
         auto values = normalize_table_against_schema(
-            raw_values, detail::select_tagged_schema(raw_values, *schema.tagged, path), path);
+            raw_values, select_tagged_schema(raw_values, *schema.tagged, path), path);
         return run_schema_validators(std::move(values), schema, path);
     }
 
@@ -1847,7 +1868,7 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
         try
         {
             values_out.emplace(desc.m_name,
-                               detail::normalize_value(*value, desc.m_type, field_path, &desc));
+                               normalize_value(*value, desc.m_type, field_path, &desc));
         }
         catch (...)
         {
@@ -1879,14 +1900,13 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
         if (schema.extra_entry_field.has_value())
         {
             const auto entry_path = child_parameter_path(path, name);
-            values_out.emplace(
-                name, detail::normalize_value(value, schema.extra_entry_field->m_type, entry_path,
-                                              &*schema.extra_entry_field));
+            values_out.emplace(name, normalize_value(value, schema.extra_entry_field->m_type,
+                                                     entry_path, &*schema.extra_entry_field));
         }
         else if (schema.extra_entry_type.has_value())
         {
-            values_out.emplace(name, detail::normalize_value(value, schema.extra_entry_type.value(),
-                                                             child_parameter_path(path, name)));
+            values_out.emplace(name, normalize_value(value, schema.extra_entry_type.value(),
+                                                     child_parameter_path(path, name)));
         }
         else
         {
@@ -1915,7 +1935,7 @@ inline TableValue normalize_config_values(const TableValue& raw_values, const Sc
     }
 }
 
-}  // namespace tiny_schema
+}  // namespace tiny_schema::detail
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Moritz Sallermann
 
@@ -2130,7 +2150,7 @@ class TableView
     ValueView at(std::string_view key) const
     {
         const auto it = values_->find(std::string{key});
-        const auto path = child_parameter_path(path_, key);
+        const auto path = detail::child_parameter_path(path_, key);
         if (it == values_->end())
             throw Error("Missing table entry '" + path + "'");
         return ValueView(it->second, path);
@@ -2155,8 +2175,8 @@ class TableView
         iterator() = default;
         Entry operator*() const
         {
-            return {current_->first,
-                    ValueView(current_->second, child_parameter_path(path_, current_->first))};
+            return {current_->first, ValueView(current_->second, detail::child_parameter_path(
+                                                                     path_, current_->first))};
         }
         iterator& operator++()
         {
@@ -2325,18 +2345,13 @@ Value to_value(const T& value, const Converter& conversion)
 
 namespace tiny_schema
 {
-template <typename T>
-concept ConstructibleFromConfig = requires(const Config& config) {
-    { T::from_config(config) } -> std::same_as<T>;
-};
-
 struct Config
 {
     // Construct this at the boundary between parsing and domain-object construction. After the
     // constructor succeeds, every declared key exists, defaults have been inserted, nested tables
     // are normalized, and field constraints have been checked.
     Config(const TableValue& raw_values, const Schema& schema, const std::string& outer_name = "")
-        : values_(normalize_config_values(raw_values, schema, outer_name))
+        : values_(detail::normalize_config_values(raw_values, schema, outer_name))
     {
     }
 
@@ -2413,14 +2428,14 @@ struct Config
     template <typename Base>
     friend class TaggedBinding;
 
-    friend TableValue run_schema_validators(TableValue values, const Schema& schema,
-                                            std::string_view path);
+    friend TableValue detail::run_schema_validators(TableValue values, const Schema& schema,
+                                                    std::string_view path);
 };
 
 /** @internal @brief Runs table callbacks once after field normalization, preserving nested causes.
  */
-inline TableValue run_schema_validators(TableValue values, const Schema& schema,
-                                        std::string_view path)
+inline TableValue detail::run_schema_validators(TableValue values, const Schema& schema,
+                                                std::string_view path)
 {
     if (schema.validators.empty())
         return values;
@@ -2461,6 +2476,21 @@ inline TableValue run_schema_validators(TableValue values, const Schema& schema,
 
 namespace tiny_schema
 {
+namespace detail
+{
+/** @internal @brief Detects a domain writer for the supplied default converter. */
+template <typename T>
+concept ConvertibleToConfig = requires(const T& value) {
+    { value.to_config() } -> std::same_as<Config>;
+};
+
+/** @internal @brief Detects a domain factory for the supplied default converter. */
+template <typename T>
+concept ConstructibleFromConfig = requires(const Config& config) {
+    { T::from_config(config) } -> std::same_as<T>;
+};
+}  // namespace detail
+
 /**
  * @brief Public customization point for a type's default value representation.
  * @tparam T Application or library value type.
@@ -2603,16 +2633,16 @@ struct converter<Config>
  * specializations and local converters do not require these domain methods.
  */
 template <typename T>
-    requires(ConstructibleFromConfig<T> || ConvertibleToConfig<T>)
+    requires(detail::ConstructibleFromConfig<T> || detail::ConvertibleToConfig<T>)
 struct converter<T>
 {
     T read(ValueView view) const
-        requires ConstructibleFromConfig<T>
+        requires detail::ConstructibleFromConfig<T>
     {
         return T::from_config(converter<Config>{}.read(view));
     }
     Value write(const T& value) const
-        requires ConvertibleToConfig<T>
+        requires detail::ConvertibleToConfig<T>
     {
         return to_value(value.to_config());
     }
@@ -3210,8 +3240,13 @@ namespace tiny_schema
 {
 namespace toml
 {
+/** @brief Copies a parsed TOML table into the format-independent value model. */
 inline TableValue to_raw_parameters(const ::toml::table& tbl);
 
+namespace detail
+{
+
+/** @internal @brief Reads a supported TOML scalar or reports its key on failure. */
 inline Scalar node_to_raw_single(const ::toml::node& node, const std::string& key)
 {
     if (node.is_floating_point())
@@ -3226,6 +3261,7 @@ inline Scalar node_to_raw_single(const ::toml::node& node, const std::string& ke
     throw Error("Unsupported scalar value for parameter '" + key + "'");
 }
 
+/** @internal @brief Recursively copies TOML nodes into owned schema values. */
 inline Value node_to_raw_value(const ::toml::node& node, const std::string& key)
 {
     if (const auto* tbl = node.as_table())
@@ -3249,6 +3285,8 @@ inline Value node_to_raw_value(const ::toml::node& node, const std::string& key)
     return Value{node_to_raw_single(node, key)};
 }
 
+}  // namespace detail
+
 inline TableValue to_raw_parameters(const ::toml::table& tbl)
 {
     TableValue values{};
@@ -3256,12 +3294,13 @@ inline TableValue to_raw_parameters(const ::toml::table& tbl)
     for (const auto& [name, node] : tbl)
     {
         const auto key = std::string{name.str()};
-        values.emplace(key, node_to_raw_value(node, key));
+        values.emplace(key, detail::node_to_raw_value(node, key));
     }
 
     return values;
 }
 
+/** @brief Parses a TOML file into raw values without applying a schema. */
 inline TableValue from_file(const std::string_view filename)
 {
     try
@@ -3277,12 +3316,11 @@ inline TableValue from_file(const std::string_view filename)
 
 /**
  * @brief Loads a table under an explicit schema, then uses the default or local converter.
- * Omitting the schema uses T::schema(). Converters do not infer schema constraints.
+ * Converters do not infer schema constraints.
  */
 template <typename T, typename Conversion = converter<T>>
     requires tiny_schema::detail::ReadableAs<T, Conversion>
-T load(std::string_view filename, const Schema& schema = T::schema(),
-       const Conversion& conversion = {})
+T load(std::string_view filename, const Schema& schema, const Conversion& conversion = {})
 {
     try
     {
@@ -3297,11 +3335,22 @@ T load(std::string_view filename, const Schema& schema = T::schema(),
     }
 }
 
+/** @brief Loads with T::schema() and the type's default converter. */
+template <typename T>
+    requires tiny_schema::detail::ReadableAs<T, converter<T>> && requires {
+        { T::schema() } -> std::convertible_to<Schema>;
+    }
+T load(std::string_view filename)
+{
+    return load<T>(filename, T::schema());
+}
+
 // Convert values to an independent TOML tree. Tables also represent named maps.
 inline ::toml::table to_table(const TableValue& values);
 
 namespace detail
 {
+/** @internal @brief Recursively writes array elements into an owning TOML array. */
 inline ::toml::array raw_array_to_table(const ArrayValue& values)
 {
     ::toml::array result;

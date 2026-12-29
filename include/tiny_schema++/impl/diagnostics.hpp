@@ -8,7 +8,7 @@
  */
 #include "value_core.hpp"
 
-namespace tiny_schema
+namespace tiny_schema::detail
 {
 /** @internal @brief Sorts and joins labels for deterministic diagnostics. */
 inline std::string as_comma_separated_list(std::vector<std::string> values)
@@ -69,4 +69,4 @@ inline std::string child_parameter_path(std::string_view parent, std::string_vie
         return std::string{child};
     return std::string{parent} + "." + std::string{child};
 }
-}  // namespace tiny_schema
+}  // namespace tiny_schema::detail

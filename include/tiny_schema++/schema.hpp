@@ -5,6 +5,8 @@
 
 /** @file
  * @brief Public entry point for schemas, configurations, converters, and bindings.
+ * Public declarations live in tiny_schema; detail contains implementation helpers.
+ * Specialize tiny_schema::converter<T> for application-owned conversion policies.
  */
 #include "impl/value_core.hpp"
 #include "impl/field.hpp"

@@ -6,7 +6,8 @@ int main()
 {
     using namespace tiny_schema;
 
-    static_assert(is_numeric_kind(raw_single_to_kind(Scalar{1.0})));
+    static_assert(
+        tiny_schema::detail::is_numeric_kind(tiny_schema::detail::raw_single_to_kind(Scalar{1.0})));
     static_assert(detail::tensor_element_count(std::array<std::size_t, 2>{2, 3}) == 6);
     static_assert([] { return Tensor<int, 1>({2}, {3, 4})(1); }() == 4);
 

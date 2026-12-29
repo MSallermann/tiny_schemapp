@@ -15,13 +15,18 @@ using namespace tiny_schema;
 
 namespace
 {
-static_assert(is_same_kind(raw_single_to_kind(Scalar{std::int64_t{3}}), IntKind{}));
-static_assert(is_same_kind(raw_single_to_kind(Scalar{2.5}), FloatKind{}));
-static_assert(is_same_kind(raw_single_to_kind(Scalar{true}), BoolKind{}));
-static_assert(single_kind_to_str(StringKind{}) == "String");
-static_assert(!is_same_kind(IntKind{}, FloatKind{}));
-static_assert(is_numeric_kind(IntKind{}) && is_numeric_kind(FloatKind{}));
-static_assert(!is_numeric_kind(BoolKind{}) && !is_numeric_kind(StringKind{}));
+static_assert(tiny_schema::detail::is_same_kind(
+    tiny_schema::detail::raw_single_to_kind(Scalar{std::int64_t{3}}), IntKind{}));
+static_assert(tiny_schema::detail::is_same_kind(
+    tiny_schema::detail::raw_single_to_kind(Scalar{2.5}), FloatKind{}));
+static_assert(tiny_schema::detail::is_same_kind(
+    tiny_schema::detail::raw_single_to_kind(Scalar{true}), BoolKind{}));
+static_assert(tiny_schema::detail::single_kind_to_str(StringKind{}) == "String");
+static_assert(!tiny_schema::detail::is_same_kind(IntKind{}, FloatKind{}));
+static_assert(tiny_schema::detail::is_numeric_kind(IntKind{}) &&
+              tiny_schema::detail::is_numeric_kind(FloatKind{}));
+static_assert(!tiny_schema::detail::is_numeric_kind(BoolKind{}) &&
+              !tiny_schema::detail::is_numeric_kind(StringKind{}));
 static_assert(detail::tensor_element_count(std::array<std::size_t, 3>{2, 3, 4}) == 24);
 static_assert(detail::tensor_element_count(std::array<std::size_t, 2>{2, 0}) == 0);
 static_assert(detail::tensor_row_major_strides(std::array<std::size_t, 3>{2, 3, 4}) ==
@@ -374,8 +379,8 @@ TEST_CASE("Integral access checks the requested target range")
 TEST_CASE("Signed 64-bit integers preserve defaults, constraints, and typed extraction")
 {
     static_assert(std::is_same_v<IntKind::value_t, std::int64_t>);
-    static_assert(std::is_same_v<KindOf_t<int>, IntKind>);
-    static_assert(std::is_same_v<KindOf_t<std::int64_t>, IntKind>);
+    static_assert(std::is_same_v<tiny_schema::detail::KindOf_t<int>, IntKind>);
+    static_assert(std::is_same_v<tiny_schema::detail::KindOf_t<std::int64_t>, IntKind>);
     CHECK(std::holds_alternative<std::int64_t>(Scalar{42}));
     CHECK(std::holds_alternative<bool>(Scalar{true}));
 

@@ -9,6 +9,11 @@ types. Schemas support nested tables, arrays, maps, tensors, and cross-field che
 
 [API reference](docs/reference.md) · [Complete simulation example](examples/simulation.cpp)
 
+The public API lives in `tiny_schema`; TOML I/O lives in `tiny_schema::toml`.
+Namespaces named `detail` contain implementation helpers. See
+[namespace boundaries](docs/reference.md#namespace-boundaries) for the code layout
+and conversion customization points.
+
 ## Quick start
 
 ### Add the library

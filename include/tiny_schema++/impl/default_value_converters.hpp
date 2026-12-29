@@ -17,6 +17,21 @@
 
 namespace tiny_schema
 {
+namespace detail
+{
+/** @internal @brief Detects a domain writer for the supplied default converter. */
+template <typename T>
+concept ConvertibleToConfig = requires(const T& value) {
+    { value.to_config() } -> std::same_as<Config>;
+};
+
+/** @internal @brief Detects a domain factory for the supplied default converter. */
+template <typename T>
+concept ConstructibleFromConfig = requires(const Config& config) {
+    { T::from_config(config) } -> std::same_as<T>;
+};
+}  // namespace detail
+
 /**
  * @brief Public customization point for a type's default value representation.
  * @tparam T Application or library value type.
@@ -159,16 +174,16 @@ struct converter<Config>
  * specializations and local converters do not require these domain methods.
  */
 template <typename T>
-    requires(ConstructibleFromConfig<T> || ConvertibleToConfig<T>)
+    requires(detail::ConstructibleFromConfig<T> || detail::ConvertibleToConfig<T>)
 struct converter<T>
 {
     T read(ValueView view) const
-        requires ConstructibleFromConfig<T>
+        requires detail::ConstructibleFromConfig<T>
     {
         return T::from_config(converter<Config>{}.read(view));
     }
     Value write(const T& value) const
-        requires ConvertibleToConfig<T>
+        requires detail::ConvertibleToConfig<T>
     {
         return to_value(value.to_config());
     }

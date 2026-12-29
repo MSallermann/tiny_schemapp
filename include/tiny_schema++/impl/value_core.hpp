@@ -39,6 +39,7 @@ class Error : public std::runtime_error
 
 namespace detail
 {
+/** @internal @brief Appends nested exception messages with indentation. */
 inline void append_formatted_error(std::string& output, const std::exception& error,
                                    std::size_t depth)
 {
@@ -117,7 +118,9 @@ struct StringKind
 
 using SingleParameterKind = std::variant<FloatKind, IntKind, BoolKind, StringKind>;
 
-// tagged structs for 'type -> kind'
+namespace detail
+{
+/** @internal @brief Maps scalar storage types to their schema kind tags. */
 template <typename T>
 struct KindOf;
 
@@ -148,6 +151,8 @@ struct KindOf<std::string>
 
 template <typename T>
 using KindOf_t = typename KindOf<std::decay_t<T>>::type;
+
+}  // namespace detail
 
 struct Type;
 
@@ -398,6 +403,11 @@ inline Value::storage_t Value::clone_storage(const Value& source)
         });
 }
 
+struct Field;
+
+namespace detail
+{
+/** @internal @brief Identifies the active scalar storage alternative. */
 constexpr SingleParameterKind raw_single_to_kind(const Scalar& raw)
 {
     return std::visit(
@@ -409,6 +419,7 @@ constexpr SingleParameterKind raw_single_to_kind(const Scalar& raw)
         raw);
 }
 
+/** @internal @brief Returns a scalar kind label for diagnostics. */
 constexpr std::string_view single_kind_to_str(const SingleParameterKind& kind)
 {
     return std::visit(
@@ -420,11 +431,13 @@ constexpr std::string_view single_kind_to_str(const SingleParameterKind& kind)
         kind);
 }
 
+/** @internal @brief Compares scalar kind tags without converting values. */
 constexpr bool is_same_kind(const SingleParameterKind& a, const SingleParameterKind& b)
 {
     return a.index() == b.index();
 }
 
+/** @internal @brief Formats a schema type and its nested array shape. */
 inline std::string parameter_type_name(const Type& type)
 {
     return type.visit(
@@ -454,6 +467,7 @@ inline std::string parameter_type_name(const Type& type)
         });
 }
 
+/** @internal @brief Formats the stored value category for type mismatch diagnostics. */
 inline std::string raw_value_type_name(const Value& value)
 {
     return value.visit(
@@ -476,13 +490,12 @@ inline std::string raw_value_type_name(const Value& value)
         });
 }
 
-inline std::shared_ptr<Schema> make_open_table_schema(
-    const Type& value_type);  // we need this forward declaration to be able to
-                              // create a map schema before knowing the full type
-struct Field;
+// Map field builders need these declarations before Schema is complete.
+inline std::shared_ptr<Schema> make_open_table_schema(const Type& value_type);
 inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field);
 
-/** @brief Returns the scalar kind reached through array elements, or no kind for tables. */
+/** @internal @brief Returns the scalar kind reached through array elements, or no kind for tables.
+ */
 inline std::optional<SingleParameterKind> scalar_leaf_kind(const Type& type)
 {
     if (type.holds<SingleType>())
@@ -492,9 +505,11 @@ inline std::optional<SingleParameterKind> scalar_leaf_kind(const Type& type)
     return std::nullopt;
 }
 
+/** @internal @brief Identifies scalar kinds that support numeric bounds. */
 constexpr bool is_numeric_kind(const SingleParameterKind& kind)
 {
     return std::holds_alternative<FloatKind>(kind) || std::holds_alternative<IntKind>(kind);
 }
 
+}  // namespace detail
 }  // namespace tiny_schema

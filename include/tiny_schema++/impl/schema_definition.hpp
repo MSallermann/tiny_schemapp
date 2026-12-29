@@ -66,6 +66,8 @@ struct Schema
     }
 };
 
+namespace detail
+{
 /** @internal @brief Represents arbitrary map keys using a schema with one extra-entry type. */
 inline std::shared_ptr<Schema> make_open_table_schema(const Type& value_type)
 {
@@ -86,6 +88,8 @@ inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field)
     res->extra_entry_field = entry_field;
     return res;
 }
+
+}  // namespace detail
 
 inline Schema& Schema::add_case(const std::string& tag, const Schema& payload)
 {
@@ -135,14 +139,19 @@ inline Field Field::Map(const std::string& name, const Field& entry_field)
         throw Error("A map entry field must be created with `no_name` as its name");
     if (entry_field.m_default_value.has_value() || entry_field.m_optional)
         throw Error("An unnamed field cannot have a default or be optional");
-    if (!scalar_leaf_kind(entry_field.m_type))
+    if (!detail::scalar_leaf_kind(entry_field.m_type))
         throw Error("A constrained map entry must contain scalar values or arrays");
 
-    return Field{name, Type::table(make_open_table_schema(entry_field))};
+    return Field{name, Type::table(detail::make_open_table_schema(entry_field))};
 }
 
+namespace detail
+{
+/** @internal @brief Checks nested schema declarations before any values are normalized. */
 inline void validate_type_definition(const Type& type, std::string_view path);
 
+/** @internal @brief Checks field constraints, element declarations, and defaults for consistency.
+ */
 inline void validate_field_definition(const Field& field, std::string_view path, bool allow_unnamed)
 {
     const std::string field_path =
@@ -239,6 +248,7 @@ inline void validate_field_definition(const Field& field, std::string_view path,
     }
 }
 
+/** @internal @brief Checks table keys, validators, and alternative or map declarations. */
 inline void validate_schema_definition(const Schema& schema, std::string_view path)
 {
     std::unordered_set<std::string> names;
@@ -316,9 +326,11 @@ inline void validate_type_definition(const Type& type, std::string_view path)
         });
 }
 
+}  // namespace detail
+
 inline void Schema::validate() const
 {
-    validate_schema_definition(*this, "");
+    detail::validate_schema_definition(*this, "");
 }
 
 }  // namespace tiny_schema

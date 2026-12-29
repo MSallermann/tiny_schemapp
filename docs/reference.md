@@ -32,6 +32,24 @@ Unless shown otherwise, C++ snippets use `<tiny_schema++/tiny_schema.hpp>` and
 | `<tiny_schema++/toml.hpp>` | Schema layer plus TOML conversion, loading, and writing; requires toml++. |
 | `<tiny_schema++/tiny_schema.hpp>` | Both layers. |
 
+### Namespace boundaries
+
+| Namespace | Purpose |
+| --- | --- |
+| `tiny_schema` | Public schemas, values, views, configurations, bindings, converters, and value builders. |
+| `tiny_schema::toml` | Public TOML table conversion, file loading, formatting, and writing. |
+| `tiny_schema::detail` | Internal schema checks, normalization, diagnostics, and converter detection. |
+| `tiny_schema::toml::detail` | Internal TOML node traversal. |
+
+Application code uses the first two namespaces. Customize conversion by specializing
+`tiny_schema::converter<T>` or passing a converter created with
+`tiny_schema::make_converter<T>`; neither requires using `detail`.
+
+The `impl/` headers split implementation by responsibility. Public declarations live
+there too, so a header's location does not determine API visibility: its namespace
+does. Include one of the public headers above. Names under `detail` are implementation
+helpers and are not application extension points.
+
 Parsers produce a `TableValue`. Constructing `Config(raw, schema, path)` validates
 that table and applies defaults without modifying the input. The optional `path`
 argument, often a filename, prefixes validation diagnostics.

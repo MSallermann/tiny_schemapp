@@ -17,11 +17,6 @@ namespace tiny_schema
 // Scalar/ArrayValue plumbing for every field.
 struct Config;
 
-template <typename T>
-concept ConvertibleToConfig = requires(const T& value) {
-    { value.to_config() } -> std::same_as<Config>;
-};
-
 /**
  * @brief Default conversion customization point, declared early for value builders.
  *

@@ -11,18 +11,13 @@
 
 namespace tiny_schema
 {
-template <typename T>
-concept ConstructibleFromConfig = requires(const Config& config) {
-    { T::from_config(config) } -> std::same_as<T>;
-};
-
 struct Config
 {
     // Construct this at the boundary between parsing and domain-object construction. After the
     // constructor succeeds, every declared key exists, defaults have been inserted, nested tables
     // are normalized, and field constraints have been checked.
     Config(const TableValue& raw_values, const Schema& schema, const std::string& outer_name = "")
-        : values_(normalize_config_values(raw_values, schema, outer_name))
+        : values_(detail::normalize_config_values(raw_values, schema, outer_name))
     {
     }
 
@@ -99,14 +94,14 @@ struct Config
     template <typename Base>
     friend class TaggedBinding;
 
-    friend TableValue run_schema_validators(TableValue values, const Schema& schema,
-                                            std::string_view path);
+    friend TableValue detail::run_schema_validators(TableValue values, const Schema& schema,
+                                                    std::string_view path);
 };
 
 /** @internal @brief Runs table callbacks once after field normalization, preserving nested causes.
  */
-inline TableValue run_schema_validators(TableValue values, const Schema& schema,
-                                        std::string_view path)
+inline TableValue detail::run_schema_validators(TableValue values, const Schema& schema,
+                                                std::string_view path)
 {
     if (schema.validators.empty())
         return values;

@@ -194,7 +194,7 @@ class TableView
     ValueView at(std::string_view key) const
     {
         const auto it = values_->find(std::string{key});
-        const auto path = child_parameter_path(path_, key);
+        const auto path = detail::child_parameter_path(path_, key);
         if (it == values_->end())
             throw Error("Missing table entry '" + path + "'");
         return ValueView(it->second, path);
@@ -219,8 +219,8 @@ class TableView
         iterator() = default;
         Entry operator*() const
         {
-            return {current_->first,
-                    ValueView(current_->second, child_parameter_path(path_, current_->first))};
+            return {current_->first, ValueView(current_->second, detail::child_parameter_path(
+                                                                     path_, current_->first))};
         }
         iterator& operator++()
         {

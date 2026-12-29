@@ -118,6 +118,15 @@ struct FailingSettings
 template <typename T>
 concept CanLoadToml = requires { schema_toml::load<T>("input.toml"); };
 
+// A readable type without schema() still supports explicitly supplied schemas.
+template <typename T>
+concept CanLoadTomlWithSchema =
+    requires(const Schema& schema) { schema_toml::load<T>("input.toml", schema); };
+
+static_assert(CanLoadTomlWithSchema<Config>);
+static_assert(!CanLoadToml<Config>);
+static_assert(!CanLoadTomlWithSchema<SerializableGroup>);
+
 static_assert(CanLoadToml<LoadOnlySettings>);
 static_assert(!CanLoadToml<int>);
 static_assert(!CanLoadToml<SerializableGroup>);

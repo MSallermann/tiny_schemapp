@@ -75,8 +75,8 @@ using application::Point;
 
 TEST_CASE("Config and bindings share external destination converters")
 {
-    static_assert(!ConstructibleFromConfig<AtomList>);
-    static_assert(!ConvertibleToConfig<AtomList>);
+    static_assert(!tiny_schema::detail::ConstructibleFromConfig<AtomList>);
+    static_assert(!tiny_schema::detail::ConvertibleToConfig<AtomList>);
     const Config config(make_table({{"atoms", std::vector<int>{1, 4, 7}}}),
                         Schema{Field::Int("atoms").min(0).array()});
     const auto standard = config.get<std::vector<int>>("atoms");
