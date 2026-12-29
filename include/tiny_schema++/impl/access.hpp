@@ -57,7 +57,13 @@ T read_scalar(const Scalar& value, std::string_view name)
 
 }  // namespace detail
 
-/** @brief Owning, row-major access to a rectangular nested scalar array. */
+/**
+ * @brief Owning, row-major access to a rectangular nested scalar array.
+ * @tparam T Stored element type; the default reader supports arithmetic types and std::string.
+ * @tparam Rank Number of dimensions, strictly greater than zero.
+ * Obtain from config.get<Tensor<double, 2>>("matrix") or construct from shape/data.
+ * The last dimension varies fastest in the flat data() representation.
+ */
 template <typename T, std::size_t Rank>
 class Tensor
 {
@@ -66,21 +72,51 @@ class Tensor
    public:
     using shape_type = std::array<std::size_t, Rank>;
 
+    /**
+     * @brief Takes ownership of a shape and its flat row-major element sequence.
+     * @param shape Length along each dimension, outermost first; zero permits an empty tensor.
+     * @param values Flat elements; callers must supply the product of shape's extents.
+     * This constructor stores the inputs without validating their consistency.
+     * The default converter checks shape/data consistency when serializing.
+     * @code
+     * Tensor<double, 2> matrix({2, 3}, {1, 2, 3, 4, 5, 6});
+     * auto entry = matrix(1, 2); // 6.0
+     * @endcode
+     */
     constexpr Tensor(shape_type shape, std::vector<T> values)
         : shape_(std::move(shape)), values_(std::move(values))
     {
     }
 
+    /**
+     * @brief Borrows the lengths of all dimensions, outermost first.
+     * @return A reference to this tensor's shape; do not retain it past the tensor's lifetime.
+     * Example: matrix.shape()[1] is the column count of a rank-two tensor.
+     */
     constexpr const shape_type& shape() const
     {
         return shape_;
     }
 
+    /**
+     * @brief Borrows the contiguous logical sequence in row-major order.
+     * @return A const vector reference, valid while this tensor's storage is unchanged.
+     * Useful for passing flattened data to application containers; copy it to retain
+     * ownership independently. std::vector<bool> retains its usual packed representation.
+     */
     constexpr const std::vector<T>& data() const
     {
         return values_;
     }
 
+    /**
+     * @brief Reads one element using checked multidimensional coordinates.
+     * @tparam Indices Integral argument types; exactly Rank arguments are required.
+     * @param indices Zero-based coordinates, outermost dimension first.
+     * @return The element by value, not a mutable reference.
+     * @throws Error For a negative coordinate or a coordinate outside its dimension.
+     * @throws std::out_of_range If manually supplied storage is shorter than the computed offset.
+     */
     template <typename... Indices>
         requires(sizeof...(Indices) == Rank &&
                  (std::is_integral_v<std::remove_cvref_t<Indices>> && ...))
@@ -98,6 +134,7 @@ class Tensor
     }
 
    private:
+    /** @internal @brief Rejects negative coordinates before unsigned offset arithmetic. */
     template <typename Index>
     static constexpr std::size_t checked_index(Index index)
     {

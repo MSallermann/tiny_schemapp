@@ -31,6 +31,11 @@
 
 namespace tiny_schema
 {
+/**
+ * @brief Library error for invalid declarations, values, conversions, and I/O.
+ * Construct with a message, or catch as std::exception. Errors may nest the
+ * original exception; format_error() includes the complete available cause chain.
+ */
 class Error : public std::runtime_error
 {
    public:
@@ -68,6 +73,18 @@ inline void append_formatted_error(std::string& output, const std::exception& er
 }
 }  // namespace detail
 
+/**
+ * @brief Formats an exception and its nested causes into readable multiline text.
+ * @param error Any standard exception, commonly a caught tiny_schema::Error.
+ * @return An owning string beginning with error.what(), followed by indented causes.
+ * A nested non-standard exception is identified without inspecting its value.
+ * @code
+ * try { load_configuration(); }
+ * catch (const std::exception& error) {
+ *     std::cerr << tiny_schema::format_error(error) << '\n';
+ * }
+ * @endcode
+ */
 inline std::string format_error(const std::exception& error)
 {
     std::string output;
@@ -91,31 +108,35 @@ inline std::string format_error(const std::exception& error)
 //
 // Nested tables, arrays of tables, and string-keyed maps are built from the same primitives.
 
-// tagged structs for 'kind -> types'
+/// @brief Floating-point schema kind, stored as double.
 struct FloatKind
 {
     using value_t = double;
     static constexpr std::string_view name = "Float";
 };
 
+/// @brief Integer schema kind, stored as signed 64-bit values without floating coercion.
 struct IntKind
 {
     using value_t = std::int64_t;
     static constexpr std::string_view name = "Int";
 };
 
+/// @brief Boolean schema kind, distinct from integers.
 struct BoolKind
 {
     using value_t = bool;
     static constexpr std::string_view name = "Bool";
 };
 
+/// @brief String schema kind, stored as an owning std::string.
 struct StringKind
 {
     using value_t = std::string;
     static constexpr std::string_view name = "String";
 };
 
+/// @brief One of the four scalar-kind tags used by Field::Single and Type::single.
 using SingleParameterKind = std::variant<FloatKind, IntKind, BoolKind, StringKind>;
 
 namespace detail
@@ -156,11 +177,13 @@ using KindOf_t = typename KindOf<std::decay_t<T>>::type;
 
 struct Type;
 
+/// @brief Schema descriptor for one scalar kind; obtained from Type::single().
 struct SingleType
 {
     SingleParameterKind kind;
 };
 
+/// @brief Recursive array descriptor: element type, optional exact length, and row-width rule.
 struct ArrayType
 {
     std::shared_ptr<Type> element_type;
@@ -168,7 +191,11 @@ struct ArrayType
     bool rectangular = false;
 };
 
-/** @brief An exact or dynamic tensor dimension. */
+/**
+ * @brief An exact or dynamic tensor dimension used by Field::tensor/Tensor.
+ * Numeric extents require exactly that length, including zero; Extent::Dynamic
+ * allows any length. Rectangularity is still required across sibling rows.
+ */
 struct Extent
 {
     struct DynamicTag
@@ -179,7 +206,9 @@ struct Extent
 
     std::optional<std::size_t> size;
 
+    /** @brief Creates an exact dimension. @param extent Required length, including zero. */
     constexpr Extent(std::size_t extent) : size(extent) {}
+    /** @brief Creates an unconstrained dimension; pass Extent::Dynamic. */
     constexpr Extent(DynamicTag) : size(std::nullopt) {}
 };
 
@@ -191,44 +220,79 @@ struct Extent
 // whenever we need a `Schema` within a `Type`
 struct Schema;
 
+/// @brief Table descriptor mapping discriminator strings to shared alternative schemas.
 struct TaggedTableType
 {
     std::string discriminator;
     std::unordered_map<std::string, std::shared_ptr<Schema>> alternatives;
 };
 
+/// @brief Table descriptor retaining a shared nested Schema.
 struct TableType
 {
     std::shared_ptr<Schema> schema;
 };
 
+/**
+ * @brief Recursive schema type: scalar, array, table, or tagged table.
+ * Build with single(), array(), table(), or tagged(); there is no default type.
+ * Copies share nested element/schema pointers. Use Field for names and constraints.
+ */
 struct Type
 {
-    // Type is the recursive schema-side type representation. It deliberately has no
-    // public default constructor: every instance must describe a scalar, array, or table.
+    /**
+     * @brief Tests which descriptor is active without converting it.
+     * @tparam T SingleType, ArrayType, TableType, or TaggedTableType.
+     * @return True when T is the active descriptor; useful before get<T>().
+     */
     template <typename T>
     bool holds() const
     {
         return std::holds_alternative<T>(value_);
     }
 
+    /**
+     * @brief Borrows the active descriptor for schema introspection.
+     * @tparam T Descriptor type: SingleType, ArrayType, TableType, or TaggedTableType.
+     * @return A reference tied to this Type's lifetime and current storage.
+     * @throws std::bad_variant_access If this Type does not hold T.
+     */
     template <typename T>
     const T& get() const
     {
         return std::get<T>(value_);
     }
 
+    /**
+     * @brief Dispatches a visitor to the active schema descriptor.
+     * @tparam Visitor Callable handling const references to all four descriptor types.
+     * @param visitor Invoked once; all alternatives must produce the same return type.
+     * @return The visitor's result, preserving its value/reference category.
+     * Visitor exceptions propagate. A returned reference may borrow this Type's storage.
+     */
     template <typename Visitor>
     decltype(auto) visit(Visitor&& visitor) const
     {
         return std::visit(std::forward<Visitor>(visitor), value_);
     }
 
+    /**
+     * @brief Creates a scalar type description.
+     * @param kind FloatKind{}, IntKind{}, BoolKind{}, or StringKind{}.
+     * @return A Type holding SingleType; no field name or scalar constraints are added.
+     */
     static Type single(SingleParameterKind kind)
     {
         return Type{SingleType{kind}};
     }
 
+    /**
+     * @brief Creates an array type around an existing element type.
+     * @param element Type required for each entry, copied/moved into shared storage.
+     * @param exact_elements Exact outer length, or std::nullopt for unconstrained length.
+     * @param rectangular Require equal lengths when immediate elements are arrays.
+     * @return A Type holding ArrayType. Compose calls for nested arrays.
+     */
     static Type array(Type element, std::optional<std::size_t> exact_elements = std::nullopt,
                       bool rectangular = false)
     {
@@ -236,11 +300,24 @@ struct Type
             ArrayType{std::make_shared<Type>(std::move(element)), exact_elements, rectangular}};
     }
 
+    /**
+     * @brief Creates a table type from a schema copy.
+     * @param schema Contract for the table; top-level fields/callbacks are copied.
+     * @return A Type owning the copy through shared storage. Deeper schema pointers
+     *         remain shared. Schema consistency is checked when the type is used.
+     */
     static Type table(const Schema& schema)
     {
         return Type{TableType{std::make_shared<Schema>(schema)}};
     }
 
+    /**
+     * @brief Creates a table type sharing an existing schema object.
+     * @param schema Non-null schema pointer; changes through other owners are visible here.
+     * @return A Type retaining shared ownership of schema.
+     * @throws Error If schema is null.
+     * Use the const Schema& overload to copy the immediate schema instead.
+     */
     static Type table(std::shared_ptr<Schema> schema)
     {
         if (!schema)
@@ -248,7 +325,16 @@ struct Type
         return Type{TableType{std::move(schema)}};
     }
 
-    // Build a table type whose schema is selected by a string discriminator in the table.
+    /**
+     * @brief Builds a tagged descriptor from already-prepared alternative schemas.
+     * @param discriminator Nonempty string key used to select the alternative.
+     * @param alternatives Nonempty tag-to-schema map; pointers must be non-null.
+     *                     Each schema must already describe its discriminator entry.
+     * @return A Type retaining the supplied schemas through shared ownership.
+     * @throws Error If discriminator or alternatives is empty.
+     * This low-level factory does not insert discriminator fields. Prefer
+     * Schema::Tagged or Field::Tagged to assemble payload-only alternatives.
+     */
     static Type tagged(std::string discriminator,
                        std::unordered_map<std::string, std::shared_ptr<Schema>> alternatives)
     {
@@ -273,39 +359,60 @@ struct Type
 // to Value
 struct Value;
 
-// These are the containers
+/// @brief Owning scalar storage; integers, floating-point, boolean, and string remain distinct.
 using Scalar = std::variant<double, std::int64_t, bool, std::string>;
+/// @brief Owning sequence of values, used for raw arrays and nested arrays.
 using ArrayValue = std::vector<Value>;
+/// @brief Owning unordered mapping of literal string keys to raw values.
 using TableValue = std::unordered_map<std::string, Value>;
 
 // Since `Value` is an incomplete type at this point, we use pointers
 using ArrayValuePtr = std::shared_ptr<ArrayValue>;
 using TableValuePtr = std::shared_ptr<TableValue>;
 
+/**
+ * @brief Owning format-independent scalar, array, or table without an attached schema.
+ * Copies duplicate nested storage; changing a copied Value does not change the source.
+ * Use to_value()/make_table_value()/make_array() for construction and ValueView for
+ * checked application conversion. holds<T>() and get<T>() expose raw storage categories.
+ */
 struct Value
 {
-    // Raw values are parser output and do not carry schema information. Arrays and tables are
-    // pointer-backed only to make the recursive variant possible; callers interact with their
-    // value types through holds<T>() and get<T>().
+    /** @brief Creates a scalar Value holding the default double value, 0.0. */
     Value() = default;
-    // The pointers are an implementation detail. Copying a Value must not make two values share
-    // a mutable nested array or table.
+    /** @brief Deep-copies raw storage. @param other Source value, unchanged by the copy. */
     Value(const Value& other) : value_(clone_storage(other)) {}
+    /// @brief Transfers storage; reassign a moved-from Value before inspecting its contents.
     Value(Value&&) noexcept = default;
+    /**
+     * @brief Replaces this value with an independent copy of another value tree.
+     * @param other Source to copy; self-assignment is allowed.
+     * @return This Value. References/views into replaced storage must no longer be used.
+     */
     Value& operator=(const Value& other)
     {
         if (this != &other)
             value_ = clone_storage(other);
         return *this;
     }
+    /// @brief Transfers storage; invalidates views into the destination's replaced storage.
     Value& operator=(Value&&) noexcept = default;
 
+    /** @brief Takes scalar storage by value. @param single Scalar to copy/move into this Value. */
     Value(Scalar single) : value_(std::move(single)) {}
 
+    /** @brief Takes ownership of an array. @param array Elements copied/moved into this Value. */
     Value(ArrayValue array) : value_(std::make_shared<ArrayValue>(std::move(array))) {}
 
+    /** @brief Takes ownership of a table. @param table Entries copied/moved into this Value. */
     Value(TableValue table) : value_(std::make_shared<TableValue>(std::move(table))) {}
 
+    /**
+     * @brief Tests the stored value category without converting its contents.
+     * @tparam T Scalar, ArrayValue, or TableValue; use Scalar for all primitive values.
+     * @return True if the requested category is active. Inspect a Scalar separately
+     *         to distinguish int64_t from double, bool, or std::string.
+     */
     template <typename T>
     bool holds() const
     {
@@ -325,6 +432,13 @@ struct Value
         }
     }
 
+    /**
+     * @brief Borrows raw storage in the requested category.
+     * @tparam T Scalar, ArrayValue, or TableValue; no application conversion is performed.
+     * @return A const reference valid while this Value's storage remains unchanged.
+     * @throws std::bad_variant_access On a category mismatch; use ValueView::as<T>()
+     *                                for application conversion with path-aware Error messages.
+     */
     template <typename T>
     const T& get() const
     {
@@ -344,6 +458,13 @@ struct Value
         }
     }
 
+    /**
+     * @brief Borrows mutable raw storage without applying schema checks.
+     * @tparam T Scalar, ArrayValue, or TableValue.
+     * @return A mutable reference; changes can invalidate views/iterators into this tree.
+     * @throws std::bad_variant_access If the stored category is not T.
+     * Copies of this Value have independent storage and are not changed by the mutation.
+     */
     template <typename T>
     T& get()
     {
@@ -361,6 +482,15 @@ struct Value
         }
     }
 
+    /**
+     * @brief Visits the underlying storage alternatives for low-level integrations.
+     * @tparam Visitor Callable handling const Scalar&, const ArrayValuePtr&, and
+     *                 const TableValuePtr& with the same result type.
+     * @param visitor Called once with the active storage alternative.
+     * @return The visitor's result, preserving references; visitor exceptions propagate.
+     * Container alternatives are shared_ptr wrappers here. Prefer get<ArrayValue>()
+     * or get<TableValue>() when a caller does not need to handle storage wrappers.
+     */
     template <typename Visitor>
     decltype(auto) visit(Visitor&& visitor) const
     {
@@ -370,6 +500,7 @@ struct Value
    private:
     using storage_t = std::variant<Scalar, ArrayValuePtr, TableValuePtr>;
 
+    /** @internal @brief Recursively copies pointees so Value copies never alias mutable trees. */
     static storage_t clone_storage(const Value& source);
 
     storage_t value_;

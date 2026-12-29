@@ -19,6 +19,8 @@ struct Config;
 
 /**
  * @brief Default conversion customization point, declared early for value builders.
+ * @tparam T Application type whose schema-value representation is being defined.
+ * @tparam Enable Optional specialization selector; normally left as void.
  *
  * Specialize with const read(ValueView) -> T and write(const T&) -> Value.
  * The contract and local callback adapter are documented in value_converters.hpp;
@@ -29,10 +31,18 @@ struct converter;
 
 /**
  * @brief Serializes through converter<T>, returning an owned schema Value.
+ * @tparam T Source type, inferred from value.
+ * @param value Source object, borrowed during conversion.
+ * @return An independent scalar, array, or table as defined by converter<T>::write().
  *
  * Table and array builders use this same customization point recursively.
  * Conversion does not itself infer a schema; validation depends on the converter
  * (for example, a domain to_config() may validate). Exceptions propagate.
+ * @code
+ * auto values = to_value(std::vector<double>{1.0, 2.0});
+ * auto text = to_value("output.dat"); // Copies the string into owned storage.
+ * @endcode
+ * @see make_converter, to_value(const T&, const Converter&)
  */
 template <typename T>
 Value to_value(const T& value)
@@ -127,7 +137,22 @@ Value tensor_to_nested_values(const std::array<std::size_t, Rank>& shape,
 }
 }  // namespace detail
 
-// Read scalars through logical indices without assuming a storage layout.
+/**
+ * @brief Builds nested array values by reading logical tensor coordinates.
+ * @tparam Rank Positive number of dimensions, inferred from shape.
+ * @tparam Getter Callable type, inferred from getter; invoked synchronously, not stored.
+ * @param shape Length along each dimension, outermost first.
+ * @param getter Callable accepting const std::array<std::size_t, Rank>& and returning
+ *               an element supported by to_value(). Called once per coordinate,
+ *               with the last dimension varying fastest; never called for empty tensors.
+ * @return Owning nested array Value independent of the source's physical layout.
+ * @throws Error If the shape's element count overflows size_t. Getter/converter
+ *               exceptions propagate unchanged.
+ * @code
+ * auto matrix = make_tensor(std::array<std::size_t, 2>{2, 3},
+ *     [](const auto& ij) { return double(10 * ij[0] + ij[1]); });
+ * @endcode
+ */
 template <std::size_t Rank, typename Getter>
     requires std::invocable<Getter&, const std::array<std::size_t, Rank>&>
 Value make_tensor(const std::array<std::size_t, Rank>& shape, Getter&& getter)
@@ -137,7 +162,25 @@ Value make_tensor(const std::array<std::size_t, Rank>& shape, Getter&& getter)
         shape, [&](const auto& indices) { return to_value(std::invoke(getter, indices)); });
 }
 
-// Strides are nonnegative element offsets, not byte offsets. Zero strides allow broadcasting.
+/**
+ * @brief Copies a strided tensor buffer into owned nested arrays.
+ * @tparam T Buffer element type, inferred from buffer; converted through to_value().
+ * @tparam Extent Span extent, inferred from buffer.
+ * @tparam Rank Positive dimension count, inferred from shape and strides.
+ * @param buffer Borrowed backing storage, needed only during this call.
+ * @param shape Outer-to-inner dimension lengths.
+ * @param strides Nonnegative offsets in elements, not bytes, for advancing each
+ *                coordinate. Zero strides repeat a value along that dimension.
+ * @return An owning array Value with the requested logical shape.
+ * @throws Error For shape/offset overflow or any reachable offset beyond buffer.
+ * Extra buffer elements are ignored. Empty tensors never access the buffer.
+ * Converter exceptions propagate; schemas are not inferred or applied here.
+ * @code
+ * double columns[] = {1, 4, 2, 5, 3, 6};
+ * auto matrix = make_tensor(std::span{columns},
+ *     std::array<std::size_t, 2>{2, 3}, std::array<std::size_t, 2>{1, 2});
+ * @endcode
+ */
 template <typename T, std::size_t Extent, std::size_t Rank>
 Value make_tensor(std::span<T, Extent> buffer, const std::array<std::size_t, Rank>& shape,
                   const std::array<std::size_t, Rank>& strides)
@@ -166,18 +209,37 @@ Value make_tensor(std::span<T, Extent> buffer, const std::array<std::size_t, Ran
         shape, effective_strides, [&](std::size_t offset) { return to_value(buffer[offset]); });
 }
 
-// Without explicit strides, interpret the buffer in contiguous row-major order.
+/**
+ * @brief Copies a contiguous row-major tensor buffer into nested arrays.
+ * @tparam T Buffer element type, inferred from buffer.
+ * @tparam Extent Span extent, inferred from buffer.
+ * @tparam Rank Positive number of dimensions, inferred from shape.
+ * @param buffer Backing storage with at least the product of shape's extents.
+ * @param shape Outer-to-inner lengths; the last dimension varies fastest.
+ * @return An independent array Value. Trailing buffer elements are ignored.
+ * @throws Error For shape overflow or insufficient storage. Conversion errors propagate.
+ * For column-major, sliced, or broadcast input, supply explicit element strides.
+ */
 template <typename T, std::size_t Extent, std::size_t Rank>
 Value make_tensor(std::span<T, Extent> buffer, const std::array<std::size_t, Rank>& shape)
 {
     return make_tensor(buffer, shape, detail::tensor_row_major_strides(shape));
 }
 
+/** @brief One named C++ value converted eagerly for make_table()/make_table_value(). */
 struct TableEntry
 {
     std::string key;
     Value value;
 
+    /**
+     * @brief Stores a key and serializes its value using the default converter.
+     * @tparam T Source type, inferred from value.
+     * @param key Literal table key, copied/moved into this entry.
+     * @param value Source value converted immediately with to_value().
+     * To use a local converter, pass to_value(object, conversion) as value.
+     * Conversion exceptions propagate; no field schema is applied here.
+     */
     template <typename T>
     TableEntry(std::string key, T&& value)
         : key(std::move(key)), value(to_value(std::forward<T>(value)))
@@ -185,6 +247,16 @@ struct TableEntry
     }
 };
 
+/**
+ * @brief Builds an owning table from named C++ values.
+ * @param entries Key/value pairs; TableEntry converts each value through to_value().
+ * @return An unordered TableValue with independent value storage. The first entry
+ *         wins when a key is repeated; no duplicate-name error is raised here.
+ * No schema is applied. Pass the result to Config for normalization and validation.
+ * @code
+ * auto raw = make_table({{"steps", 10}, {"weights", std::vector<double>{0.2, 0.8}}});
+ * @endcode
+ */
 inline TableValue make_table(std::initializer_list<TableEntry> entries)
 {
     TableValue result;
@@ -193,11 +265,30 @@ inline TableValue make_table(std::initializer_list<TableEntry> entries)
     return result;
 }
 
+/**
+ * @brief Builds a table and wraps it as an owning Value.
+ * @param entries Named values with make_table()'s conversion and duplicate-key rules.
+ * @return A table Value, suitable for nested values, defaults, or converter writers.
+ * Use make_table_value({}) for an empty table default; no schema is applied here.
+ */
 inline Value make_table_value(std::initializer_list<TableEntry> entries)
 {
     return Value{make_table(entries)};
 }
 
+/**
+ * @brief Builds an owning array from indexed application storage.
+ * @tparam Getter Callable type, inferred from getter; it is not retained.
+ * @param size Number of output elements; zero produces an empty array.
+ * @param getter Called once for each index [0, size), in increasing order.
+ *               Its result is serialized with to_value().
+ * @return An owning array Value, without applying a schema.
+ * Getter and conversion exceptions propagate unchanged. Use this builder for
+ * custom containers that expose indexed access without a container converter.
+ * @code
+ * auto squares = make_array(3, [](std::size_t i) { return int(i * i); });
+ * @endcode
+ */
 template <typename Getter>
     requires std::invocable<Getter&, std::size_t>
 Value make_array(std::size_t size, Getter&& getter)

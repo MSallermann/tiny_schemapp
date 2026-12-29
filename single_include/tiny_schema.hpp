@@ -55,6 +55,11 @@
 
 namespace tiny_schema
 {
+/**
+ * @brief Library error for invalid declarations, values, conversions, and I/O.
+ * Construct with a message, or catch as std::exception. Errors may nest the
+ * original exception; format_error() includes the complete available cause chain.
+ */
 class Error : public std::runtime_error
 {
    public:
@@ -92,6 +97,18 @@ inline void append_formatted_error(std::string& output, const std::exception& er
 }
 }  // namespace detail
 
+/**
+ * @brief Formats an exception and its nested causes into readable multiline text.
+ * @param error Any standard exception, commonly a caught tiny_schema::Error.
+ * @return An owning string beginning with error.what(), followed by indented causes.
+ * A nested non-standard exception is identified without inspecting its value.
+ * @code
+ * try { load_configuration(); }
+ * catch (const std::exception& error) {
+ *     std::cerr << tiny_schema::format_error(error) << '\n';
+ * }
+ * @endcode
+ */
 inline std::string format_error(const std::exception& error)
 {
     std::string output;
@@ -115,31 +132,35 @@ inline std::string format_error(const std::exception& error)
 //
 // Nested tables, arrays of tables, and string-keyed maps are built from the same primitives.
 
-// tagged structs for 'kind -> types'
+/// @brief Floating-point schema kind, stored as double.
 struct FloatKind
 {
     using value_t = double;
     static constexpr std::string_view name = "Float";
 };
 
+/// @brief Integer schema kind, stored as signed 64-bit values without floating coercion.
 struct IntKind
 {
     using value_t = std::int64_t;
     static constexpr std::string_view name = "Int";
 };
 
+/// @brief Boolean schema kind, distinct from integers.
 struct BoolKind
 {
     using value_t = bool;
     static constexpr std::string_view name = "Bool";
 };
 
+/// @brief String schema kind, stored as an owning std::string.
 struct StringKind
 {
     using value_t = std::string;
     static constexpr std::string_view name = "String";
 };
 
+/// @brief One of the four scalar-kind tags used by Field::Single and Type::single.
 using SingleParameterKind = std::variant<FloatKind, IntKind, BoolKind, StringKind>;
 
 namespace detail
@@ -180,11 +201,13 @@ using KindOf_t = typename KindOf<std::decay_t<T>>::type;
 
 struct Type;
 
+/// @brief Schema descriptor for one scalar kind; obtained from Type::single().
 struct SingleType
 {
     SingleParameterKind kind;
 };
 
+/// @brief Recursive array descriptor: element type, optional exact length, and row-width rule.
 struct ArrayType
 {
     std::shared_ptr<Type> element_type;
@@ -192,7 +215,11 @@ struct ArrayType
     bool rectangular = false;
 };
 
-/** @brief An exact or dynamic tensor dimension. */
+/**
+ * @brief An exact or dynamic tensor dimension used by Field::tensor/Tensor.
+ * Numeric extents require exactly that length, including zero; Extent::Dynamic
+ * allows any length. Rectangularity is still required across sibling rows.
+ */
 struct Extent
 {
     struct DynamicTag
@@ -203,7 +230,9 @@ struct Extent
 
     std::optional<std::size_t> size;
 
+    /** @brief Creates an exact dimension. @param extent Required length, including zero. */
     constexpr Extent(std::size_t extent) : size(extent) {}
+    /** @brief Creates an unconstrained dimension; pass Extent::Dynamic. */
     constexpr Extent(DynamicTag) : size(std::nullopt) {}
 };
 
@@ -215,44 +244,79 @@ struct Extent
 // whenever we need a `Schema` within a `Type`
 struct Schema;
 
+/// @brief Table descriptor mapping discriminator strings to shared alternative schemas.
 struct TaggedTableType
 {
     std::string discriminator;
     std::unordered_map<std::string, std::shared_ptr<Schema>> alternatives;
 };
 
+/// @brief Table descriptor retaining a shared nested Schema.
 struct TableType
 {
     std::shared_ptr<Schema> schema;
 };
 
+/**
+ * @brief Recursive schema type: scalar, array, table, or tagged table.
+ * Build with single(), array(), table(), or tagged(); there is no default type.
+ * Copies share nested element/schema pointers. Use Field for names and constraints.
+ */
 struct Type
 {
-    // Type is the recursive schema-side type representation. It deliberately has no
-    // public default constructor: every instance must describe a scalar, array, or table.
+    /**
+     * @brief Tests which descriptor is active without converting it.
+     * @tparam T SingleType, ArrayType, TableType, or TaggedTableType.
+     * @return True when T is the active descriptor; useful before get<T>().
+     */
     template <typename T>
     bool holds() const
     {
         return std::holds_alternative<T>(value_);
     }
 
+    /**
+     * @brief Borrows the active descriptor for schema introspection.
+     * @tparam T Descriptor type: SingleType, ArrayType, TableType, or TaggedTableType.
+     * @return A reference tied to this Type's lifetime and current storage.
+     * @throws std::bad_variant_access If this Type does not hold T.
+     */
     template <typename T>
     const T& get() const
     {
         return std::get<T>(value_);
     }
 
+    /**
+     * @brief Dispatches a visitor to the active schema descriptor.
+     * @tparam Visitor Callable handling const references to all four descriptor types.
+     * @param visitor Invoked once; all alternatives must produce the same return type.
+     * @return The visitor's result, preserving its value/reference category.
+     * Visitor exceptions propagate. A returned reference may borrow this Type's storage.
+     */
     template <typename Visitor>
     decltype(auto) visit(Visitor&& visitor) const
     {
         return std::visit(std::forward<Visitor>(visitor), value_);
     }
 
+    /**
+     * @brief Creates a scalar type description.
+     * @param kind FloatKind{}, IntKind{}, BoolKind{}, or StringKind{}.
+     * @return A Type holding SingleType; no field name or scalar constraints are added.
+     */
     static Type single(SingleParameterKind kind)
     {
         return Type{SingleType{kind}};
     }
 
+    /**
+     * @brief Creates an array type around an existing element type.
+     * @param element Type required for each entry, copied/moved into shared storage.
+     * @param exact_elements Exact outer length, or std::nullopt for unconstrained length.
+     * @param rectangular Require equal lengths when immediate elements are arrays.
+     * @return A Type holding ArrayType. Compose calls for nested arrays.
+     */
     static Type array(Type element, std::optional<std::size_t> exact_elements = std::nullopt,
                       bool rectangular = false)
     {
@@ -260,11 +324,24 @@ struct Type
             ArrayType{std::make_shared<Type>(std::move(element)), exact_elements, rectangular}};
     }
 
+    /**
+     * @brief Creates a table type from a schema copy.
+     * @param schema Contract for the table; top-level fields/callbacks are copied.
+     * @return A Type owning the copy through shared storage. Deeper schema pointers
+     *         remain shared. Schema consistency is checked when the type is used.
+     */
     static Type table(const Schema& schema)
     {
         return Type{TableType{std::make_shared<Schema>(schema)}};
     }
 
+    /**
+     * @brief Creates a table type sharing an existing schema object.
+     * @param schema Non-null schema pointer; changes through other owners are visible here.
+     * @return A Type retaining shared ownership of schema.
+     * @throws Error If schema is null.
+     * Use the const Schema& overload to copy the immediate schema instead.
+     */
     static Type table(std::shared_ptr<Schema> schema)
     {
         if (!schema)
@@ -272,7 +349,16 @@ struct Type
         return Type{TableType{std::move(schema)}};
     }
 
-    // Build a table type whose schema is selected by a string discriminator in the table.
+    /**
+     * @brief Builds a tagged descriptor from already-prepared alternative schemas.
+     * @param discriminator Nonempty string key used to select the alternative.
+     * @param alternatives Nonempty tag-to-schema map; pointers must be non-null.
+     *                     Each schema must already describe its discriminator entry.
+     * @return A Type retaining the supplied schemas through shared ownership.
+     * @throws Error If discriminator or alternatives is empty.
+     * This low-level factory does not insert discriminator fields. Prefer
+     * Schema::Tagged or Field::Tagged to assemble payload-only alternatives.
+     */
     static Type tagged(std::string discriminator,
                        std::unordered_map<std::string, std::shared_ptr<Schema>> alternatives)
     {
@@ -297,39 +383,60 @@ struct Type
 // to Value
 struct Value;
 
-// These are the containers
+/// @brief Owning scalar storage; integers, floating-point, boolean, and string remain distinct.
 using Scalar = std::variant<double, std::int64_t, bool, std::string>;
+/// @brief Owning sequence of values, used for raw arrays and nested arrays.
 using ArrayValue = std::vector<Value>;
+/// @brief Owning unordered mapping of literal string keys to raw values.
 using TableValue = std::unordered_map<std::string, Value>;
 
 // Since `Value` is an incomplete type at this point, we use pointers
 using ArrayValuePtr = std::shared_ptr<ArrayValue>;
 using TableValuePtr = std::shared_ptr<TableValue>;
 
+/**
+ * @brief Owning format-independent scalar, array, or table without an attached schema.
+ * Copies duplicate nested storage; changing a copied Value does not change the source.
+ * Use to_value()/make_table_value()/make_array() for construction and ValueView for
+ * checked application conversion. holds<T>() and get<T>() expose raw storage categories.
+ */
 struct Value
 {
-    // Raw values are parser output and do not carry schema information. Arrays and tables are
-    // pointer-backed only to make the recursive variant possible; callers interact with their
-    // value types through holds<T>() and get<T>().
+    /** @brief Creates a scalar Value holding the default double value, 0.0. */
     Value() = default;
-    // The pointers are an implementation detail. Copying a Value must not make two values share
-    // a mutable nested array or table.
+    /** @brief Deep-copies raw storage. @param other Source value, unchanged by the copy. */
     Value(const Value& other) : value_(clone_storage(other)) {}
+    /// @brief Transfers storage; reassign a moved-from Value before inspecting its contents.
     Value(Value&&) noexcept = default;
+    /**
+     * @brief Replaces this value with an independent copy of another value tree.
+     * @param other Source to copy; self-assignment is allowed.
+     * @return This Value. References/views into replaced storage must no longer be used.
+     */
     Value& operator=(const Value& other)
     {
         if (this != &other)
             value_ = clone_storage(other);
         return *this;
     }
+    /// @brief Transfers storage; invalidates views into the destination's replaced storage.
     Value& operator=(Value&&) noexcept = default;
 
+    /** @brief Takes scalar storage by value. @param single Scalar to copy/move into this Value. */
     Value(Scalar single) : value_(std::move(single)) {}
 
+    /** @brief Takes ownership of an array. @param array Elements copied/moved into this Value. */
     Value(ArrayValue array) : value_(std::make_shared<ArrayValue>(std::move(array))) {}
 
+    /** @brief Takes ownership of a table. @param table Entries copied/moved into this Value. */
     Value(TableValue table) : value_(std::make_shared<TableValue>(std::move(table))) {}
 
+    /**
+     * @brief Tests the stored value category without converting its contents.
+     * @tparam T Scalar, ArrayValue, or TableValue; use Scalar for all primitive values.
+     * @return True if the requested category is active. Inspect a Scalar separately
+     *         to distinguish int64_t from double, bool, or std::string.
+     */
     template <typename T>
     bool holds() const
     {
@@ -349,6 +456,13 @@ struct Value
         }
     }
 
+    /**
+     * @brief Borrows raw storage in the requested category.
+     * @tparam T Scalar, ArrayValue, or TableValue; no application conversion is performed.
+     * @return A const reference valid while this Value's storage remains unchanged.
+     * @throws std::bad_variant_access On a category mismatch; use ValueView::as<T>()
+     *                                for application conversion with path-aware Error messages.
+     */
     template <typename T>
     const T& get() const
     {
@@ -368,6 +482,13 @@ struct Value
         }
     }
 
+    /**
+     * @brief Borrows mutable raw storage without applying schema checks.
+     * @tparam T Scalar, ArrayValue, or TableValue.
+     * @return A mutable reference; changes can invalidate views/iterators into this tree.
+     * @throws std::bad_variant_access If the stored category is not T.
+     * Copies of this Value have independent storage and are not changed by the mutation.
+     */
     template <typename T>
     T& get()
     {
@@ -385,6 +506,15 @@ struct Value
         }
     }
 
+    /**
+     * @brief Visits the underlying storage alternatives for low-level integrations.
+     * @tparam Visitor Callable handling const Scalar&, const ArrayValuePtr&, and
+     *                 const TableValuePtr& with the same result type.
+     * @param visitor Called once with the active storage alternative.
+     * @return The visitor's result, preserving references; visitor exceptions propagate.
+     * Container alternatives are shared_ptr wrappers here. Prefer get<ArrayValue>()
+     * or get<TableValue>() when a caller does not need to handle storage wrappers.
+     */
     template <typename Visitor>
     decltype(auto) visit(Visitor&& visitor) const
     {
@@ -394,6 +524,7 @@ struct Value
    private:
     using storage_t = std::variant<Scalar, ArrayValuePtr, TableValuePtr>;
 
+    /** @internal @brief Recursively copies pointees so Value copies never alias mutable trees. */
     static storage_t clone_storage(const Value& source);
 
     storage_t value_;
@@ -547,11 +678,12 @@ constexpr bool is_numeric_kind(const SingleParameterKind& kind)
 
 namespace tiny_schema
 {
-// Explicit name argument for a field that describes an array element or map entry.
+/** @brief Tag for an element specification that has no table key of its own. */
 struct NoNameTag
 {
 };
 
+/** @brief Pass to a scalar field factory for use inside Field::Array or Field::Map. */
 inline constexpr NoNameTag no_name{};
 
 /**
@@ -560,6 +692,9 @@ inline constexpr NoNameTag no_name{};
  * Float, Int, Bool, and String declare scalars; Table declares fixed nested keys;
  * Map declares arbitrary string keys with a shared value type; Array (or array())
  * declares repeated values. Fields without defaults are required unless optional.
+ * Fluent modifiers mutate this Field and return Field& for chaining. Factories
+ * return a new Field by value. Most declaration consistency checks occur when
+ * Schema::validate(), Config construction, or a binding's field() uses the result.
  */
 struct Field
 {
@@ -579,113 +714,267 @@ struct Field
     std::optional<int> m_max_elements = std::nullopt;
     std::optional<std::vector<Scalar>> m_allowed_values = std::nullopt;
 
+    /**
+     * @brief Declares a named entry using a reusable type description.
+     * @param name Literal table key; must be nonempty and unique in its schema.
+     * @param type Scalar, array, table, or tagged representation of the value.
+     * Prefer Float/Int/Bool/String or the container factories for common declarations.
+     */
     Field(std::string name, Type type) : m_name(std::move(name)), m_type(std::move(type)) {}
 
+    /**
+     * @brief Declares an unnamed array-element or map-entry specification.
+     * @param type Scalar or nested scalar-array type to constrain.
+     * Pass no_name as the first argument. Unnamed fields cannot be direct schema
+     * entries, optional, or defaulted; use them in the Field overload of Array/Map.
+     */
     Field(NoNameTag, Type type) : m_type(std::move(type)), m_unnamed(true) {}
 
+    /**
+     * @brief Declares a nested table with its own fields, defaults, and validators.
+     * @param name Key of the containing table entry.
+     * @param schema Child schema, copied into the type description.
+     * @return A required table field. To allow a missing table and apply its child
+     *         defaults, use .default_value(make_table_value({})).
+     * Nested schema pointers retain shared ownership when schema is copied.
+     */
     static Field Table(const std::string& name, const Schema& schema)
     {
         return Field{name, Type::table(schema)};
     }
 
+    /**
+     * @brief Declares a table whose arbitrary string keys share one value type.
+     * @param name Key of the map in its containing table.
+     * @param value_type Representation checked for every map value.
+     * @return A required map field; an empty map is valid unless another rule rejects it.
+     * For per-value scalar constraints use the unnamed-Field overload instead.
+     * Example: Field::Map("counts", Type::single(IntKind{})).
+     */
     static Field Map(const std::string& name, const Type& value_type)
     {
         return Field{name, Type::table(detail::make_open_table_schema(value_type))};
     }
 
+    /**
+     * @brief Declares arbitrary string keys with the same constrained scalar/array value.
+     * @param name Key of the map in its containing table.
+     * @param entry_field Unnamed scalar or scalar-array field created with no_name.
+     *                    Its bounds, allowed values, and array lengths apply to each entry.
+     * @return A required map field owning a copy of the entry specification.
+     * @throws Error If entry_field is named, optional, defaulted, or table-valued.
+     * Example: Field::Map("weights", Field::Float(no_name).min(0.0)).
+     */
     static Field Map(const std::string& name, const Field& entry_field);
 
+    /**
+     * @brief Declares arbitrary string keys whose values are tables with a shared schema.
+     * @param name Key of the map in its containing table.
+     * @param schema Schema applied independently to each entry's table.
+     * @return A required map field. Keys are application-selected names, not schema fields.
+     * Example: Field::Map("presets", preset_binding.schema()).
+     */
     static Field Map(const std::string& name, const Schema& schema)
     {
         return Field{name, Type::table(detail::make_open_table_schema(Type::table(schema)))};
     }
 
+    /**
+     * @brief Declares an ordered array with a reusable element type.
+     * @param name Key of the array in its containing table.
+     * @param parameter_type Type required for each element, including nested containers.
+     * @return A required array field with no fixed length. Add min_elements()/max_elements()
+     *         to constrain the outer length, or default_empty() to default it to [].
+     */
     static Field Array(const std::string& name, const Type& parameter_type)
     {
         return Field{name, Type::array(parameter_type)};
     }
 
+    /**
+     * @brief Declares an array of constrained scalar or scalar-array elements.
+     * @param name Key of the outer array.
+     * @param element_field Unnamed field made with no_name; its constraints apply
+     *                      independently to each element, including inner array lengths.
+     * @return A required array field owning a copy of the element specification.
+     * @throws Error If element_field is named, optional, defaulted, or table-valued.
+     * Example: Field::Array("levels", Field::Int(no_name).min(0)).
+     */
     static Field Array(const std::string& name, const Field& element_field);
 
+    /**
+     * @brief Declares an ordered array of tables with a shared schema.
+     * @param name Key of the array in its containing table.
+     * @param schema Schema applied to every element's fields, defaults, and validators.
+     * @return A required array field; equivalent to Field::Table(name, schema).array().
+     */
     static Field Array(const std::string& name, const Schema& schema)
     {
         return Field{name, Type::array(Type::table(schema))};
     }
 
+    /**
+     * @brief Declares a scalar using an explicit kind tag.
+     * @param name Literal table key.
+     * @param kind FloatKind{}, IntKind{}, BoolKind{}, or StringKind{}.
+     * @return A required scalar field. The named scalar factories are convenient shortcuts.
+     */
     static Field Single(const std::string& name, const SingleParameterKind& kind)
     {
         return Field{name, Type::single(kind)};
     }
 
+    /**
+     * @brief Creates a scalar element specification rather than a named table field.
+     * @param kind Scalar kind to require for each array element or map value.
+     * @return An unnamed field to constrain and pass to Array/Map. Pass no_name first.
+     */
     static Field Single(NoNameTag, const SingleParameterKind& kind)
     {
         return Field{no_name, Type::single(kind)};
     }
 
+    /**
+     * @brief Declares a double-precision floating-point scalar.
+     * @param name Literal table key.
+     * @return A required field. Validation requires a finite floating value, not an integer.
+     * Use floating bounds/defaults, e.g. Float("step").min(0.0).default_value(0.1).
+     */
     inline static auto Float(const std::string& name)
     {
         return Field::Single(name, FloatKind{});
     }
 
+    /**
+     * @brief Creates an unnamed floating-point specification for Array/Map.
+     * @return A field that can carry per-entry constraints, e.g. Float(no_name).min(0.0).
+     * Pass no_name; the result cannot be a direct Schema field.
+     */
     inline static auto Float(NoNameTag)
     {
         return Field::Single(no_name, FloatKind{});
     }
 
+    /**
+     * @brief Declares a signed 64-bit integer scalar.
+     * @param name Literal table key.
+     * @return A required field; floating and boolean values are not accepted as integers.
+     * Example: Int("steps").min(0).default_value(100).
+     */
     inline static auto Int(const std::string& name)
     {
         return Field::Single(name, IntKind{});
     }
 
+    /**
+     * @brief Creates an unnamed integer specification for Array/Map.
+     * @return A field that can carry per-entry constraints, e.g. Int(no_name).min(0).
+     * Pass no_name; the result cannot be a direct Schema field.
+     */
     inline static auto Int(NoNameTag)
     {
         return Field::Single(no_name, IntKind{});
     }
 
+    /**
+     * @brief Declares a boolean scalar without numeric coercion.
+     * @param name Literal table key.
+     * @return A required field; use .default_value(false) to allow omission.
+     */
     inline static auto Bool(const std::string& name)
     {
         return Field::Single(name, BoolKind{});
     }
 
+    /**
+     * @brief Creates an unnamed boolean specification for Array/Map.
+     * @return A boolean element field. Pass no_name as its argument.
+     */
     inline static auto Bool(NoNameTag)
     {
         return Field::Single(no_name, BoolKind{});
     }
 
+    /**
+     * @brief Declares an owning string scalar.
+     * @param name Literal table key.
+     * @return A required field; allowed_values({"a", "b"}) can restrict its contents.
+     */
     inline static auto String(const std::string& name)
     {
         return Field::Single(name, StringKind{});
     }
 
+    /**
+     * @brief Creates an unnamed string specification for Array/Map.
+     * @return A string element field, e.g. String(no_name).allowed_values({"a", "b"}).
+     * Pass no_name; the result cannot be a direct Schema field.
+     */
     inline static auto String(NoNameTag)
     {
         return Field::Single(no_name, StringKind{});
     }
 
+    /**
+     * @brief Allows this key to be absent without inserting a value.
+     * @return This field, for chaining.
+     * An explicit default takes precedence and is still inserted. Otherwise use
+     * Config::contains() before reading; automatic bindings retain the C++ initial
+     * value for missing entries. Present entries are validated normally.
+     */
     Field& optional()
     {
         m_optional = true;
         return *this;
     }
 
+    /**
+     * @brief Stores descriptive metadata for applications inspecting the schema.
+     * @param label Text to store, or std::nullopt to remove the label.
+     * @return This field. The label does not affect validation or error messages.
+     */
     Field& label(std::optional<std::string> label)
     {
         this->m_label = std::move(label);
         return *this;
     }
 
+    /**
+     * @brief Wraps the current type in another array dimension.
+     * @param exact_elements Required length of this dimension, or std::nullopt for any length.
+     * @param rectangular When elements are arrays, require those immediate arrays
+     *                    to have equal lengths. Use tensor() to constrain every level.
+     * @return This field. Repeated calls add dimensions from innermost to outermost.
+     * Scalar bounds/allowed values still apply to scalar leaves. Defaults and existing
+     * length constraints remain on this field, so ensure they match its resulting type.
+     * Example: Float("matrix").array(3).array(2, true) describes two rows of three.
+     */
     Field& array(std::optional<std::size_t> exact_elements = std::nullopt, bool rectangular = false)
     {
         m_type = Type::array(m_type, exact_elements, rectangular);
         return *this;
     }
 
-    /** @brief Convert a scalar field into a rectangular tensor field. */
+    /**
+     * @brief Converts a scalar declaration into rectangular nested arrays.
+     * @param extents Nonempty dimension list, outermost first; each entry is an
+     *                exact length or Extent::Dynamic for an unconstrained length.
+     * @return This field, retaining its scalar kind and leaf constraints.
+     * @throws Error If extents is empty or the field is already an array/table.
+     * Example: Float("positions").tensor({Extent::Dynamic, 3}).min(0.0).
+     * Empty dimensions have no children on which to enforce deeper extents.
+     */
     Field& tensor(std::initializer_list<Extent> extents)
     {
         return tensor(std::vector<Extent>{extents});
     }
 
+    /**
+     * @brief Converts a scalar field into a tensor with runtime-supplied exact dimensions.
+     * @param extents Nonempty lengths in outermost-to-innermost order; zero is allowed.
+     * @return This field. Use the Extent overload to allow dynamic dimensions.
+     * @throws Error If extents is empty or this is not a scalar field.
+     */
     Field& tensor(const std::vector<std::size_t>& extents)
     {
         std::vector<Extent> tensor_extents;
@@ -694,6 +983,13 @@ struct Field
         return tensor(tensor_extents);
     }
 
+    /**
+     * @brief Converts a scalar field into a tensor with exact and/or dynamic dimensions.
+     * @param extents Nonempty outermost-first dimensions, copied during this call.
+     * @return This field; each nested array level requires rectangular children.
+     * @throws Error If extents is empty or this is not a scalar field.
+     * @see tensor(std::initializer_list<Extent>)
+     */
     Field& tensor(const std::vector<Extent>& extents)
     {
         if (extents.empty())
@@ -707,13 +1003,29 @@ struct Field
         return *this;
     }
 
-    /** @brief Describe a rectangular nested scalar array with exact or dynamic extents. */
+    /**
+     * @brief Creates a named rectangular tensor field.
+     * @param name Literal table key.
+     * @param extents Nonempty, outermost-first exact lengths or Extent::Dynamic entries.
+     * @param kind Scalar leaf kind; defaults to FloatKind{}.
+     * @return A required tensor field, equivalent to Single(name, kind).tensor(extents).
+     * @throws Error If extents is empty.
+     * Example: Field::Tensor("indices", {2, 3}, IntKind{}).
+     */
     static Field Tensor(const std::string& name, std::initializer_list<Extent> extents,
                         const SingleParameterKind& kind = FloatKind{})
     {
         return Tensor(name, std::vector<Extent>{extents}, kind);
     }
 
+    /**
+     * @brief Creates a tensor from runtime-supplied exact dimensions.
+     * @param name Literal table key.
+     * @param extents Nonempty outermost-first dimension lengths; zero is allowed.
+     * @param kind Scalar leaf kind, floating-point by default.
+     * @return A required tensor field.
+     * @throws Error If extents is empty.
+     */
     static Field Tensor(const std::string& name, const std::vector<std::size_t>& extents,
                         const SingleParameterKind& kind = FloatKind{})
     {
@@ -723,6 +1035,14 @@ struct Field
         return Tensor(name, tensor_extents, kind);
     }
 
+    /**
+     * @brief Creates a tensor from runtime-supplied exact/dynamic dimensions.
+     * @param name Literal table key.
+     * @param extents Nonempty outermost-first dimension specifications.
+     * @param kind Scalar leaf kind, floating-point by default.
+     * @return A required tensor field; input arrays must satisfy each declared dimension.
+     * @throws Error If extents is empty.
+     */
     static Field Tensor(const std::string& name, const std::vector<Extent>& extents,
                         const SingleParameterKind& kind = FloatKind{})
     {
@@ -733,12 +1053,25 @@ struct Field
 
     /**
      * @brief Describe a table selected by a string discriminator.
+     * @param name Key of the tagged table in its parent.
+     * @param discriminator Nonempty string key within that table used for dispatch.
+     * @param alternatives Nonempty mapping from nonempty tags to payload-only schemas.
+     * @return A required table field using Schema::Tagged(discriminator, alternatives).
+     * @throws Error For empty tags/discriminator, a tagged payload schema, or a payload
+     *               that declares the discriminator itself.
      * @details The supplied schemas describe payload fields. The discriminator field is inserted
      * automatically and constrained to the corresponding alternative name.
      */
     static Field Tagged(const std::string& name, const std::string& discriminator,
                         const std::unordered_map<std::string, Schema>& alternatives);
 
+    /**
+     * @brief Uses an empty array when this field is absent.
+     * @return This field. Exact-length and minimum-length constraints still apply
+     *         to the default and may make the schema invalid.
+     * @throws Error Immediately if this is not an array field.
+     * Example: String("labels").array().default_empty().
+     */
     Field& default_empty()
     {
         if (!m_type.holds<ArrayType>())
@@ -749,17 +1082,36 @@ struct Field
         return *this;
     }
 
+    /**
+     * @brief Sets the scalar inserted when this field's key is absent.
+     * @param value Scalar with exactly the declared kind; copied into the field.
+     * @return This field. A default is used even if optional() is also set.
+     * Schema validation checks its kind and constraints; the setter does not coerce it.
+     */
     Field& default_value(const Scalar& value)
     {
         m_default_value = Value{value};
         return *this;
     }
 
+    /**
+     * @brief Sets an owning string default for an absent field.
+     * @param value Text moved into the declaration; valid only for a string field.
+     * @return This field. The default must satisfy allowed_values(), if present.
+     */
     Field& default_value(std::string value)
     {
         return default_value(Scalar{std::move(value)});
     }
 
+    /**
+     * @brief Sets a numeric or boolean default using the corresponding scalar storage.
+     * @tparam T Arithmetic argument type, inferred from value.
+     * @param value Default; integers use int64_t storage, floats use double, booleans stay bool.
+     * @return This field. Use 1.0 for a Float field and 1 for an Int field; kinds are distinct.
+     * @throws Error If an integral argument is outside the signed 64-bit range.
+     * The schema later checks the default against its kind and constraints.
+     */
     template <typename T>
         requires(std::is_arithmetic_v<T>)
     Field& default_value(T value)
@@ -781,23 +1133,49 @@ struct Field
         }
     }
 
+    /**
+     * @brief Copies a C string as the default for an absent string field.
+     * @param value Non-null, null-terminated text; only needed during this call.
+     * @return This field. Use this overload directly with string literals.
+     */
     Field& default_value(const char* value)
     {
         return default_value(std::string{value});
     }
 
+    /**
+     * @brief Copies an arbitrary value tree to use when the field is absent.
+     * @param default_value Scalar, array, or table matching this field's representation.
+     * @return This field. Nested defaults and table validators run when the value is
+     *         normalized into a Config, including defaults inside an empty table.
+     * Example: Table("output", output_schema).default_value(make_table_value({})).
+     */
     Field& default_value(const Value& default_value)
     {
         m_default_value = default_value;
         return *this;
     }
 
+    /**
+     * @brief Sets or removes a default value tree.
+     * @param default_value Value to move into the declaration, or std::nullopt to clear it.
+     * @return This field. Clearing a default makes the field required unless optional().
+     */
     Field& default_value(std::optional<Value> default_value)
     {
         m_default_value = std::move(default_value);
         return *this;
     }
 
+    /**
+     * @brief Sets an inclusive lower bound on every numeric scalar leaf.
+     * @param min Bound of the same scalar kind, or std::nullopt to remove the bound.
+     * @return This field; replaces any previous min()/greater_than() bound.
+     * Applies through scalar arrays, not across tables. Use min(0.0) for Float and
+     * min(0) for Int. Comparisons are exact, without a tolerance.
+     * @throws Error Immediately for a nonempty bound on a table-valued field.
+     * Schema validation also rejects nonnumeric fields and mismatched bound kinds.
+     */
     Field& min(std::optional<Scalar> min)
     {
         if (min.has_value() && !detail::scalar_leaf_kind(m_type))
@@ -807,6 +1185,14 @@ struct Field
         return *this;
     }
 
+    /**
+     * @brief Sets an inclusive upper bound on every numeric scalar leaf.
+     * @param max Bound of the same scalar kind, or std::nullopt to remove the bound.
+     * @return This field; replaces any previous max()/less_than() bound.
+     * Applies recursively through scalar arrays; use max(1.0) for floating leaves.
+     * @throws Error Immediately for a nonempty bound on a table-valued field.
+     * Schema validation also rejects nonnumeric fields and mismatched bound kinds.
+     */
     Field& max(std::optional<Scalar> max)
     {
         if (max.has_value() && !detail::scalar_leaf_kind(m_type))
@@ -816,6 +1202,12 @@ struct Field
         return *this;
     }
 
+    /**
+     * @brief Sets an exclusive lower bound on numeric scalar leaves.
+     * @param bound Same-kind scalar that every leaf must exceed, or std::nullopt to clear.
+     * @return This field; replaces min() or a prior greater_than().
+     * Has min()'s type rules and errors. Example: Float("scale").greater_than(0.0).
+     */
     Field& greater_than(std::optional<Scalar> bound)
     {
         min(std::move(bound));
@@ -823,6 +1215,12 @@ struct Field
         return *this;
     }
 
+    /**
+     * @brief Sets an exclusive upper bound on numeric scalar leaves.
+     * @param bound Same-kind scalar that every leaf must be below, or std::nullopt to clear.
+     * @return This field; replaces max() or a prior less_than().
+     * Has max()'s type rules and errors. Example: Float("fraction").less_than(1.0).
+     */
     Field& less_than(std::optional<Scalar> bound)
     {
         max(std::move(bound));
@@ -830,6 +1228,14 @@ struct Field
         return *this;
     }
 
+    /**
+     * @brief Requires a minimum length for this field's outermost array.
+     * @param min_elements Nonnegative inclusive minimum, or std::nullopt to clear it.
+     * @return This field. Counts elements, not flattened leaves or map entries.
+     * @throws Error For a nonempty bound on a non-array field. Schema validation
+     *               rejects negative bounds or a minimum greater than the maximum.
+     * Example: Int("atoms").array().min_elements(1).
+     */
     Field& min_elements(std::optional<int> min_elements)
     {
         if (min_elements.has_value() && !m_type.holds<ArrayType>())
@@ -838,6 +1244,13 @@ struct Field
         return *this;
     }
 
+    /**
+     * @brief Limits the length of this field's outermost array.
+     * @param max_elements Nonnegative inclusive maximum, or std::nullopt to clear it.
+     * @return This field. Inner lengths need element specifications or tensor extents.
+     * @throws Error For a nonempty bound on a non-array field. Schema validation
+     *               rejects negative bounds or a maximum smaller than the minimum.
+     */
     Field& max_elements(std::optional<int> max_elements)
     {
         if (max_elements.has_value() && !m_type.holds<ArrayType>())
@@ -846,6 +1259,15 @@ struct Field
         return *this;
     }
 
+    /**
+     * @brief Restricts each scalar leaf to an explicit set of values.
+     * @param values Same-kind scalars copied into the declaration; an empty list
+     *               rejects every scalar leaf. Matching compares both kind and value.
+     * @return This field, replacing any previous allowed set.
+     * @throws Error Immediately for table-valued fields; schema validation rejects
+     *               entries with a different scalar kind. Applies through scalar arrays.
+     * Example: Int("order").allowed_values({1, 2, 4}).
+     */
     Field& allowed_values(std::initializer_list<Scalar> values)
     {
         if (!detail::scalar_leaf_kind(m_type))
@@ -855,6 +1277,13 @@ struct Field
         return *this;
     }
 
+    /**
+     * @brief Restricts string leaves using copied string literals or C strings.
+     * @param values Non-null, null-terminated strings to permit; matching is exact.
+     * @return This field, replacing the previous allowed set.
+     * Has the scalar overload's validation rules. Example: String("mode").allowed_values({"a",
+     * "b"}).
+     */
     Field& allowed_values(std::initializer_list<const char*> values)
     {
         std::vector<Scalar> converted;
@@ -863,6 +1292,13 @@ struct Field
         return allowed_values(std::move(converted));
     }
 
+    /**
+     * @brief Sets a runtime-built set of permitted scalar values.
+     * @param values Same-kind scalars moved into the declaration; duplicates are harmless.
+     * @return This field. The set applies to each scalar leaf, including inside arrays.
+     * @throws Error Immediately for table-valued fields; schema validation rejects
+     *               a mismatched scalar kind. An empty set permits no scalar value.
+     */
     Field& allowed_values(std::vector<Scalar> values)
     {
         if (!detail::scalar_leaf_kind(m_type))
@@ -945,7 +1381,13 @@ T read_scalar(const Scalar& value, std::string_view name)
 
 }  // namespace detail
 
-/** @brief Owning, row-major access to a rectangular nested scalar array. */
+/**
+ * @brief Owning, row-major access to a rectangular nested scalar array.
+ * @tparam T Stored element type; the default reader supports arithmetic types and std::string.
+ * @tparam Rank Number of dimensions, strictly greater than zero.
+ * Obtain from config.get<Tensor<double, 2>>("matrix") or construct from shape/data.
+ * The last dimension varies fastest in the flat data() representation.
+ */
 template <typename T, std::size_t Rank>
 class Tensor
 {
@@ -954,21 +1396,51 @@ class Tensor
    public:
     using shape_type = std::array<std::size_t, Rank>;
 
+    /**
+     * @brief Takes ownership of a shape and its flat row-major element sequence.
+     * @param shape Length along each dimension, outermost first; zero permits an empty tensor.
+     * @param values Flat elements; callers must supply the product of shape's extents.
+     * This constructor stores the inputs without validating their consistency.
+     * The default converter checks shape/data consistency when serializing.
+     * @code
+     * Tensor<double, 2> matrix({2, 3}, {1, 2, 3, 4, 5, 6});
+     * auto entry = matrix(1, 2); // 6.0
+     * @endcode
+     */
     constexpr Tensor(shape_type shape, std::vector<T> values)
         : shape_(std::move(shape)), values_(std::move(values))
     {
     }
 
+    /**
+     * @brief Borrows the lengths of all dimensions, outermost first.
+     * @return A reference to this tensor's shape; do not retain it past the tensor's lifetime.
+     * Example: matrix.shape()[1] is the column count of a rank-two tensor.
+     */
     constexpr const shape_type& shape() const
     {
         return shape_;
     }
 
+    /**
+     * @brief Borrows the contiguous logical sequence in row-major order.
+     * @return A const vector reference, valid while this tensor's storage is unchanged.
+     * Useful for passing flattened data to application containers; copy it to retain
+     * ownership independently. std::vector<bool> retains its usual packed representation.
+     */
     constexpr const std::vector<T>& data() const
     {
         return values_;
     }
 
+    /**
+     * @brief Reads one element using checked multidimensional coordinates.
+     * @tparam Indices Integral argument types; exactly Rank arguments are required.
+     * @param indices Zero-based coordinates, outermost dimension first.
+     * @return The element by value, not a mutable reference.
+     * @throws Error For a negative coordinate or a coordinate outside its dimension.
+     * @throws std::out_of_range If manually supplied storage is shorter than the computed offset.
+     */
     template <typename... Indices>
         requires(sizeof...(Indices) == Rank &&
                  (std::is_integral_v<std::remove_cvref_t<Indices>> && ...))
@@ -986,6 +1458,7 @@ class Tensor
     }
 
    private:
+    /** @internal @brief Rejects negative coordinates before unsigned offset arithmetic. */
     template <typename Index>
     static constexpr std::size_t checked_index(Index index)
     {
@@ -1192,24 +1665,58 @@ namespace tiny_schema
 {
 struct Config;
 
+/**
+ * @brief An explicit table contract: fields, absence rules, and cross-field checks.
+ *
+ * A field-based schema is closed by default. Schema::Tagged selects a complete
+ * payload schema using a discriminator in the same table. Config applies these
+ * declarations to values; validate() only checks the declaration itself.
+ * Copies duplicate fields and callbacks but share nested schema/type pointers.
+ */
 struct Schema
 {
-    // Closed schemas reject keys not listed in fields. Map fields internally use an
-    // open schema whose extra entry type/field validates every arbitrary key against the same
-    // value specification.
+    /// Named fields in normalization order; names must be nonempty and unique.
     std::vector<Field> fields;
-    // Select a schema for this table, without introducing a containing field.
+    /// Alternative schemas for this table; mutually exclusive with fields and extra-entry rules.
     std::optional<TaggedTableType> tagged;
 
+    /// Retain undeclared entries when true; otherwise reject them.
     bool allow_extra_entries = false;
+    /// Type checked for every extra entry when permitted and no extra_entry_field is set.
     std::optional<Type> extra_entry_type = std::nullopt;
+    /// Unnamed constrained entry specification; takes precedence over extra_entry_type.
     std::optional<Field> extra_entry_field = std::nullopt;
-    // Validators see normalized values after defaults and nested validation.
+    /// Owned callbacks run in order after normalization; prefer add_validator() to append one.
     std::vector<std::function<void(const Config&)>> validators;
 
+    /** @brief Creates a closed schema with no fields; only an empty table is accepted. */
     Schema() = default;
+    /**
+     * @brief Creates a closed table schema from explicit field declarations.
+     * @param init Named fields, copied in their normalization order.
+     * Definition checks occur in validate() or when Config uses the schema.
+     * Example: Schema{Field::Int("steps").min(0), Field::Bool("enabled").default_value(true)}.
+     */
     Schema(std::initializer_list<Field> init) : fields(init) {}
 
+    /**
+     * @brief Appends a cross-field check to run on normalized table values.
+     * @param validator Copyable callable accepting const Config&. Return normally
+     *                  to accept; throw an exception to reject. Stored by value.
+     * @return This schema, for chaining.
+     * @throws Error If validator is empty. During Config normalization, thrown
+     *               exceptions are nested inside Error with the table's path.
+     * Callbacks see defaults and validated children and run in registration order.
+     * They must not retain Config references and must tolerate separate validation
+     * operations, such as a later binding conversion, invoking them again.
+     * @code
+     * Schema interval{Field::Int("start"), Field::Int("end")};
+     * interval.add_validator([](const Config& config) {
+     *     if (config.get<int>("start") >= config.get<int>("end"))
+     *         throw Error("start must be less than end");
+     * });
+     * @endcode
+     */
     Schema& add_validator(std::function<void(const Config&)> validator)
     {
         if (!validator)
@@ -1218,13 +1725,48 @@ struct Schema
         return *this;
     }
 
+    /**
+     * @brief Creates a table schema selected by a string discriminator in its input.
+     * @param discriminator Nonempty key naming the selector, for example "kind".
+     * @param alternatives Nonempty mapping of nonempty tags to field-based payload
+     *                     schemas. Payloads must not declare the discriminator key.
+     * @return A tagged schema owning a copy of each payload with its discriminator
+     *         field inserted and constrained to the corresponding tag.
+     * @throws Error For empty names/alternatives, tagged payloads, or discriminator conflicts.
+     * The input must contain the discriminator for dispatch; the inserted field's
+     * default does not choose a case when the selector is missing. To nest the
+     * result, use Field::Table or Field::Tagged.
+     */
     static Schema Tagged(const std::string& discriminator,
                          const std::unordered_map<std::string, Schema>& alternatives);
 
+    /**
+     * @brief Adds another payload to an existing tagged schema.
+     * @param tag Nonempty discriminator value that is not already registered.
+     * @param schema Field-based payload schema without the discriminator key.
+     * @return This schema; copies the payload and inserts its discriminator field.
+     * @throws Error For a non-tagged target, empty/duplicate tag, tagged payload,
+     *               or discriminator conflict. Use validate() for full definition checks.
+     */
     Schema& add_case(const std::string& tag, const Schema& schema);
 
+    /**
+     * @brief Checks whether this schema's declarations can be used consistently.
+     * @throws Error For invalid names, duplicate keys, incompatible constraints,
+     *               malformed entry rules, empty validators, or invalid default shapes/scalars.
+     * Recurses into nested schema definitions. It does not normalize a table or run
+     * cross-field validators. Table defaults receive their child-schema validation
+     * when applied to a Config. Config construction calls this check automatically.
+     */
     void validate() const;
 
+    /**
+     * @brief Collects declared keys at this table level for introspection.
+     * @return An owning, unordered set of names. A tagged schema includes its
+     *         discriminator and the union of keys from all alternatives.
+     * Does not descend through ordinary child fields or enumerate arbitrary map keys.
+     * A name returned for a tagged alternative is not necessarily valid in every case.
+     */
     std::unordered_set<std::string> known_names() const
     {
         std::unordered_set<std::string> known_names;
@@ -1534,6 +2076,8 @@ struct Config;
 
 /**
  * @brief Default conversion customization point, declared early for value builders.
+ * @tparam T Application type whose schema-value representation is being defined.
+ * @tparam Enable Optional specialization selector; normally left as void.
  *
  * Specialize with const read(ValueView) -> T and write(const T&) -> Value.
  * The contract and local callback adapter are documented in value_converters.hpp;
@@ -1544,10 +2088,18 @@ struct converter;
 
 /**
  * @brief Serializes through converter<T>, returning an owned schema Value.
+ * @tparam T Source type, inferred from value.
+ * @param value Source object, borrowed during conversion.
+ * @return An independent scalar, array, or table as defined by converter<T>::write().
  *
  * Table and array builders use this same customization point recursively.
  * Conversion does not itself infer a schema; validation depends on the converter
  * (for example, a domain to_config() may validate). Exceptions propagate.
+ * @code
+ * auto values = to_value(std::vector<double>{1.0, 2.0});
+ * auto text = to_value("output.dat"); // Copies the string into owned storage.
+ * @endcode
+ * @see make_converter, to_value(const T&, const Converter&)
  */
 template <typename T>
 Value to_value(const T& value)
@@ -1642,7 +2194,22 @@ Value tensor_to_nested_values(const std::array<std::size_t, Rank>& shape,
 }
 }  // namespace detail
 
-// Read scalars through logical indices without assuming a storage layout.
+/**
+ * @brief Builds nested array values by reading logical tensor coordinates.
+ * @tparam Rank Positive number of dimensions, inferred from shape.
+ * @tparam Getter Callable type, inferred from getter; invoked synchronously, not stored.
+ * @param shape Length along each dimension, outermost first.
+ * @param getter Callable accepting const std::array<std::size_t, Rank>& and returning
+ *               an element supported by to_value(). Called once per coordinate,
+ *               with the last dimension varying fastest; never called for empty tensors.
+ * @return Owning nested array Value independent of the source's physical layout.
+ * @throws Error If the shape's element count overflows size_t. Getter/converter
+ *               exceptions propagate unchanged.
+ * @code
+ * auto matrix = make_tensor(std::array<std::size_t, 2>{2, 3},
+ *     [](const auto& ij) { return double(10 * ij[0] + ij[1]); });
+ * @endcode
+ */
 template <std::size_t Rank, typename Getter>
     requires std::invocable<Getter&, const std::array<std::size_t, Rank>&>
 Value make_tensor(const std::array<std::size_t, Rank>& shape, Getter&& getter)
@@ -1652,7 +2219,25 @@ Value make_tensor(const std::array<std::size_t, Rank>& shape, Getter&& getter)
         shape, [&](const auto& indices) { return to_value(std::invoke(getter, indices)); });
 }
 
-// Strides are nonnegative element offsets, not byte offsets. Zero strides allow broadcasting.
+/**
+ * @brief Copies a strided tensor buffer into owned nested arrays.
+ * @tparam T Buffer element type, inferred from buffer; converted through to_value().
+ * @tparam Extent Span extent, inferred from buffer.
+ * @tparam Rank Positive dimension count, inferred from shape and strides.
+ * @param buffer Borrowed backing storage, needed only during this call.
+ * @param shape Outer-to-inner dimension lengths.
+ * @param strides Nonnegative offsets in elements, not bytes, for advancing each
+ *                coordinate. Zero strides repeat a value along that dimension.
+ * @return An owning array Value with the requested logical shape.
+ * @throws Error For shape/offset overflow or any reachable offset beyond buffer.
+ * Extra buffer elements are ignored. Empty tensors never access the buffer.
+ * Converter exceptions propagate; schemas are not inferred or applied here.
+ * @code
+ * double columns[] = {1, 4, 2, 5, 3, 6};
+ * auto matrix = make_tensor(std::span{columns},
+ *     std::array<std::size_t, 2>{2, 3}, std::array<std::size_t, 2>{1, 2});
+ * @endcode
+ */
 template <typename T, std::size_t Extent, std::size_t Rank>
 Value make_tensor(std::span<T, Extent> buffer, const std::array<std::size_t, Rank>& shape,
                   const std::array<std::size_t, Rank>& strides)
@@ -1681,18 +2266,37 @@ Value make_tensor(std::span<T, Extent> buffer, const std::array<std::size_t, Ran
         shape, effective_strides, [&](std::size_t offset) { return to_value(buffer[offset]); });
 }
 
-// Without explicit strides, interpret the buffer in contiguous row-major order.
+/**
+ * @brief Copies a contiguous row-major tensor buffer into nested arrays.
+ * @tparam T Buffer element type, inferred from buffer.
+ * @tparam Extent Span extent, inferred from buffer.
+ * @tparam Rank Positive number of dimensions, inferred from shape.
+ * @param buffer Backing storage with at least the product of shape's extents.
+ * @param shape Outer-to-inner lengths; the last dimension varies fastest.
+ * @return An independent array Value. Trailing buffer elements are ignored.
+ * @throws Error For shape overflow or insufficient storage. Conversion errors propagate.
+ * For column-major, sliced, or broadcast input, supply explicit element strides.
+ */
 template <typename T, std::size_t Extent, std::size_t Rank>
 Value make_tensor(std::span<T, Extent> buffer, const std::array<std::size_t, Rank>& shape)
 {
     return make_tensor(buffer, shape, detail::tensor_row_major_strides(shape));
 }
 
+/** @brief One named C++ value converted eagerly for make_table()/make_table_value(). */
 struct TableEntry
 {
     std::string key;
     Value value;
 
+    /**
+     * @brief Stores a key and serializes its value using the default converter.
+     * @tparam T Source type, inferred from value.
+     * @param key Literal table key, copied/moved into this entry.
+     * @param value Source value converted immediately with to_value().
+     * To use a local converter, pass to_value(object, conversion) as value.
+     * Conversion exceptions propagate; no field schema is applied here.
+     */
     template <typename T>
     TableEntry(std::string key, T&& value)
         : key(std::move(key)), value(to_value(std::forward<T>(value)))
@@ -1700,6 +2304,16 @@ struct TableEntry
     }
 };
 
+/**
+ * @brief Builds an owning table from named C++ values.
+ * @param entries Key/value pairs; TableEntry converts each value through to_value().
+ * @return An unordered TableValue with independent value storage. The first entry
+ *         wins when a key is repeated; no duplicate-name error is raised here.
+ * No schema is applied. Pass the result to Config for normalization and validation.
+ * @code
+ * auto raw = make_table({{"steps", 10}, {"weights", std::vector<double>{0.2, 0.8}}});
+ * @endcode
+ */
 inline TableValue make_table(std::initializer_list<TableEntry> entries)
 {
     TableValue result;
@@ -1708,11 +2322,30 @@ inline TableValue make_table(std::initializer_list<TableEntry> entries)
     return result;
 }
 
+/**
+ * @brief Builds a table and wraps it as an owning Value.
+ * @param entries Named values with make_table()'s conversion and duplicate-key rules.
+ * @return A table Value, suitable for nested values, defaults, or converter writers.
+ * Use make_table_value({}) for an empty table default; no schema is applied here.
+ */
 inline Value make_table_value(std::initializer_list<TableEntry> entries)
 {
     return Value{make_table(entries)};
 }
 
+/**
+ * @brief Builds an owning array from indexed application storage.
+ * @tparam Getter Callable type, inferred from getter; it is not retained.
+ * @param size Number of output elements; zero produces an empty array.
+ * @param getter Called once for each index [0, size), in increasing order.
+ *               Its result is serialized with to_value().
+ * @return An owning array Value, without applying a schema.
+ * Getter and conversion exceptions propagate unchanged. Use this builder for
+ * custom containers that expose indexed access without a container converter.
+ * @code
+ * auto squares = make_array(3, [](std::size_t i) { return int(i * i); });
+ * @endcode
+ */
 template <typename Getter>
     requires std::invocable<Getter&, std::size_t>
 Value make_array(std::size_t size, Getter&& getter)
@@ -1987,7 +2620,14 @@ class TableView;
 class ValueView
 {
    public:
-    /// @brief Borrows value and owns a copy of the optional diagnostic path.
+    /**
+     * @brief Borrows a value while keeping its diagnostic path in the view.
+     * @param value Existing Value whose storage must remain alive and unchanged.
+     * @param path Optional diagnostic label, copied/moved into this view; it does
+     *             not navigate the value. Child views extend it with keys/indices.
+     * No validation or conversion occurs. Temporaries are rejected to prevent a
+     * directly dangling view; prefer config[name] when reading a Config.
+     */
     explicit ValueView(const Value& value, std::string path = "")
         : value_(&value), path_(std::move(path))
     {
@@ -1997,11 +2637,20 @@ class ValueView
 
     /**
      * @brief Converts this value with converter<T> or an explicit local converter.
+     * @tparam T Requested result type, such as double, std::vector<int>, or a domain type.
+     * @tparam Converter Read policy, inferred from conversion when supplied.
+     * @param conversion Borrowed for this call. A reader for the complete T takes
+     *                   precedence; otherwise supported containers compose it for elements.
+     * @return The reader's T, without changing the source value.
      *
      * Defaults return owned values; custom converters must document any borrowing.
      * No schema is inferred or applied by the view itself.
      * @throws Error Wraps converter exceptions with this path; format_error()
      *               includes the original nested cause.
+     * @code
+     * auto count = config["count"].as<int>();
+     * auto child = config["child"].as<Child>(child_binding);
+     * @endcode
      */
     template <typename T, typename Converter = converter<T>>
     T as(const Converter& conversion = {}) const
@@ -2022,16 +2671,36 @@ class ValueView
         }
     }
 
-    /// @brief Borrows the array contents; throws Error if this is not an array.
+    /**
+     * @brief Opens this value for indexed or sequential array inspection.
+     * @return An ArrayView borrowing the same storage and owning a copy of its path.
+     * @throws Error If the underlying value is not an array.
+     * Elements are converted lazily, e.g. view.as_array()[0].as<double>().
+     */
     ArrayView as_array() const;
-    /// @brief Borrows the table contents; throws Error if this is not a table.
+    /**
+     * @brief Opens this value for named table lookups or entry iteration.
+     * @return A TableView borrowing the same storage and owning a copy of its path.
+     * @throws Error If the underlying value is not a table.
+     * Example: view.as_table()["name"].as<std::string>(). No child schema is applied.
+     */
     TableView as_table() const;
-    /// @brief Returns diagnostic text borrowing this view's own path storage.
+    /**
+     * @brief Exposes the diagnostic location used by this view and converter errors.
+     * @return Text borrowing this ValueView's path string, possibly empty.
+     * The string_view is valid only while this particular view's path storage lives;
+     * copy to std::string when retaining it beyond the view's lifetime.
+     */
     std::string_view path() const
     {
         return path_;
     }
-    /// @brief Borrows the underlying Value for low-level interoperability.
+    /**
+     * @brief Exposes the underlying raw value for custom converters or format adapters.
+     * @return A const reference borrowing the source Value, not this view's path storage.
+     * The source owner must remain alive and unchanged. Prefer as<T>(), as_array(),
+     * or as_table() when checked conversion and diagnostic paths are needed.
+     */
     const Value& value() const
     {
         return *value_;
@@ -2052,51 +2721,73 @@ class ValueView
 class ArrayView
 {
    public:
+    /** @brief Returns the outer element count; nested arrays each count as one element. */
     std::size_t size() const
     {
         return values_->size();
     }
+    /** @brief Returns true exactly when size() is zero; performs no conversion. */
     bool empty() const
     {
         return values_->empty();
     }
-    /// @brief Borrows an element; throws Error when index >= size().
+    /**
+     * @brief Looks up an element without copying or converting its value.
+     * @param index Zero-based outer-array position.
+     * @return A borrowed ValueView with an appended diagnostic index, such as "atoms[2]".
+     * @throws Error If index >= size(). The source array must outlive the returned view.
+     */
     ValueView at(std::size_t index) const
     {
         if (index >= size())
             throw Error("Array index out of bounds at '" + path_ + "'");
         return ValueView((*values_)[index], path_ + "[" + std::to_string(index) + "]");
     }
-    /// @brief Checked indexing, equivalent to at(index).
+    /**
+     * @brief Performs checked array indexing, equivalent to at(index).
+     * @param index Zero-based position, strictly less than size().
+     * @return A borrowed element view; use .as<T>() to obtain an application value.
+     * @throws Error If index is out of bounds.
+     */
     ValueView operator[](std::size_t index) const
     {
         return at(index);
     }
 
+    /**
+     * @brief Input iterator yielding element views by value in array order.
+     * Iterators own their diagnostic paths and borrow the array storage. Only
+     * initialized, non-end iterators may be dereferenced or incremented.
+     */
     class iterator
     {
        public:
         using value_type = ValueView;
         using difference_type = std::ptrdiff_t;
         using iterator_category = std::input_iterator_tag;
+        /// @brief Creates an unbound iterator; assign a begin()/end() result before use.
         iterator() = default;
+        /// @brief Returns the current borrowed element view; an end position throws Error.
         ValueView operator*() const
         {
             if (index_ >= values_->size())
                 throw Error("Array index out of bounds at '" + path_ + "'");
             return ValueView((*values_)[index_], path_ + "[" + std::to_string(index_) + "]");
         }
+        /// @brief Advances to the next position and returns this iterator; requires non-end.
         iterator& operator++()
         {
             ++index_;
             return *this;
         }
+        /// @brief Advances and returns the previous iterator value; requires non-end.
         iterator operator++(int)
         {
             auto previous = *this;
             ++*this;
             return previous;
         }
+        /// @brief Compares source array and position with other; diagnostic paths are ignored.
         bool operator==(const iterator& other) const
         {
             return values_ == other.values_ && index_ == other.index_;
@@ -2112,10 +2803,15 @@ class ArrayView
         std::string path_;
         friend class ArrayView;
     };
+    /**
+     * @brief Returns an iterator to the first element, or end() when empty.
+     * @return An iterator borrowing the array; suitable for `for (auto value : array)`.
+     */
     iterator begin() const
     {
         return iterator(values_, 0, path_);
     }
+    /** @brief Returns the past-the-end iterator, used only for iteration comparisons. */
     iterator end() const
     {
         return iterator(values_, size(), path_);
@@ -2140,20 +2836,31 @@ class ArrayView
 class TableView
 {
    public:
+    /** @brief Returns the number of immediate entries, including any normalized defaults. */
     std::size_t size() const
     {
         return values_->size();
     }
+    /** @brief Returns true exactly when this table has no entries. */
     bool empty() const
     {
         return values_->empty();
     }
-    /// @brief Checks whether a key exists without inserting an entry.
+    /**
+     * @brief Checks whether a literal key exists without inserting or converting anything.
+     * @param key Immediate entry name; dots are literal, not a nested path expression.
+     * @return True when the entry exists. Use before lookup for optional entries.
+     */
     bool contains(std::string_view key) const
     {
         return values_->contains(std::string{key});
     }
-    /// @brief Borrows an entry and extends its diagnostic path; missing keys throw Error.
+    /**
+     * @brief Looks up a named entry and extends its diagnostic path.
+     * @param key Literal immediate key; no recursive path lookup is performed.
+     * @return A borrowed ValueView, with a path such as "output.every".
+     * @throws Error If key is absent. The source table must outlive the result.
+     */
     ValueView at(std::string_view key) const
     {
         const auto it = values_->find(std::string{key});
@@ -2162,7 +2869,12 @@ class TableView
             throw Error("Missing table entry '" + path + "'");
         return ValueView(it->second, std::move(path));
     }
-    /// @brief Checked lookup, equivalent to at(key); never inserts a missing key.
+    /**
+     * @brief Performs checked table lookup, equivalent to at(key).
+     * @param key Literal immediate key to read.
+     * @return A borrowed entry view; use .as<T>() for conversion.
+     * @throws Error If key is absent; unlike a mutable map's operator[], never inserts.
+     */
     ValueView operator[](std::string_view key) const
     {
         return at(key);
@@ -2173,29 +2885,39 @@ class TableView
         std::string_view key;
         ValueView value;
     };
+    /**
+     * @brief Input iterator yielding borrowed key/value entries in unspecified order.
+     * Supports structured bindings. Only non-end iterators obtained from the same
+     * table may be dereferenced/incremented; default-constructed iterators are unbound.
+     */
     class iterator
     {
        public:
         using value_type = Entry;
         using difference_type = std::ptrdiff_t;
         using iterator_category = std::input_iterator_tag;
+        /// @brief Creates an unbound iterator; assign begin()/end() before traversal.
         iterator() = default;
+        /// @brief Returns the current borrowed key and value view; requires a non-end iterator.
         Entry operator*() const
         {
             return {current_->first, ValueView(current_->second, detail::child_parameter_path(
                                                                      path_, current_->first))};
         }
+        /// @brief Advances to the next entry and returns this iterator; requires non-end.
         iterator& operator++()
         {
             ++current_;
             return *this;
         }
+        /// @brief Advances and returns the previous iterator value; requires non-end.
         iterator operator++(int)
         {
             auto previous = *this;
             ++*this;
             return previous;
         }
+        /// @brief Compares positions; other must refer to the same table.
         bool operator==(const iterator& other) const
         {
             return current_ == other.current_;
@@ -2210,10 +2932,16 @@ class TableView
         std::string path_;
         friend class TableView;
     };
+    /**
+     * @brief Returns the first table iterator, or end() when empty.
+     * @return A borrowing iterator for `for (auto [key, value] : table)`.
+     * Traversal order is unspecified and must not be used as declaration order.
+     */
     iterator begin() const
     {
         return iterator(values_->begin(), path_);
     }
+    /** @brief Returns the past-the-end iterator; do not dereference or increment it. */
     iterator end() const
     {
         return iterator(values_->end(), path_);
@@ -2267,16 +2995,32 @@ concept ValueConverterFor = requires(const Converter& conversion, ValueView view
  * Normally created with make_converter<T>(). Both callbacks must be callable
  * through const references. read() borrows its input view for the call; write()
  * returns owned schema storage. Exceptions from callbacks propagate unchanged.
+ * @tparam T Application value returned by the reader and accepted by the writer.
+ * @tparam Read Callable type stored as reader; inferred by make_converter().
+ * @tparam Write Callable type stored as writer; inferred by make_converter().
  */
 template <typename T, typename Read, typename Write>
 struct ValueConverter
 {
     Read reader;
     Write writer;
+    /**
+     * @brief Invokes the stored reader to construct an application value.
+     * @param view Borrowed input and diagnostic path, valid for the duration of the call.
+     * @return The T returned by reader; any borrowing must be documented by that callback.
+     * No additional schema checks or exception wrapping are performed here.
+     * ValueView::as<T>() supplies diagnostic wrapping when used as the entry point.
+     */
     T read(ValueView view) const
     {
         return std::invoke(reader, view);
     }
+    /**
+     * @brief Invokes the stored writer to produce a schema value.
+     * @param value Application object borrowed for the call.
+     * @return The owned Value produced by writer; the callback defines its representation.
+     * Validation and exception handling are the writer's responsibility.
+     */
     Value write(const T& value) const
     {
         return std::invoke(writer, value);
@@ -2285,6 +3029,9 @@ struct ValueConverter
 
 /**
  * @brief Creates a local converter without modifying T or specializing converter<T>.
+ * @tparam T Complete application type represented by this converter.
+ * @tparam Read Read callback type, inferred from read.
+ * @tparam Write Write callback type, inferred from write.
  * @param read Callable taking ValueView and returning T.
  * @param write Callable taking const T& and returning Value.
  * @return An object owning both callbacks, usable with get<T>(), as<T>(),
@@ -2332,11 +3079,21 @@ concept WritableAs = requires(const Conversion& c, const T& v) {
 
 /**
  * @brief Serializes a value using an explicit local converter.
+ * @tparam T Source type, inferred from value.
+ * @tparam Converter Conversion policy type, inferred from conversion.
+ * @param value Source object, borrowed for the duration of the call.
+ * @param conversion Reader/writer object or a write-only policy; must be callable
+ *                   through a const reference. It is not retained.
+ * @return An owning Value as produced by the selected writer.
  *
  * A converter for the complete T takes precedence. With the provided defaults,
  * an element converter can also compose through vectors, fixed arrays, and maps.
  * Schema validation is the converter's responsibility; bindings validate their
  * schemas, while a plain callback converter need not. Exceptions propagate.
+ * @code
+ * auto payload = to_value(atom, atom_binding);
+ * auto sequence = to_value(std::vector<Atom>{atom}, atom_binding);
+ * @endcode
  */
 template <typename T, typename Converter>
 Value to_value(const T& value, const Converter& conversion)
@@ -2352,16 +3109,43 @@ Value to_value(const T& value, const Converter& conversion)
 
 namespace tiny_schema
 {
+/**
+ * @brief An owning table of configuration values, with typed and borrowed access.
+ *
+ * The public constructor applies an explicit schema. Defaults become stored values;
+ * optional fields without defaults may remain absent. The schema itself is not
+ * retained. Copies own independent value trees. Reading a child with get<Config>()
+ * copies its stored values without applying another schema.
+ */
 struct Config
 {
-    // Construct this at the boundary between parsing and domain-object construction. After the
-    // constructor succeeds, every declared key exists, defaults have been inserted, nested tables
-    // are normalized, and field constraints have been checked.
+    /**
+     * @brief Normalizes an input table and checks it against a schema.
+     * @param raw_values Input entries; copied as needed and never modified.
+     * @param schema Field declarations, defaults, extra-entry policy, and validators.
+     * @param outer_name Optional diagnostic prefix, such as a filename or parent key.
+     *
+     * Checks the schema definition, fills defaults, validates nested tables, then
+     * runs cross-field validators on normalized values. Missing required entries
+     * and undeclared keys in a closed schema are rejected.
+     * @throws Error On an invalid schema or input. Validator failures are nested
+     *               inside Error; use format_error() to include their causes.
+     * @code
+     * Config config(make_table({{"steps", 10}}),
+     *               Schema{Field::Int("steps").min(0)}, "simulation");
+     * @endcode
+     */
     Config(const TableValue& raw_values, const Schema& schema, const std::string& outer_name = "")
         : values_(detail::normalize_config_values(raw_values, schema, outer_name))
     {
     }
 
+    /**
+     * @brief Checks whether a top-level entry is present, including applied defaults.
+     * @param name Literal key; dots are part of the name, not a nested lookup path.
+     * @return True if the entry is stored. Does not insert or convert a value.
+     * Use before get<T>() for optional fields that have no default.
+     */
     bool contains(std::string_view name) const
     {
         return values_.contains(std::string{name});
@@ -2369,9 +3153,17 @@ struct Config
 
     /**
      * @brief Borrows a named validated value; missing names throw Error.
+     * @param name Literal top-level key, used as the view's diagnostic path.
+     * @return A ValueView for conversion with as<T>() or inspection with
+     *         as_array()/as_table(); no value tree is copied.
      *
      * The Config must outlive the view and its derived views/iterators. Indexing a
      * temporary Config is disabled to prevent immediately dangling views.
+     * @throws Error If name is absent.
+     * @code
+     * for (auto sample : config["samples"].as_array())
+     *     process(sample.as<double>());
+     * @endcode
      */
     ValueView operator[](std::string_view name) const&
     {
@@ -2381,6 +3173,12 @@ struct Config
 
     /**
      * @brief Reads a named value into T using its default or a local converter.
+     * @tparam T Destination type, such as int, std::string, or an application type.
+     * @tparam Converter Conversion policy; normally inferred from conversion.
+     * @param name Literal top-level key; use a child Config or TableView to descend.
+     * @param conversion Borrowed for this call; defaults to converter<T>{}.
+     * @return The converted T. Provided converters return owning values; a custom
+     *         converter must document any references it retains to the input.
      *
      * T selects the representation; get<std::vector<double>>("vec"), for example,
      * uses the built-in array conversion and converts each element to double.
@@ -2388,6 +3186,10 @@ struct Config
      * A local converter can match all of T or compose through supported containers.
      * @throws Error For a missing name or conversion failure, with nested cause.
      * @see ValueConverterFor, make_converter, ValueView::as
+     * @code
+     * auto samples = config.get<std::vector<double>>("samples");
+     * auto atom = config.get<Atom>("atom", atom_binding);
+     * @endcode
      */
     template <typename T, typename Converter = converter<T>>
     T get(std::string_view name, const Converter& conversion = {}) const
@@ -2395,6 +3197,14 @@ struct Config
         return ValueView(at(name), std::string{name}).template as<T>(conversion);
     }
 
+    /**
+     * @brief Borrows raw storage for a top-level entry without converting it.
+     * @param name Literal key to look up.
+     * @return A reference valid while this Config's storage remains alive and unchanged.
+     * @throws Error If name is absent.
+     * Use operator[] for checked views and diagnostic paths, or get<T>() for
+     * an owning application value. Do not retain this reference from a temporary.
+     */
     const Value& at(std::string_view name) const
     {
         const auto it = values_.find(std::string{name});
@@ -2405,7 +3215,16 @@ struct Config
         return it->second;
     }
 
-    // Replace matching top-level values, then normalize and validate the complete result.
+    /**
+     * @brief Creates a validated copy with top-level entries added or replaced.
+     * @param additions Entries to insert or replace; nested tables are replaced whole,
+     *                  not merged recursively. Both inputs remain unchanged.
+     * @param destination_schema Schema for the complete merged table, including
+     *                           values and defaults already stored in this Config.
+     * @return An independent Config normalized under destination_schema.
+     * @throws Error If the merged table or destination schema is invalid.
+     * Even empty additions trigger validation. This operation does not remove keys.
+     */
     Config with_values(const TableValue& additions, const Schema& destination_schema) const
     {
         auto merged = values_;
@@ -2413,19 +3232,42 @@ struct Config
         return Config(merged, destination_schema);
     }
 
+    /**
+     * @brief Builds replacements from named C++ values and validates the merged copy.
+     * @param additions Key/value pairs converted through to_value(); for duplicate
+     *                  keys in this list, the first entry wins, as in make_table().
+     * @param destination_schema Schema applied to the complete merged result.
+     * @return An independent Config; the source is unchanged.
+     * @throws Error On schema or value validation failure. Converter exceptions propagate.
+     * @code
+     * auto updated = config.with_values({{"steps", 20}}, settings_binding.schema());
+     * @endcode
+     * @see with_values(const TableValue&, const Schema&) const
+     */
     Config with_values(std::initializer_list<TableEntry> additions,
                        const Schema& destination_schema) const
     {
         return with_values(make_table(additions), destination_schema);
     }
 
-    /// @brief Borrows the stored table from a live configuration.
+    /**
+     * @brief Borrows the complete stored table without copying its values.
+     * @return A const reference valid while this Config's storage remains unchanged.
+     * Used for parser or serializer interoperability. Prefer get<T>() for typed
+     * access. Retaining a reference obtained from a temporary is unsafe.
+     */
     const TableValue& values() const&
     {
         return values_;
     }
 
-    /// @brief Transfers the stored table when consuming an owning configuration.
+    /**
+     * @brief Transfers the owned table out of an rvalue configuration.
+     * @return The table, moved without deep-copying its values.
+     * Call as std::move(config).values() when the Config is no longer needed.
+     * The source remains valid but its contents are unspecified; discard its
+     * borrowed views before consuming it. No schema validation is performed.
+     */
     TableValue values() &&
     {
         return std::move(values_);
@@ -2531,12 +3373,29 @@ template <typename T>
     requires(std::is_arithmetic_v<T> || std::same_as<T, std::string>)
 struct converter<T>
 {
+    /**
+     * @brief Reads one scalar into an owning arithmetic or string value.
+     * @param view Scalar input and its diagnostic path, borrowed during the call.
+     * @return The requested T; integers and floating-point values require their own
+     *         stored kinds. No string parsing or conversion between scalar kinds is performed.
+     * @throws Error For a non-scalar, incompatible kind, or value outside T's numeric range.
+     * Range checking does not guarantee exact floating-point precision after narrowing.
+     * Schema constraints, including finite-value checks, belong to Config validation.
+     */
     T read(ValueView view) const
     {
         if (!view.value().holds<Scalar>())
             throw Error("Expected a scalar at '" + std::string{view.path()} + "'");
         return detail::read_scalar<T>(view.value().get<Scalar>(), view.path());
     }
+    /**
+     * @brief Copies an arithmetic or string value into its scalar representation.
+     * @param value Input; integral types become int64_t, floating types double,
+     *              while bool and std::string keep their distinct kinds.
+     * @return An owning scalar Value, without applying field constraints.
+     * @throws Error For integers outside signed 64-bit range or wider floating inputs
+     *               outside double's range. Floating precision can be reduced by conversion.
+     */
     Value write(const T& value) const
     {
         if constexpr (std::is_integral_v<T> && !std::same_as<T, bool>)
@@ -2570,6 +3429,13 @@ template <typename T>
              (std::is_array_v<T> && std::same_as<std::remove_extent_t<T>, char>))
 struct converter<T>
 {
+    /**
+     * @brief Copies borrowed text into an owning string scalar.
+     * @param value A string_view or a non-null, null-terminated C string/character array.
+     * @return A Value that owns its text and can outlive the source.
+     * A string_view preserves its explicit length. Reading borrowed string types is not
+     * provided; request std::string with get/as instead.
+     */
     Value write(const T& value) const
     {
         return Value{Scalar{std::string{value}}};
@@ -2580,6 +3446,13 @@ struct converter<T>
 template <typename T, std::size_t Extent>
 struct converter<std::span<T, Extent>>
 {
+    /**
+     * @brief Copies span elements into an owning array using their default converters.
+     * @param values Borrowed sequence, needed only during this call; order is preserved.
+     * @return An array Value independent of the span and its storage.
+     * Element-converter exceptions propagate. Reading into a span is not provided;
+     * use an owning destination type or an application converter.
+     */
     Value write(std::span<T, Extent> values) const
     {
         ArrayValue result;
@@ -2593,10 +3466,22 @@ struct converter<std::span<T, Extent>>
 template <>
 struct converter<Value>
 {
+    /**
+     * @brief Deep-copies a viewed value without converting its representation.
+     * @param view Borrowed scalar, array, or table to copy.
+     * @return An independent Value; changes to its nested storage do not affect the source.
+     * No schema is applied, even when the source view contains raw parser output.
+     */
     Value read(ValueView view) const
     {
         return view.value();
     }
+    /**
+     * @brief Deep-copies an existing schema value.
+     * @param value Source tree, left unchanged.
+     * @return An independent Value with the same scalar kinds and nested contents.
+     * No schema validation or normalization is performed.
+     */
     Value write(const Value& value) const
     {
         return value;
@@ -2607,12 +3492,23 @@ struct converter<Value>
 template <>
 struct converter<Scalar>
 {
+    /**
+     * @brief Copies a scalar without selecting a particular primitive destination type.
+     * @param view Borrowed input and path for errors.
+     * @return The active Scalar variant, preserving its stored kind.
+     * @throws Error If the input is an array or table.
+     */
     Scalar read(ValueView view) const
     {
         if (!view.value().holds<Scalar>())
             throw Error("Expected a scalar at '" + std::string{view.path()} + "'");
         return view.value().get<Scalar>();
     }
+    /**
+     * @brief Wraps a copied scalar as a Value.
+     * @param value Source Scalar, whose active kind is preserved.
+     * @return An owning scalar Value; no bounds or finite-value validation is performed.
+     */
     Value write(const Scalar& value) const
     {
         return Value{value};
@@ -2629,11 +3525,25 @@ struct converter<Scalar>
 template <>
 struct converter<Config>
 {
+    /**
+     * @brief Copies a table into a Config without applying another schema.
+     * @param view Borrowed table, often a normalized child of an existing Config.
+     * @return An owning Config preserving stored defaults and entries as they stand.
+     * @throws Error If the input is not a table.
+     * A raw-table input remains unvalidated. Use Config(raw, schema) or a binding when
+     * this operation must enforce a contract.
+     */
     Config read(ValueView view) const
     {
         view.as_table();
         return Config(view.value().get<TableValue>());
     }
+    /**
+     * @brief Copies a configuration's stored table into a Value.
+     * @param value Source Config, borrowed without transferring ownership.
+     * @return An independent table Value, including stored defaults.
+     * No schema is retained by Config and no additional validation is performed here.
+     */
     Value write(const Config& value) const
     {
         return Value{value.values()};
@@ -2651,11 +3561,25 @@ template <typename T>
     requires(detail::ConstructibleFromConfig<T> || detail::ConvertibleToConfig<T>)
 struct converter<T>
 {
+    /**
+     * @brief Delegates table conversion to the domain type's static factory.
+     * @param view Borrowed table to copy into the Config passed to T::from_config().
+     * @return T as returned by the domain factory.
+     * @throws Error If view is not a table. Factory exceptions propagate unchanged.
+     * Does not call T::schema(). The factory controls validation and must not retain
+     * references to the temporary Config passed to it.
+     */
     T read(ValueView view) const
         requires detail::ConstructibleFromConfig<T>
     {
         return T::from_config(converter<Config>{}.read(view));
     }
+    /**
+     * @brief Delegates serialization to the domain object's to_config() method.
+     * @param value Borrowed application object with a const to_config() returning Config.
+     * @return An owning table Value transferred from the returned Config.
+     * The domain method controls validation; its exceptions propagate unchanged.
+     */
     Value write(const T& value) const
         requires detail::ConvertibleToConfig<T>
     {
@@ -2672,6 +3596,15 @@ struct converter<T>
 template <typename T, std::size_t Rank>
 struct converter<Tensor<T, Rank>>
 {
+    /**
+     * @brief Converts a rectangular nested scalar array into an owning tensor.
+     * @param view Nested array input, with exactly Rank dimensions.
+     * @return Tensor<T, Rank> containing flat row-major data and the observed shape.
+     * @throws Error For wrong rank, jagged rows, incompatible scalar kinds, or scalar
+     *               values outside T's range. No field schema is inferred.
+     * Dimensions below an empty axis are reported as zero: nested array storage cannot
+     * encode the lengths of children that do not exist.
+     */
     Tensor<T, Rank> read(ValueView view) const
         requires(std::is_arithmetic_v<T> || std::same_as<T, std::string>)
     {
@@ -2700,6 +3633,13 @@ struct converter<Tensor<T, Rank>>
         return Tensor<T, Rank>{shape, std::move(data)};
     }
 
+    /**
+     * @brief Serializes tensor data as nested arrays in logical dimension order.
+     * @param value Tensor with consistent shape and row-major element storage.
+     * @return An owning nested array Value; leaves use their default converters.
+     * @throws Error For shape overflow or a shape/data-count mismatch.
+     * Element-converter errors propagate. Empty axes cannot encode deeper extents.
+     */
     Value write(const Tensor<T, Rank>& value) const
     {
         if (detail::tensor_element_count(value.shape()) != value.data().size())
@@ -2716,6 +3656,15 @@ struct converter<std::vector<T, Allocator>>
 {
     using container_type = std::vector<T, Allocator>;
 
+    /**
+     * @brief Reads array elements into an owning sequence in input order.
+     * @tparam Conversion Element reader, defaulting to converter<T>.
+     * @param view Borrowed array with each element convertible to T.
+     * @param conversion Borrowed policy for T, or recursively for supported nested elements.
+     * @return A new container preserving element order and owning its converted values.
+     * @throws Error If input is not an array or an element cannot be converted.
+     * The result uses a default-constructed allocator and accepts any array length.
+     */
     template <typename Conversion = converter<T>>
         requires detail::ReadableAs<T, Conversion>
     container_type read(ValueView view, const Conversion& conversion = {}) const
@@ -2727,6 +3676,14 @@ struct converter<std::vector<T, Allocator>>
         return result;
     }
 
+    /**
+     * @brief Serializes each element into an owning array in sequence order.
+     * @tparam Conversion Element writer, defaulting to converter<T>.
+     * @param value Source sequence, borrowed for the call.
+     * @param conversion Borrowed policy for T or supported nested elements.
+     * @return An array Value with one independently converted value per source element.
+     * Converter exceptions propagate; no array length or element schema is inferred.
+     */
     template <typename Conversion = converter<T>>
         requires detail::WritableAs<T, Conversion>
     Value write(const container_type& value, const Conversion& conversion = {}) const
@@ -2745,6 +3702,16 @@ struct converter<std::array<T, N>>
 {
     using container_type = std::array<T, N>;
 
+    /**
+     * @brief Reads array elements into an owning sequence in input order.
+     * @tparam Conversion Element reader, defaulting to converter<T>.
+     * @param view Borrowed array with each element convertible to T.
+     * @param conversion Borrowed policy for T, or recursively for supported nested elements.
+     * @return A new container preserving element order and owning its converted values.
+     * @throws Error If input is not an array or an element cannot be converted.
+     * Exactly N entries are required, otherwise Error is thrown. Elements are constructed
+     * directly from conversion results; T need not have a default constructor.
+     */
     template <typename Conversion = converter<T>>
         requires detail::ReadableAs<T, Conversion>
     container_type read(ValueView view, const Conversion& conversion = {}) const
@@ -2758,6 +3725,14 @@ struct converter<std::array<T, N>>
         }(std::make_index_sequence<N>{});
     }
 
+    /**
+     * @brief Serializes each element into an owning array in sequence order.
+     * @tparam Conversion Element writer, defaulting to converter<T>.
+     * @param value Source sequence, borrowed for the call.
+     * @param conversion Borrowed policy for T or supported nested elements.
+     * @return An array Value with one independently converted value per source element.
+     * Converter exceptions propagate; no array length or element schema is inferred.
+     */
     template <typename Conversion = converter<T>>
         requires detail::WritableAs<T, Conversion>
     Value write(const container_type& value, const Conversion& conversion = {}) const
@@ -2776,6 +3751,16 @@ struct converter<std::map<std::string, T, Compare, Allocator>>
 {
     using container_type = std::map<std::string, T, Compare, Allocator>;
 
+    /**
+     * @brief Reads each table entry into an owning string-keyed container.
+     * @tparam Conversion Mapped-value reader, defaulting to converter<T>.
+     * @param view Borrowed table; keys are copied verbatim and values converted independently.
+     * @param conversion Borrowed policy for T, or recursively for supported nested elements.
+     * @return A new container with default-constructed policy/allocator state.
+     * @throws Error If input is not a table or an entry cannot be converted.
+     * Conversion order follows the table's unspecified iteration order; output ordering
+     * follows the destination container's policy. No schema is inferred.
+     */
     template <typename Conversion = converter<T>>
         requires detail::ReadableAs<T, Conversion>
     container_type read(ValueView view, const Conversion& conversion = {}) const
@@ -2786,6 +3771,14 @@ struct converter<std::map<std::string, T, Compare, Allocator>>
         return result;
     }
 
+    /**
+     * @brief Serializes the mapped values while preserving each string key.
+     * @tparam Conversion Mapped-value writer, defaulting to converter<T>.
+     * @param value Source container, borrowed for the call.
+     * @param conversion Borrowed policy for T or supported nested elements.
+     * @return An owning table Value; the source comparator/hasher is not serialized.
+     * Converter exceptions propagate. Field constraints require a separate schema or binding.
+     */
     template <typename Conversion = converter<T>>
         requires detail::WritableAs<T, Conversion>
     Value write(const container_type& value, const Conversion& conversion = {}) const
@@ -2804,6 +3797,16 @@ struct converter<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
 {
     using container_type = std::unordered_map<std::string, T, Hash, Equal, Allocator>;
 
+    /**
+     * @brief Reads each table entry into an owning string-keyed container.
+     * @tparam Conversion Mapped-value reader, defaulting to converter<T>.
+     * @param view Borrowed table; keys are copied verbatim and values converted independently.
+     * @param conversion Borrowed policy for T, or recursively for supported nested elements.
+     * @return A new container with default-constructed policy/allocator state.
+     * @throws Error If input is not a table or an entry cannot be converted.
+     * Conversion order follows the table's unspecified iteration order; output ordering
+     * follows the destination container's policy. No schema is inferred.
+     */
     template <typename Conversion = converter<T>>
         requires detail::ReadableAs<T, Conversion>
     container_type read(ValueView view, const Conversion& conversion = {}) const
@@ -2816,6 +3819,14 @@ struct converter<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
         return result;
     }
 
+    /**
+     * @brief Serializes the mapped values while preserving each string key.
+     * @tparam Conversion Mapped-value writer, defaulting to converter<T>.
+     * @param value Source container, borrowed for the call.
+     * @param conversion Borrowed policy for T or supported nested elements.
+     * @return An owning table Value; the source comparator/hasher is not serialized.
+     * Converter exceptions propagate. Field constraints require a separate schema or binding.
+     */
     template <typename Conversion = converter<T>>
         requires detail::WritableAs<T, Conversion>
     Value write(const container_type& value, const Conversion& conversion = {}) const
@@ -2848,6 +3859,12 @@ namespace tiny_schema
  * Callbacks and converters are owned by value and must be copyable; captured
  * references must remain valid. No global registration occurs. read()/write()
  * also make the binding a converter for nested fields and Config::get<T>().
+ * @tparam T Application record type; no inheritance or schema methods are required.
+ *
+ * Choose field(declaration, member) for direct storage, field(declaration, getter,
+ * setter) for properties, and a converter overload for application-specific value
+ * representations. Each declaration's name is its config key; the C++ member name
+ * is independent. Fluent methods mutate this binding and return a reference to it.
  */
 template <typename T>
 class RecordBinding
@@ -2857,11 +3874,36 @@ class RecordBinding
 
     /**
      * @brief Declares a field using a member pointer or getter and default conversion.
+     * @tparam Getter Member pointer or copyable callable, inferred from getter.
+     * @param declaration Config key, value type, defaults, and constraints to add.
+     * @param getter Member pointer or callable accepting const T& when writing.
+     *               Its value type, with references and cv-qualifiers removed,
+     *               selects converter<Member>.
+     * @return This binding, for further field declarations or validators.
      *
-     * The getter must read from const T&. If invocation on T& yields an assignable
-     * reference with a reader, loading assigns through it automatically. Otherwise
-     * this is a serialization-only field and loading requires construct().
-     * @throws Error If the resulting schema declaration is invalid.
+     * A writable member pointer supports both directions. A callable also supports
+     * automatic loading if invoking it on T& returns an assignable lvalue reference
+     * and its value type has a bidirectional default converter. A getter returning
+     * a value or a const reference supports serialization; supply construct() to
+     * load a record containing such a field, or use the getter/setter overload.
+     *
+     * Loading without construct() starts with T{}, then assigns present fields by
+     * their declared names. An absent optional field keeps its C++ initial value;
+     * a schema default counts as present. Writing always invokes every getter.
+     * The getter is stored by value and must be callable on a const record.
+     * @throws Error If adding the declaration produces an invalid schema, including
+     *               a duplicate name. Accessors are not invoked by field().
+     * @code
+     * struct Settings { int steps = 10; };
+     * auto settings = bind<Settings>()
+     *     .field(Field::Int("iterations").min(0), &Settings::steps);
+     * // The config key is "iterations"; the member is Settings::steps.
+     *
+     * // A reference-returning getter can provide the same writable access:
+     * auto indirect = bind<Settings>().field(
+     *     Field::Int("iterations"),
+     *     [](auto& value) -> auto& { return value.steps; });
+     * @endcode
      */
     template <typename Getter>
     RecordBinding& field(Field declaration, Getter getter)
@@ -2886,9 +3928,31 @@ class RecordBinding
 
     /**
      * @brief Binds a property using the getter's value type and its default converter.
+     * @tparam Getter Copyable getter callable or const member-function pointer.
+     * @tparam Setter Copyable setter callable or member-function pointer.
+     * @param declaration Config key, type, defaults, and constraints for the property.
+     * @param getter Invoked on const T& during serialization; its unqualified return
+     *               type selects the value type and converter<Member>.
+     * @param setter Invoked on T& and the converted value during automatic loading.
+     * @return This binding, for chaining.
      *
      * The setter is invoked as setter(T&, converted_value), or as a member function
      * taking the value. Its return value is ignored. Missing optional fields skip it.
+     * Setters run in declaration order after validation and default insertion;
+     * construct() replaces this automatic assignment process entirely.
+     * Both callbacks are stored by value. Exceptions they throw during conversion
+     * may propagate unchanged when calling the binding directly.
+     * @throws Error If the resulting schema declaration is invalid.
+     * @code
+     * struct Thermostat {
+     *     double temperature() const { return kelvin; }
+     *     void set_temperature(double value) { kelvin = value; }
+     *     double kelvin = 300.0;
+     * };
+     * auto thermostat = bind<Thermostat>().field(
+     *     Field::Float("temperature").greater_than(0.0),
+     *     &Thermostat::temperature, &Thermostat::set_temperature);
+     * @endcode
      */
     template <typename Getter, typename Setter>
         requires std::invocable<Setter&, T&,
@@ -2902,9 +3966,34 @@ class RecordBinding
 
     /**
      * @brief Binds a property using an owned local converter for reading and writing.
+     * @tparam Getter Copyable getter accepting const T&.
+     * @tparam Setter Copyable setter accepting T& and the getter's value type.
+     * @tparam Conversion Copyable conversion policy, inferred from conversion.
+     * @param declaration Schema for the serialized representation, not the C++ type.
+     * @param getter Provides the application value to serialize.
+     * @param setter Receives the converted application value when the key is present.
+     * @param conversion Reader and writer for the complete property, or an element
+     *                   converter composed through supported arrays and maps.
+     * @return This binding, for chaining.
      *
      * A converter for the entire property takes precedence over recursive element
      * conversion. Record and tagged bindings can be supplied as converters too.
+     * The binding owns copies of all three objects; reference captures must outlive
+     * it. The field schema and the converter's own validation both apply. As with
+     * the default-converter setter overload, construct() bypasses the setter.
+     * @throws Error If the resulting schema declaration is invalid. Converters and
+     *               accessors run only when reading or writing a record.
+     * @code
+     * struct Length { double metres; };
+     * struct Segment { Length length{1.0}; };
+     * auto length = make_converter<Length>(
+     *     [](ValueView value) { return Length{value.as<double>()}; },
+     *     [](const Length& value) { return to_value(value.metres); });
+     * auto segment = bind<Segment>().field(
+     *     Field::Float("length").min(0.0),
+     *     [](const Segment& value) { return value.length; },
+     *     [](Segment& value, Length length) { value.length = length; }, length);
+     * @endcode
      */
     template <typename Getter, typename Setter, typename Conversion>
         requires std::invocable<Setter&, T&,
@@ -2924,7 +4013,31 @@ class RecordBinding
         return add_field(std::move(declaration), std::move(access));
     }
 
-    /// @brief Binds a writable member with an explicit local converter.
+    /**
+     * @brief Binds a writable data member with a local conversion policy.
+     * @tparam Member Member value type, inferred from the member pointer.
+     * @tparam Owner Class declaring the member; T or an accessible base of T.
+     * @tparam Conversion Copyable policy supporting reads and writes for Member,
+     *                    directly or through supported container composition.
+     * @param declaration Schema for the member's serialized representation.
+     * @param member Writable data-member pointer. Reading assigns the converted
+     *               value to this member; writing borrows it from const T&.
+     * @param conversion Local converter or binding, copied into this binding.
+     * @return This binding, for chaining.
+     *
+     * Use this overload to adapt an external domain type without changing that
+     * type or specializing converter<T>. For a container member, an element
+     * binding can be supplied and is applied recursively. Absent optional entries
+     * retain the member's initial value; schema defaults are assigned normally.
+     * @throws Error If the resulting schema declaration is invalid.
+     * @code
+     * struct Child { int count = 0; };
+     * struct Parent { Child child; };
+     * auto child = bind<Child>().field(Field::Int("count"), &Child::count);
+     * auto parent = bind<Parent>().field(
+     *     Field::Table("child", child.schema()), &Parent::child, child);
+     * @endcode
+     */
     template <typename Member, typename Owner, typename Conversion>
         requires std::is_assignable_v<Member&, Member> && detail::ReadableAs<Member, Conversion> &&
                  detail::WritableAs<Member, Conversion>
@@ -2935,7 +4048,30 @@ class RecordBinding
             { value.*member = std::move(child); }, std::move(conversion));
     }
 
-    /// @brief Binds one indexed member element; both directions check bounds.
+    /**
+     * @brief Maps one named config field to an element of an indexed data member.
+     * @tparam Member Member container type, inferred from member.
+     * @tparam Owner Class declaring the member; T or an accessible base of T.
+     * @param declaration Schema for this one element, including its config key.
+     * @param member Pointer to a member supporting std::size() and operator[].
+     * @param index Zero-based element position, captured by value.
+     * @return This binding, for chaining.
+     *
+     * Works with C arrays, std::array, std::vector, and compatible application
+     * containers. The element uses its default converter. Automatic loading needs
+     * a writable lvalue element; the container must already be large enough in
+     * T{}. The binding never resizes it. Serialization also checks the actual size.
+     * A getter/setter overload can provide custom resizing or element conversion.
+     * @throws Error When adding an invalid declaration. Reading or writing throws
+     *               Error if index is outside the member's current bounds.
+     * @code
+     * struct Frame { int atoms[3]{}; };
+     * auto frame = bind<Frame>()
+     *     .field(Field::Int("i").min(0), &Frame::atoms, 0)
+     *     .field(Field::Int("j").min(0), &Frame::atoms, 1)
+     *     .field(Field::Int("k").min(0), &Frame::atoms, 2);
+     * @endcode
+     */
     template <typename Member, typename Owner>
     RecordBinding& field(Field declaration, Member Owner::* member, std::size_t index)
     {
@@ -2951,11 +4087,22 @@ class RecordBinding
 
     /**
      * @brief Replaces automatic field assignment with a custom constructor callback.
+     * @param constructor Copyable callable receiving const Config& and returning T.
+     *                    Replaces any previously installed constructor.
+     * @return This binding, for chaining.
      *
      * The callback receives a Config validated against this binding's schema and
      * returns T. Use for immutable or non-default-constructible records. Getters
      * still define serialization. The callback must not retain config references.
      * @throws Error If the supplied callback is empty.
+     * @code
+     * struct Point { const double x; };
+     * auto point = bind<Point>()
+     *     .field(Field::Float("x"), &Point::x)
+     *     .construct([](const Config& config) {
+     *         return Point{config.get<double>("x")};
+     *     });
+     * @endcode
      */
     RecordBinding& construct(std::function<T(const Config&)> constructor)
     {
@@ -2967,12 +4114,21 @@ class RecordBinding
 
     /**
      * @brief Adds a cross-field check to the payload schema and returns this binding.
+     * @param validator Copyable callable accepting const Config&; return normally
+     *                  to accept the values, or throw to reject them.
+     * @return This binding, for chaining. Checks run in the order added.
      *
      * The callback receives normalized values after defaults and nested validation.
      * It runs when the schema is used, including from_config() and to_config().
      * Throw to reject a config; schema validation preserves the cause inside Error.
      * Callbacks are owned, must be copyable, and must tolerate repeated validation.
      * @throws Error If the callback is empty.
+     * @code
+     * binding.add_validator([](const Config& config) {
+     *     if (config.get<int>("start") > config.get<int>("end"))
+     *         throw Error("start must not exceed end");
+     * });
+     * @endcode
      */
     RecordBinding& add_validator(std::function<void(const Config&)> validator)
     {
@@ -2980,7 +4136,16 @@ class RecordBinding
         return *this;
     }
 
-    /// @brief Normalizes the borrowed table directly, then constructs the record.
+    /**
+     * @brief Implements the converter read operation for this record.
+     * @param view Borrowed table to normalize; its path prefixes diagnostics.
+     * @return An owning T constructed from values validated by this binding.
+     * @throws Error For a non-table, invalid data, or unavailable automatic
+     *               construction. User construction/accessor exceptions may propagate.
+     * The view is used only during the call. Custom constructors must not retain
+     * references to their temporary Config. Config::get<T>(name, binding) and
+     * nested binding fields call this operation; direct Config input uses from_config().
+     */
     T read(ValueView view) const
     {
         view.as_table();
@@ -2988,13 +4153,26 @@ class RecordBinding
         return construct_normalized(validated);
     }
 
-    /// @brief Converter entry point: returns the validated payload as an owned Value.
+    /**
+     * @brief Implements the converter write operation for this record.
+     * @param value Record whose declared getters provide the payload entries.
+     * @return An owned table Value, normalized and validated by this binding.
+     * @throws Error On validation failure. Getter/converter exceptions may propagate.
+     * Equivalent in content to to_config(value); use to_value(value, binding) to
+     * write through the common converter interface. No discriminator is added.
+     */
     Value write(const T& value) const
     {
         return Value{to_config(value).values()};
     }
 
-    /// @brief Returns a copy of the payload schema built from the field declarations.
+    /**
+     * @brief Exports the payload schema, including defaults and validators.
+     * @return A copy suitable for Config construction or Field::Table declarations.
+     * Top-level fields and validators are copied; nested schema/type pointers retain
+     * their shared ownership. This is not a recursive deep copy. The schema contains
+     * no discriminator; a TaggedBinding adds one when it owns this payload.
+     */
     Schema schema() const
     {
         return schema_;
@@ -3002,6 +4180,10 @@ class RecordBinding
 
     /**
      * @brief Validates and constructs a record without changing the source config.
+     * @param config Source values; may have been normalized with a different schema.
+     * @return An owning T made by construct(), or T{} with named field assignments.
+     * This binding's schema is applied even when config was already validated.
+     * Defaults and validators run before the constructor or setters are invoked.
      * @throws Error On validation failure or when automatic construction is
      *               unavailable and no construct() callback was supplied.
      * @note User callback exceptions may propagate unchanged.
@@ -3012,7 +4194,15 @@ class RecordBinding
         return construct_normalized(validated);
     }
 
-    /// @brief Serializes every declared field and validates the resulting payload.
+    /**
+     * @brief Serializes every declared field and validates the resulting payload.
+     * @param value Source record, borrowed while its getters and converters run.
+     * @return An independent Config containing the normalized payload.
+     * Every field is written, including optional fields; optional() controls input
+     * absence and does not suppress a getter. Custom construct() callbacks are not
+     * involved in serialization. Cross-field validators also apply to this output.
+     * @throws Error On invalid output. Getter/converter exceptions may propagate.
+     */
     Config to_config(const T& value) const
     {
         return Config(serialize_fields(value), schema_);
@@ -3085,6 +4275,10 @@ class RecordBinding
 
 /**
  * @brief Starts a local record binding; T needs no tiny_schema methods.
+ * @tparam T Record type. Automatic loading requires T{} and writable fields;
+ *           use construct() for other construction policies.
+ * @return An empty binding by value. Store the result of the fluent expression
+ *         with auto; callbacks and declarations belong to that binding.
  * @code
  * auto point = bind<Point>()
  *     .field(Field::Float("x"), &Point::x)
@@ -3104,13 +4298,20 @@ RecordBinding<T> bind()
  * Base must have a virtual destructor and kind() returning a string-like tag.
  * Serialization checks the concrete type with dynamic_cast, requiring RTTI.
  * read()/write() implement the converter contract for std::unique_ptr<Base>.
+ * @tparam Base Polymorphic base with a virtual destructor and kind() for writing.
  */
 template <typename Base>
     requires std::has_virtual_destructor_v<Base>
 class TaggedBinding
 {
    public:
-    /// @brief Chooses the discriminator field; an empty name throws Error.
+    /**
+     * @brief Creates a tagged binding with no cases yet.
+     * @param discriminator Name of the string key used to select a concrete payload.
+     * @throws Error If discriminator is empty.
+     * Add at least one case before requesting a schema or performing conversions.
+     * Normally constructed through tagged<Base>("kind").
+     */
     explicit TaggedBinding(std::string discriminator) : discriminator_(std::move(discriminator))
     {
         if (discriminator_.empty())
@@ -3120,6 +4321,16 @@ class TaggedBinding
 
     /**
      * @brief Adds an owned payload binding for a derived type and its tag.
+     * @tparam T Publicly derived concrete type, inferred from binding.
+     * @param tag Nonempty, unique discriminator value; must match T::kind() when
+     *            an instance of T is serialized under this case.
+     * @param binding Payload-only record binding, copied/moved into this binding.
+     *                It must not declare the discriminator key itself.
+     * @return This tagged binding, for adding more cases or validators.
+     * Reading uses the tag in the config. Writing uses value.kind() and verifies
+     * that the value can be dynamic_cast to the corresponding concrete type.
+     * Later changes to the supplied record binding's top-level declarations do not
+     * add fields here; nested schema pointers retain their shared ownership.
      * @throws Error For duplicate tags or invalid schemas, including payloads
      *               that declare the discriminator themselves.
      */
@@ -3147,6 +4358,9 @@ class TaggedBinding
 
     /**
      * @brief Adds a check of the discriminator and selected normalized payload.
+     * @param validator Copyable callable accepting const Config& with both payload
+     *                  fields and the discriminator. Throw to reject the table.
+     * @return This binding, for chaining; callbacks run in the order added.
      *
      * Runs after the selected case's schema validators during loading, saving,
      * and direct use of schema(). Callbacks are owned and must be copyable and
@@ -3159,7 +4373,14 @@ class TaggedBinding
         return *this;
     }
 
-    /// @brief Returns a Schema::Tagged describing the discriminator and all cases.
+    /**
+     * @brief Exports a Schema::Tagged describing the discriminator and all cases.
+     * @return A schema with copied case records and validators. Immediate case fields
+     *         can be edited independently; deeper nested schema/type pointers are shared.
+     * @throws Error If no cases have been added.
+     * Use in Config construction or a containing Field::Table when only the schema
+     * is needed. This operation does not construct an application object.
+     */
     Schema schema() const
     {
         require_cases();
@@ -3173,10 +4394,14 @@ class TaggedBinding
 
     /**
      * @brief Dispatches by tag and constructs an owned concrete value.
+     * @param config Source table containing the string discriminator and payload.
+     * @return A non-null unique_ptr<Base> owning the selected derived object.
      *
      * Validates the selected schema once, then removes the discriminator before
      * constructing the payload. The source config is unchanged.
      * @throws Error For missing/invalid/unknown tags or invalid payloads.
+     * @note Also rejects an empty binding. Case constructors and setters can propagate
+     *       their own exceptions; they receive the payload without the discriminator.
      */
     std::unique_ptr<Base> from_config(const Config& config) const
     {
@@ -3184,7 +4409,14 @@ class TaggedBinding
         return construct_normalized(Config(config.values(), schema_));
     }
 
-    /// @brief Converter entry point for an owning polymorphic value from a table.
+    /**
+     * @brief Implements converter reading for an owned polymorphic value.
+     * @param view Borrowed table with discriminator and payload; path is used in errors.
+     * @return A unique_ptr<Base> owning the selected concrete object.
+     * @throws Error For a non-table, missing/unknown tag, invalid payload, or no cases.
+     * Case construction exceptions may propagate. Used by
+     * config.get<std::unique_ptr<Base>>(name, binding); the view is not retained.
+     */
     std::unique_ptr<Base> read(ValueView view) const
     {
         require_cases();
@@ -3193,7 +4425,13 @@ class TaggedBinding
             Config(view.value().get<TableValue>(), schema_, std::string{view.path()}));
     }
 
-    /// @brief Serializes an owned polymorphic value; a null pointer throws Error.
+    /**
+     * @brief Implements converter writing for a polymorphic owning pointer.
+     * @param value Non-null pointer, borrowed without transferring ownership.
+     * @return A validated, owning table Value with its discriminator inserted.
+     * @throws Error For null, an unknown kind(), a case/type mismatch, or invalid output.
+     * Calls to_config(*value); getters and converters can propagate their own exceptions.
+     */
     Value write(const std::unique_ptr<Base>& value) const
     {
         if (!value)
@@ -3203,6 +4441,10 @@ class TaggedBinding
 
     /**
      * @brief Selects by kind(), serializes the payload, and adds the discriminator.
+     * @param value Concrete object viewed through Base; kind() must name a registered case.
+     * @return An independent Config containing the discriminator and validated payload.
+     * The selected payload's validators run before the tagged binding's validators.
+     * This overload accepts a reference; write() accepts std::unique_ptr<Base>.
      * @throws Error For unknown tags, a tag/concrete-type mismatch, or invalid data.
      */
     Config to_config(const Base& value) const
@@ -3253,7 +4495,20 @@ class TaggedBinding
     Schema schema_;
 };
 
-/// @brief Starts a tagged binding; add concrete payloads with add_case().
+/**
+ * @brief Starts a local polymorphic binding selected by a string config entry.
+ * @tparam Base Base class with a virtual destructor and string-like kind() result.
+ * @param discriminator Config key owned by this binding, commonly "kind" or "type".
+ * @return An empty TaggedBinding<Base>; add at least one payload with add_case().
+ * @throws Error If discriminator is empty.
+ * @code
+ * auto frames = tagged<MoleculeFrame>("kind")
+ *     .add_case("three_atom", three_atom_binding())
+ *     .add_case("water_frame", water_frame_binding());
+ * auto frame = frames.from_config(config); // std::unique_ptr<MoleculeFrame>
+ * auto saved = frames.to_config(*frame);   // Includes "kind".
+ * @endcode
+ */
 template <typename Base>
 TaggedBinding<Base> tagged(std::string discriminator)
 {
@@ -3277,7 +4532,14 @@ namespace tiny_schema
 {
 namespace toml
 {
-/** @brief Copies a parsed TOML table into the format-independent value model. */
+/**
+ * @brief Copies a parsed TOML table into the format-independent value model.
+ * @param tbl Parsed toml++ table, borrowed only during the call.
+ * @return An independent TableValue containing nested arrays/tables and supported scalars.
+ * @throws Error For unsupported scalar kinds, including TOML dates and times.
+ * Does not apply a schema. Use Config(to_raw_parameters(tbl), schema) to normalize
+ * and validate in-memory TOML. Integer and floating-point kinds remain distinct.
+ */
 inline TableValue to_raw_parameters(const ::toml::table& tbl);
 
 namespace detail
@@ -3338,7 +4600,14 @@ inline TableValue to_raw_parameters(const ::toml::table& tbl)
     return values;
 }
 
-/** @brief Parses a TOML file into raw values without applying a schema. */
+/**
+ * @brief Parses a TOML file into raw values without applying a schema.
+ * @param filename Filesystem path; relative paths use the process's working directory.
+ * @return An owning TableValue, independent of the file and parser storage.
+ * @throws Error On read/parse failure or unsupported TOML values. The filename is
+ *               included and the original exception is nested; use format_error().
+ * Use load(filename, binding) to parse, validate, and construct an object in one call.
+ */
 inline TableValue from_file(const std::string_view filename)
 {
     try
@@ -3354,7 +4623,22 @@ inline TableValue from_file(const std::string_view filename)
 
 /**
  * @brief Loads a table under an explicit schema, then uses the default or local converter.
- * Converters do not infer schema constraints.
+ * @tparam T Result type, selected explicitly by the caller.
+ * @tparam Conversion Read policy, inferred from conversion or defaulting to converter<T>.
+ * @param filename TOML input path, relative to the working directory if not absolute.
+ * @param schema Contract applied to the parsed root table before conversion.
+ * @param conversion Borrowed read policy for the whole T or supported container elements.
+ * @return The converted T. Custom converters must not retain references to the
+ *         temporary parsed/normalized values after this call returns.
+ * @throws Error On parsing, validation, or conversion failure, nesting the cause
+ *               under a message containing filename.
+ * The supplied schema and any schema enforced by conversion both apply. If a
+ * binding alone defines the complete contract, load(filename, binding) applies
+ * it without this independent initial validation step.
+ * @code
+ * auto config = tiny_schema::toml::load<Config>("input.toml", schema);
+ * auto settings = tiny_schema::toml::load<Settings>("input.toml", schema, converter);
+ * @endcode
  */
 template <typename T, typename Conversion = converter<T>>
     requires tiny_schema::detail::ReadableAs<T, Conversion>
@@ -3373,7 +4657,15 @@ T load(std::string_view filename, const Schema& schema, const Conversion& conver
     }
 }
 
-/** @brief Loads with T::schema() and the type's default converter. */
+/**
+ * @brief Loads a domain type that supplies a static schema() method.
+ * @tparam T Type with T::schema() convertible to Schema and a default readable converter<T>.
+ * @param filename Input TOML path.
+ * @return T after validation with T::schema() and reading through converter<T>.
+ * @throws Error For failures inside the explicit-schema load operation, with filename
+ *               and nested cause. Exceptions from evaluating T::schema() propagate.
+ * Use load(filename, binding) for types described by an external binding.
+ */
 template <typename T>
     requires tiny_schema::detail::ReadableAs<T, converter<T>> && requires {
         { T::schema() } -> std::convertible_to<Schema>;
@@ -3406,14 +4698,37 @@ auto load_binding(std::string_view filename, const Binding& binding)
 }
 }  // namespace detail
 
-/** @brief Loads a record using the binding's schema and conversion in one operation. */
+/**
+ * @brief Loads a record using one binding for root validation and construction.
+ * @tparam T Record type, inferred from binding.
+ * @param filename Input TOML path.
+ * @param binding Record binding, borrowed for the call; supplies fields, defaults,
+ *                validators, converters, and the construction policy.
+ * @return An owning T; no explicit load<T> argument is needed.
+ * @throws Error On file, schema, value, or construction failure, with filename and nested cause.
+ * Root validators run once in this operation. Nested bindings still enforce their
+ * own contracts independently of their containing field declarations.
+ * @code
+ * auto settings = tiny_schema::toml::load("input.toml", settings_binding);
+ * @endcode
+ */
 template <typename T>
 T load(std::string_view filename, const RecordBinding<T>& binding)
 {
     return detail::load_binding(filename, binding);
 }
 
-/** @brief Loads an owned polymorphic value using the tagged binding's schema. */
+/**
+ * @brief Loads and dispatches a polymorphic root table through a tagged binding.
+ * @tparam Base Polymorphic base with a virtual destructor, inferred from binding.
+ * @param filename Input TOML path; the root must contain the binding's discriminator.
+ * @param binding Tagged binding with at least one payload case, borrowed for the call.
+ * @return A unique_ptr<Base> owning the selected concrete object.
+ * @throws Error On file/conversion failure, including missing or unknown tags;
+ *               filename and the nested cause are preserved.
+ * The selected payload's validators run before the tagged validators. Payload
+ * construction receives the normalized fields with the discriminator removed.
+ */
 template <typename Base>
     requires std::has_virtual_destructor_v<Base>
 std::unique_ptr<Base> load(std::string_view filename, const TaggedBinding<Base>& binding)
@@ -3421,7 +4736,13 @@ std::unique_ptr<Base> load(std::string_view filename, const TaggedBinding<Base>&
     return detail::load_binding(filename, binding);
 }
 
-// Convert values to an independent TOML tree. Tables also represent named maps.
+/**
+ * @brief Copies a raw schema-value table into a toml++ tree.
+ * @param values Input table, including any nested arrays or tables.
+ * @return An independent ::toml::table. Named maps are represented as TOML tables.
+ * No schema is applied, and source formatting/comments are not represented in Value.
+ * Use the converter overload for application objects or Config.
+ */
 inline ::toml::table to_table(const TableValue& values);
 
 namespace detail
@@ -3474,7 +4795,17 @@ inline ::toml::table to_table(const TableValue& values)
     return result;
 }
 
-/** @brief Serializes through a converter; the converted root must be a table. */
+/**
+ * @brief Converts an application value to an independent TOML table.
+ * @tparam T Source type, inferred from value.
+ * @tparam Conversion Write policy, inferred or defaulting to converter<T>.
+ * @param value Source object, borrowed during conversion.
+ * @param conversion Local writer or binding; its output must be a table Value.
+ * @return A ::toml::table suitable for further toml++ processing.
+ * @throws Error If the converter produces a scalar/array root. Other converter
+ *               exceptions propagate unchanged; a binding also validates its output.
+ * Example: tiny_schema::toml::to_table(settings, settings_binding).
+ */
 template <typename T, typename Conversion = converter<T>>
     requires(tiny_schema::detail::WritableAs<T, Conversion>)::toml::table
 to_table(const T& value, const Conversion& conversion = {})
@@ -3485,7 +4816,16 @@ to_table(const T& value, const Conversion& conversion = {})
     return to_table(encoded.template get<TableValue>());
 }
 
-/** @brief Formats the same converter-produced table used by to_table() and write_file(). */
+/**
+ * @brief Serializes an object or configuration as TOML text.
+ * @tparam T Source type, inferred from value.
+ * @tparam Conversion Write policy, inferred or defaulting to converter<T>.
+ * @param value Object whose representation must have a table at its root.
+ * @param conversion Borrowed local writer or binding; omitted for default conversion.
+ * @return An owning TOML string formatted by toml++; original comments/layout are not retained.
+ * @throws Error If the converted root is not a table or binding validation fails.
+ * Other conversion/formatting exceptions propagate. No file is written.
+ */
 template <typename T, typename Conversion = converter<T>>
     requires(tiny_schema::detail::WritableAs<T, Conversion>)
 std::string to_string(const T& value, const Conversion& conversion = {})
@@ -3496,8 +4836,22 @@ std::string to_string(const T& value, const Conversion& conversion = {})
     return output.str();
 }
 
-// Creates or overwrites the file. I/O failures (including close) are reported;
-// writing is not atomic, so an I/O failure may leave a partial file.
+/**
+ * @brief Creates or overwrites a file with the object's TOML representation.
+ * @tparam T Source type, inferred from value.
+ * @tparam Conversion Write policy, inferred or defaulting to converter<T>.
+ * @param value Source object or Config, borrowed during serialization.
+ * @param filename Destination path; existing contents are replaced after conversion succeeds.
+ * @param conversion Local writer or binding; the output root must be a table.
+ * @throws Error On conversion, formatting, open, write, or close failure; includes
+ *               filename and nests the original cause for format_error().
+ * Conversion finishes before the file is opened, so a conversion error leaves an
+ * existing file untouched. Writing is not atomic: an I/O failure may leave a partial
+ * file. Parent directories must already exist.
+ * @code
+ * tiny_schema::toml::write_file(settings, "resolved.toml", settings_binding);
+ * @endcode
+ */
 template <typename T, typename Conversion = converter<T>>
     requires(tiny_schema::detail::WritableAs<T, Conversion>)
 void write_file(const T& value, std::string_view filename, const Conversion& conversion = {})

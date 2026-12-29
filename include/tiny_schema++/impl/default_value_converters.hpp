@@ -57,12 +57,29 @@ template <typename T>
     requires(std::is_arithmetic_v<T> || std::same_as<T, std::string>)
 struct converter<T>
 {
+    /**
+     * @brief Reads one scalar into an owning arithmetic or string value.
+     * @param view Scalar input and its diagnostic path, borrowed during the call.
+     * @return The requested T; integers and floating-point values require their own
+     *         stored kinds. No string parsing or conversion between scalar kinds is performed.
+     * @throws Error For a non-scalar, incompatible kind, or value outside T's numeric range.
+     * Range checking does not guarantee exact floating-point precision after narrowing.
+     * Schema constraints, including finite-value checks, belong to Config validation.
+     */
     T read(ValueView view) const
     {
         if (!view.value().holds<Scalar>())
             throw Error("Expected a scalar at '" + std::string{view.path()} + "'");
         return detail::read_scalar<T>(view.value().get<Scalar>(), view.path());
     }
+    /**
+     * @brief Copies an arithmetic or string value into its scalar representation.
+     * @param value Input; integral types become int64_t, floating types double,
+     *              while bool and std::string keep their distinct kinds.
+     * @return An owning scalar Value, without applying field constraints.
+     * @throws Error For integers outside signed 64-bit range or wider floating inputs
+     *               outside double's range. Floating precision can be reduced by conversion.
+     */
     Value write(const T& value) const
     {
         if constexpr (std::is_integral_v<T> && !std::same_as<T, bool>)
@@ -96,6 +113,13 @@ template <typename T>
              (std::is_array_v<T> && std::same_as<std::remove_extent_t<T>, char>))
 struct converter<T>
 {
+    /**
+     * @brief Copies borrowed text into an owning string scalar.
+     * @param value A string_view or a non-null, null-terminated C string/character array.
+     * @return A Value that owns its text and can outlive the source.
+     * A string_view preserves its explicit length. Reading borrowed string types is not
+     * provided; request std::string with get/as instead.
+     */
     Value write(const T& value) const
     {
         return Value{Scalar{std::string{value}}};
@@ -106,6 +130,13 @@ struct converter<T>
 template <typename T, std::size_t Extent>
 struct converter<std::span<T, Extent>>
 {
+    /**
+     * @brief Copies span elements into an owning array using their default converters.
+     * @param values Borrowed sequence, needed only during this call; order is preserved.
+     * @return An array Value independent of the span and its storage.
+     * Element-converter exceptions propagate. Reading into a span is not provided;
+     * use an owning destination type or an application converter.
+     */
     Value write(std::span<T, Extent> values) const
     {
         ArrayValue result;
@@ -119,10 +150,22 @@ struct converter<std::span<T, Extent>>
 template <>
 struct converter<Value>
 {
+    /**
+     * @brief Deep-copies a viewed value without converting its representation.
+     * @param view Borrowed scalar, array, or table to copy.
+     * @return An independent Value; changes to its nested storage do not affect the source.
+     * No schema is applied, even when the source view contains raw parser output.
+     */
     Value read(ValueView view) const
     {
         return view.value();
     }
+    /**
+     * @brief Deep-copies an existing schema value.
+     * @param value Source tree, left unchanged.
+     * @return An independent Value with the same scalar kinds and nested contents.
+     * No schema validation or normalization is performed.
+     */
     Value write(const Value& value) const
     {
         return value;
@@ -133,12 +176,23 @@ struct converter<Value>
 template <>
 struct converter<Scalar>
 {
+    /**
+     * @brief Copies a scalar without selecting a particular primitive destination type.
+     * @param view Borrowed input and path for errors.
+     * @return The active Scalar variant, preserving its stored kind.
+     * @throws Error If the input is an array or table.
+     */
     Scalar read(ValueView view) const
     {
         if (!view.value().holds<Scalar>())
             throw Error("Expected a scalar at '" + std::string{view.path()} + "'");
         return view.value().get<Scalar>();
     }
+    /**
+     * @brief Wraps a copied scalar as a Value.
+     * @param value Source Scalar, whose active kind is preserved.
+     * @return An owning scalar Value; no bounds or finite-value validation is performed.
+     */
     Value write(const Scalar& value) const
     {
         return Value{value};
@@ -155,11 +209,25 @@ struct converter<Scalar>
 template <>
 struct converter<Config>
 {
+    /**
+     * @brief Copies a table into a Config without applying another schema.
+     * @param view Borrowed table, often a normalized child of an existing Config.
+     * @return An owning Config preserving stored defaults and entries as they stand.
+     * @throws Error If the input is not a table.
+     * A raw-table input remains unvalidated. Use Config(raw, schema) or a binding when
+     * this operation must enforce a contract.
+     */
     Config read(ValueView view) const
     {
         view.as_table();
         return Config(view.value().get<TableValue>());
     }
+    /**
+     * @brief Copies a configuration's stored table into a Value.
+     * @param value Source Config, borrowed without transferring ownership.
+     * @return An independent table Value, including stored defaults.
+     * No schema is retained by Config and no additional validation is performed here.
+     */
     Value write(const Config& value) const
     {
         return Value{value.values()};
@@ -177,11 +245,25 @@ template <typename T>
     requires(detail::ConstructibleFromConfig<T> || detail::ConvertibleToConfig<T>)
 struct converter<T>
 {
+    /**
+     * @brief Delegates table conversion to the domain type's static factory.
+     * @param view Borrowed table to copy into the Config passed to T::from_config().
+     * @return T as returned by the domain factory.
+     * @throws Error If view is not a table. Factory exceptions propagate unchanged.
+     * Does not call T::schema(). The factory controls validation and must not retain
+     * references to the temporary Config passed to it.
+     */
     T read(ValueView view) const
         requires detail::ConstructibleFromConfig<T>
     {
         return T::from_config(converter<Config>{}.read(view));
     }
+    /**
+     * @brief Delegates serialization to the domain object's to_config() method.
+     * @param value Borrowed application object with a const to_config() returning Config.
+     * @return An owning table Value transferred from the returned Config.
+     * The domain method controls validation; its exceptions propagate unchanged.
+     */
     Value write(const T& value) const
         requires detail::ConvertibleToConfig<T>
     {
@@ -198,6 +280,15 @@ struct converter<T>
 template <typename T, std::size_t Rank>
 struct converter<Tensor<T, Rank>>
 {
+    /**
+     * @brief Converts a rectangular nested scalar array into an owning tensor.
+     * @param view Nested array input, with exactly Rank dimensions.
+     * @return Tensor<T, Rank> containing flat row-major data and the observed shape.
+     * @throws Error For wrong rank, jagged rows, incompatible scalar kinds, or scalar
+     *               values outside T's range. No field schema is inferred.
+     * Dimensions below an empty axis are reported as zero: nested array storage cannot
+     * encode the lengths of children that do not exist.
+     */
     Tensor<T, Rank> read(ValueView view) const
         requires(std::is_arithmetic_v<T> || std::same_as<T, std::string>)
     {
@@ -226,6 +317,13 @@ struct converter<Tensor<T, Rank>>
         return Tensor<T, Rank>{shape, std::move(data)};
     }
 
+    /**
+     * @brief Serializes tensor data as nested arrays in logical dimension order.
+     * @param value Tensor with consistent shape and row-major element storage.
+     * @return An owning nested array Value; leaves use their default converters.
+     * @throws Error For shape overflow or a shape/data-count mismatch.
+     * Element-converter errors propagate. Empty axes cannot encode deeper extents.
+     */
     Value write(const Tensor<T, Rank>& value) const
     {
         if (detail::tensor_element_count(value.shape()) != value.data().size())
@@ -242,6 +340,15 @@ struct converter<std::vector<T, Allocator>>
 {
     using container_type = std::vector<T, Allocator>;
 
+    /**
+     * @brief Reads array elements into an owning sequence in input order.
+     * @tparam Conversion Element reader, defaulting to converter<T>.
+     * @param view Borrowed array with each element convertible to T.
+     * @param conversion Borrowed policy for T, or recursively for supported nested elements.
+     * @return A new container preserving element order and owning its converted values.
+     * @throws Error If input is not an array or an element cannot be converted.
+     * The result uses a default-constructed allocator and accepts any array length.
+     */
     template <typename Conversion = converter<T>>
         requires detail::ReadableAs<T, Conversion>
     container_type read(ValueView view, const Conversion& conversion = {}) const
@@ -253,6 +360,14 @@ struct converter<std::vector<T, Allocator>>
         return result;
     }
 
+    /**
+     * @brief Serializes each element into an owning array in sequence order.
+     * @tparam Conversion Element writer, defaulting to converter<T>.
+     * @param value Source sequence, borrowed for the call.
+     * @param conversion Borrowed policy for T or supported nested elements.
+     * @return An array Value with one independently converted value per source element.
+     * Converter exceptions propagate; no array length or element schema is inferred.
+     */
     template <typename Conversion = converter<T>>
         requires detail::WritableAs<T, Conversion>
     Value write(const container_type& value, const Conversion& conversion = {}) const
@@ -271,6 +386,16 @@ struct converter<std::array<T, N>>
 {
     using container_type = std::array<T, N>;
 
+    /**
+     * @brief Reads array elements into an owning sequence in input order.
+     * @tparam Conversion Element reader, defaulting to converter<T>.
+     * @param view Borrowed array with each element convertible to T.
+     * @param conversion Borrowed policy for T, or recursively for supported nested elements.
+     * @return A new container preserving element order and owning its converted values.
+     * @throws Error If input is not an array or an element cannot be converted.
+     * Exactly N entries are required, otherwise Error is thrown. Elements are constructed
+     * directly from conversion results; T need not have a default constructor.
+     */
     template <typename Conversion = converter<T>>
         requires detail::ReadableAs<T, Conversion>
     container_type read(ValueView view, const Conversion& conversion = {}) const
@@ -284,6 +409,14 @@ struct converter<std::array<T, N>>
         }(std::make_index_sequence<N>{});
     }
 
+    /**
+     * @brief Serializes each element into an owning array in sequence order.
+     * @tparam Conversion Element writer, defaulting to converter<T>.
+     * @param value Source sequence, borrowed for the call.
+     * @param conversion Borrowed policy for T or supported nested elements.
+     * @return An array Value with one independently converted value per source element.
+     * Converter exceptions propagate; no array length or element schema is inferred.
+     */
     template <typename Conversion = converter<T>>
         requires detail::WritableAs<T, Conversion>
     Value write(const container_type& value, const Conversion& conversion = {}) const
@@ -302,6 +435,16 @@ struct converter<std::map<std::string, T, Compare, Allocator>>
 {
     using container_type = std::map<std::string, T, Compare, Allocator>;
 
+    /**
+     * @brief Reads each table entry into an owning string-keyed container.
+     * @tparam Conversion Mapped-value reader, defaulting to converter<T>.
+     * @param view Borrowed table; keys are copied verbatim and values converted independently.
+     * @param conversion Borrowed policy for T, or recursively for supported nested elements.
+     * @return A new container with default-constructed policy/allocator state.
+     * @throws Error If input is not a table or an entry cannot be converted.
+     * Conversion order follows the table's unspecified iteration order; output ordering
+     * follows the destination container's policy. No schema is inferred.
+     */
     template <typename Conversion = converter<T>>
         requires detail::ReadableAs<T, Conversion>
     container_type read(ValueView view, const Conversion& conversion = {}) const
@@ -312,6 +455,14 @@ struct converter<std::map<std::string, T, Compare, Allocator>>
         return result;
     }
 
+    /**
+     * @brief Serializes the mapped values while preserving each string key.
+     * @tparam Conversion Mapped-value writer, defaulting to converter<T>.
+     * @param value Source container, borrowed for the call.
+     * @param conversion Borrowed policy for T or supported nested elements.
+     * @return An owning table Value; the source comparator/hasher is not serialized.
+     * Converter exceptions propagate. Field constraints require a separate schema or binding.
+     */
     template <typename Conversion = converter<T>>
         requires detail::WritableAs<T, Conversion>
     Value write(const container_type& value, const Conversion& conversion = {}) const
@@ -330,6 +481,16 @@ struct converter<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
 {
     using container_type = std::unordered_map<std::string, T, Hash, Equal, Allocator>;
 
+    /**
+     * @brief Reads each table entry into an owning string-keyed container.
+     * @tparam Conversion Mapped-value reader, defaulting to converter<T>.
+     * @param view Borrowed table; keys are copied verbatim and values converted independently.
+     * @param conversion Borrowed policy for T, or recursively for supported nested elements.
+     * @return A new container with default-constructed policy/allocator state.
+     * @throws Error If input is not a table or an entry cannot be converted.
+     * Conversion order follows the table's unspecified iteration order; output ordering
+     * follows the destination container's policy. No schema is inferred.
+     */
     template <typename Conversion = converter<T>>
         requires detail::ReadableAs<T, Conversion>
     container_type read(ValueView view, const Conversion& conversion = {}) const
@@ -342,6 +503,14 @@ struct converter<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
         return result;
     }
 
+    /**
+     * @brief Serializes the mapped values while preserving each string key.
+     * @tparam Conversion Mapped-value writer, defaulting to converter<T>.
+     * @param value Source container, borrowed for the call.
+     * @param conversion Borrowed policy for T or supported nested elements.
+     * @return An owning table Value; the source comparator/hasher is not serialized.
+     * Converter exceptions propagate. Field constraints require a separate schema or binding.
+     */
     template <typename Conversion = converter<T>>
         requires detail::WritableAs<T, Conversion>
     Value write(const container_type& value, const Conversion& conversion = {}) const

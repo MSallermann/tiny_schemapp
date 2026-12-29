@@ -10,11 +10,12 @@
 
 namespace tiny_schema
 {
-// Explicit name argument for a field that describes an array element or map entry.
+/** @brief Tag for an element specification that has no table key of its own. */
 struct NoNameTag
 {
 };
 
+/** @brief Pass to a scalar field factory for use inside Field::Array or Field::Map. */
 inline constexpr NoNameTag no_name{};
 
 /**
@@ -23,6 +24,9 @@ inline constexpr NoNameTag no_name{};
  * Float, Int, Bool, and String declare scalars; Table declares fixed nested keys;
  * Map declares arbitrary string keys with a shared value type; Array (or array())
  * declares repeated values. Fields without defaults are required unless optional.
+ * Fluent modifiers mutate this Field and return Field& for chaining. Factories
+ * return a new Field by value. Most declaration consistency checks occur when
+ * Schema::validate(), Config construction, or a binding's field() uses the result.
  */
 struct Field
 {
@@ -42,113 +46,267 @@ struct Field
     std::optional<int> m_max_elements = std::nullopt;
     std::optional<std::vector<Scalar>> m_allowed_values = std::nullopt;
 
+    /**
+     * @brief Declares a named entry using a reusable type description.
+     * @param name Literal table key; must be nonempty and unique in its schema.
+     * @param type Scalar, array, table, or tagged representation of the value.
+     * Prefer Float/Int/Bool/String or the container factories for common declarations.
+     */
     Field(std::string name, Type type) : m_name(std::move(name)), m_type(std::move(type)) {}
 
+    /**
+     * @brief Declares an unnamed array-element or map-entry specification.
+     * @param type Scalar or nested scalar-array type to constrain.
+     * Pass no_name as the first argument. Unnamed fields cannot be direct schema
+     * entries, optional, or defaulted; use them in the Field overload of Array/Map.
+     */
     Field(NoNameTag, Type type) : m_type(std::move(type)), m_unnamed(true) {}
 
+    /**
+     * @brief Declares a nested table with its own fields, defaults, and validators.
+     * @param name Key of the containing table entry.
+     * @param schema Child schema, copied into the type description.
+     * @return A required table field. To allow a missing table and apply its child
+     *         defaults, use .default_value(make_table_value({})).
+     * Nested schema pointers retain shared ownership when schema is copied.
+     */
     static Field Table(const std::string& name, const Schema& schema)
     {
         return Field{name, Type::table(schema)};
     }
 
+    /**
+     * @brief Declares a table whose arbitrary string keys share one value type.
+     * @param name Key of the map in its containing table.
+     * @param value_type Representation checked for every map value.
+     * @return A required map field; an empty map is valid unless another rule rejects it.
+     * For per-value scalar constraints use the unnamed-Field overload instead.
+     * Example: Field::Map("counts", Type::single(IntKind{})).
+     */
     static Field Map(const std::string& name, const Type& value_type)
     {
         return Field{name, Type::table(detail::make_open_table_schema(value_type))};
     }
 
+    /**
+     * @brief Declares arbitrary string keys with the same constrained scalar/array value.
+     * @param name Key of the map in its containing table.
+     * @param entry_field Unnamed scalar or scalar-array field created with no_name.
+     *                    Its bounds, allowed values, and array lengths apply to each entry.
+     * @return A required map field owning a copy of the entry specification.
+     * @throws Error If entry_field is named, optional, defaulted, or table-valued.
+     * Example: Field::Map("weights", Field::Float(no_name).min(0.0)).
+     */
     static Field Map(const std::string& name, const Field& entry_field);
 
+    /**
+     * @brief Declares arbitrary string keys whose values are tables with a shared schema.
+     * @param name Key of the map in its containing table.
+     * @param schema Schema applied independently to each entry's table.
+     * @return A required map field. Keys are application-selected names, not schema fields.
+     * Example: Field::Map("presets", preset_binding.schema()).
+     */
     static Field Map(const std::string& name, const Schema& schema)
     {
         return Field{name, Type::table(detail::make_open_table_schema(Type::table(schema)))};
     }
 
+    /**
+     * @brief Declares an ordered array with a reusable element type.
+     * @param name Key of the array in its containing table.
+     * @param parameter_type Type required for each element, including nested containers.
+     * @return A required array field with no fixed length. Add min_elements()/max_elements()
+     *         to constrain the outer length, or default_empty() to default it to [].
+     */
     static Field Array(const std::string& name, const Type& parameter_type)
     {
         return Field{name, Type::array(parameter_type)};
     }
 
+    /**
+     * @brief Declares an array of constrained scalar or scalar-array elements.
+     * @param name Key of the outer array.
+     * @param element_field Unnamed field made with no_name; its constraints apply
+     *                      independently to each element, including inner array lengths.
+     * @return A required array field owning a copy of the element specification.
+     * @throws Error If element_field is named, optional, defaulted, or table-valued.
+     * Example: Field::Array("levels", Field::Int(no_name).min(0)).
+     */
     static Field Array(const std::string& name, const Field& element_field);
 
+    /**
+     * @brief Declares an ordered array of tables with a shared schema.
+     * @param name Key of the array in its containing table.
+     * @param schema Schema applied to every element's fields, defaults, and validators.
+     * @return A required array field; equivalent to Field::Table(name, schema).array().
+     */
     static Field Array(const std::string& name, const Schema& schema)
     {
         return Field{name, Type::array(Type::table(schema))};
     }
 
+    /**
+     * @brief Declares a scalar using an explicit kind tag.
+     * @param name Literal table key.
+     * @param kind FloatKind{}, IntKind{}, BoolKind{}, or StringKind{}.
+     * @return A required scalar field. The named scalar factories are convenient shortcuts.
+     */
     static Field Single(const std::string& name, const SingleParameterKind& kind)
     {
         return Field{name, Type::single(kind)};
     }
 
+    /**
+     * @brief Creates a scalar element specification rather than a named table field.
+     * @param kind Scalar kind to require for each array element or map value.
+     * @return An unnamed field to constrain and pass to Array/Map. Pass no_name first.
+     */
     static Field Single(NoNameTag, const SingleParameterKind& kind)
     {
         return Field{no_name, Type::single(kind)};
     }
 
+    /**
+     * @brief Declares a double-precision floating-point scalar.
+     * @param name Literal table key.
+     * @return A required field. Validation requires a finite floating value, not an integer.
+     * Use floating bounds/defaults, e.g. Float("step").min(0.0).default_value(0.1).
+     */
     inline static auto Float(const std::string& name)
     {
         return Field::Single(name, FloatKind{});
     }
 
+    /**
+     * @brief Creates an unnamed floating-point specification for Array/Map.
+     * @return A field that can carry per-entry constraints, e.g. Float(no_name).min(0.0).
+     * Pass no_name; the result cannot be a direct Schema field.
+     */
     inline static auto Float(NoNameTag)
     {
         return Field::Single(no_name, FloatKind{});
     }
 
+    /**
+     * @brief Declares a signed 64-bit integer scalar.
+     * @param name Literal table key.
+     * @return A required field; floating and boolean values are not accepted as integers.
+     * Example: Int("steps").min(0).default_value(100).
+     */
     inline static auto Int(const std::string& name)
     {
         return Field::Single(name, IntKind{});
     }
 
+    /**
+     * @brief Creates an unnamed integer specification for Array/Map.
+     * @return A field that can carry per-entry constraints, e.g. Int(no_name).min(0).
+     * Pass no_name; the result cannot be a direct Schema field.
+     */
     inline static auto Int(NoNameTag)
     {
         return Field::Single(no_name, IntKind{});
     }
 
+    /**
+     * @brief Declares a boolean scalar without numeric coercion.
+     * @param name Literal table key.
+     * @return A required field; use .default_value(false) to allow omission.
+     */
     inline static auto Bool(const std::string& name)
     {
         return Field::Single(name, BoolKind{});
     }
 
+    /**
+     * @brief Creates an unnamed boolean specification for Array/Map.
+     * @return A boolean element field. Pass no_name as its argument.
+     */
     inline static auto Bool(NoNameTag)
     {
         return Field::Single(no_name, BoolKind{});
     }
 
+    /**
+     * @brief Declares an owning string scalar.
+     * @param name Literal table key.
+     * @return A required field; allowed_values({"a", "b"}) can restrict its contents.
+     */
     inline static auto String(const std::string& name)
     {
         return Field::Single(name, StringKind{});
     }
 
+    /**
+     * @brief Creates an unnamed string specification for Array/Map.
+     * @return A string element field, e.g. String(no_name).allowed_values({"a", "b"}).
+     * Pass no_name; the result cannot be a direct Schema field.
+     */
     inline static auto String(NoNameTag)
     {
         return Field::Single(no_name, StringKind{});
     }
 
+    /**
+     * @brief Allows this key to be absent without inserting a value.
+     * @return This field, for chaining.
+     * An explicit default takes precedence and is still inserted. Otherwise use
+     * Config::contains() before reading; automatic bindings retain the C++ initial
+     * value for missing entries. Present entries are validated normally.
+     */
     Field& optional()
     {
         m_optional = true;
         return *this;
     }
 
+    /**
+     * @brief Stores descriptive metadata for applications inspecting the schema.
+     * @param label Text to store, or std::nullopt to remove the label.
+     * @return This field. The label does not affect validation or error messages.
+     */
     Field& label(std::optional<std::string> label)
     {
         this->m_label = std::move(label);
         return *this;
     }
 
+    /**
+     * @brief Wraps the current type in another array dimension.
+     * @param exact_elements Required length of this dimension, or std::nullopt for any length.
+     * @param rectangular When elements are arrays, require those immediate arrays
+     *                    to have equal lengths. Use tensor() to constrain every level.
+     * @return This field. Repeated calls add dimensions from innermost to outermost.
+     * Scalar bounds/allowed values still apply to scalar leaves. Defaults and existing
+     * length constraints remain on this field, so ensure they match its resulting type.
+     * Example: Float("matrix").array(3).array(2, true) describes two rows of three.
+     */
     Field& array(std::optional<std::size_t> exact_elements = std::nullopt, bool rectangular = false)
     {
         m_type = Type::array(m_type, exact_elements, rectangular);
         return *this;
     }
 
-    /** @brief Convert a scalar field into a rectangular tensor field. */
+    /**
+     * @brief Converts a scalar declaration into rectangular nested arrays.
+     * @param extents Nonempty dimension list, outermost first; each entry is an
+     *                exact length or Extent::Dynamic for an unconstrained length.
+     * @return This field, retaining its scalar kind and leaf constraints.
+     * @throws Error If extents is empty or the field is already an array/table.
+     * Example: Float("positions").tensor({Extent::Dynamic, 3}).min(0.0).
+     * Empty dimensions have no children on which to enforce deeper extents.
+     */
     Field& tensor(std::initializer_list<Extent> extents)
     {
         return tensor(std::vector<Extent>{extents});
     }
 
+    /**
+     * @brief Converts a scalar field into a tensor with runtime-supplied exact dimensions.
+     * @param extents Nonempty lengths in outermost-to-innermost order; zero is allowed.
+     * @return This field. Use the Extent overload to allow dynamic dimensions.
+     * @throws Error If extents is empty or this is not a scalar field.
+     */
     Field& tensor(const std::vector<std::size_t>& extents)
     {
         std::vector<Extent> tensor_extents;
@@ -157,6 +315,13 @@ struct Field
         return tensor(tensor_extents);
     }
 
+    /**
+     * @brief Converts a scalar field into a tensor with exact and/or dynamic dimensions.
+     * @param extents Nonempty outermost-first dimensions, copied during this call.
+     * @return This field; each nested array level requires rectangular children.
+     * @throws Error If extents is empty or this is not a scalar field.
+     * @see tensor(std::initializer_list<Extent>)
+     */
     Field& tensor(const std::vector<Extent>& extents)
     {
         if (extents.empty())
@@ -170,13 +335,29 @@ struct Field
         return *this;
     }
 
-    /** @brief Describe a rectangular nested scalar array with exact or dynamic extents. */
+    /**
+     * @brief Creates a named rectangular tensor field.
+     * @param name Literal table key.
+     * @param extents Nonempty, outermost-first exact lengths or Extent::Dynamic entries.
+     * @param kind Scalar leaf kind; defaults to FloatKind{}.
+     * @return A required tensor field, equivalent to Single(name, kind).tensor(extents).
+     * @throws Error If extents is empty.
+     * Example: Field::Tensor("indices", {2, 3}, IntKind{}).
+     */
     static Field Tensor(const std::string& name, std::initializer_list<Extent> extents,
                         const SingleParameterKind& kind = FloatKind{})
     {
         return Tensor(name, std::vector<Extent>{extents}, kind);
     }
 
+    /**
+     * @brief Creates a tensor from runtime-supplied exact dimensions.
+     * @param name Literal table key.
+     * @param extents Nonempty outermost-first dimension lengths; zero is allowed.
+     * @param kind Scalar leaf kind, floating-point by default.
+     * @return A required tensor field.
+     * @throws Error If extents is empty.
+     */
     static Field Tensor(const std::string& name, const std::vector<std::size_t>& extents,
                         const SingleParameterKind& kind = FloatKind{})
     {
@@ -186,6 +367,14 @@ struct Field
         return Tensor(name, tensor_extents, kind);
     }
 
+    /**
+     * @brief Creates a tensor from runtime-supplied exact/dynamic dimensions.
+     * @param name Literal table key.
+     * @param extents Nonempty outermost-first dimension specifications.
+     * @param kind Scalar leaf kind, floating-point by default.
+     * @return A required tensor field; input arrays must satisfy each declared dimension.
+     * @throws Error If extents is empty.
+     */
     static Field Tensor(const std::string& name, const std::vector<Extent>& extents,
                         const SingleParameterKind& kind = FloatKind{})
     {
@@ -196,12 +385,25 @@ struct Field
 
     /**
      * @brief Describe a table selected by a string discriminator.
+     * @param name Key of the tagged table in its parent.
+     * @param discriminator Nonempty string key within that table used for dispatch.
+     * @param alternatives Nonempty mapping from nonempty tags to payload-only schemas.
+     * @return A required table field using Schema::Tagged(discriminator, alternatives).
+     * @throws Error For empty tags/discriminator, a tagged payload schema, or a payload
+     *               that declares the discriminator itself.
      * @details The supplied schemas describe payload fields. The discriminator field is inserted
      * automatically and constrained to the corresponding alternative name.
      */
     static Field Tagged(const std::string& name, const std::string& discriminator,
                         const std::unordered_map<std::string, Schema>& alternatives);
 
+    /**
+     * @brief Uses an empty array when this field is absent.
+     * @return This field. Exact-length and minimum-length constraints still apply
+     *         to the default and may make the schema invalid.
+     * @throws Error Immediately if this is not an array field.
+     * Example: String("labels").array().default_empty().
+     */
     Field& default_empty()
     {
         if (!m_type.holds<ArrayType>())
@@ -212,17 +414,36 @@ struct Field
         return *this;
     }
 
+    /**
+     * @brief Sets the scalar inserted when this field's key is absent.
+     * @param value Scalar with exactly the declared kind; copied into the field.
+     * @return This field. A default is used even if optional() is also set.
+     * Schema validation checks its kind and constraints; the setter does not coerce it.
+     */
     Field& default_value(const Scalar& value)
     {
         m_default_value = Value{value};
         return *this;
     }
 
+    /**
+     * @brief Sets an owning string default for an absent field.
+     * @param value Text moved into the declaration; valid only for a string field.
+     * @return This field. The default must satisfy allowed_values(), if present.
+     */
     Field& default_value(std::string value)
     {
         return default_value(Scalar{std::move(value)});
     }
 
+    /**
+     * @brief Sets a numeric or boolean default using the corresponding scalar storage.
+     * @tparam T Arithmetic argument type, inferred from value.
+     * @param value Default; integers use int64_t storage, floats use double, booleans stay bool.
+     * @return This field. Use 1.0 for a Float field and 1 for an Int field; kinds are distinct.
+     * @throws Error If an integral argument is outside the signed 64-bit range.
+     * The schema later checks the default against its kind and constraints.
+     */
     template <typename T>
         requires(std::is_arithmetic_v<T>)
     Field& default_value(T value)
@@ -244,23 +465,49 @@ struct Field
         }
     }
 
+    /**
+     * @brief Copies a C string as the default for an absent string field.
+     * @param value Non-null, null-terminated text; only needed during this call.
+     * @return This field. Use this overload directly with string literals.
+     */
     Field& default_value(const char* value)
     {
         return default_value(std::string{value});
     }
 
+    /**
+     * @brief Copies an arbitrary value tree to use when the field is absent.
+     * @param default_value Scalar, array, or table matching this field's representation.
+     * @return This field. Nested defaults and table validators run when the value is
+     *         normalized into a Config, including defaults inside an empty table.
+     * Example: Table("output", output_schema).default_value(make_table_value({})).
+     */
     Field& default_value(const Value& default_value)
     {
         m_default_value = default_value;
         return *this;
     }
 
+    /**
+     * @brief Sets or removes a default value tree.
+     * @param default_value Value to move into the declaration, or std::nullopt to clear it.
+     * @return This field. Clearing a default makes the field required unless optional().
+     */
     Field& default_value(std::optional<Value> default_value)
     {
         m_default_value = std::move(default_value);
         return *this;
     }
 
+    /**
+     * @brief Sets an inclusive lower bound on every numeric scalar leaf.
+     * @param min Bound of the same scalar kind, or std::nullopt to remove the bound.
+     * @return This field; replaces any previous min()/greater_than() bound.
+     * Applies through scalar arrays, not across tables. Use min(0.0) for Float and
+     * min(0) for Int. Comparisons are exact, without a tolerance.
+     * @throws Error Immediately for a nonempty bound on a table-valued field.
+     * Schema validation also rejects nonnumeric fields and mismatched bound kinds.
+     */
     Field& min(std::optional<Scalar> min)
     {
         if (min.has_value() && !detail::scalar_leaf_kind(m_type))
@@ -270,6 +517,14 @@ struct Field
         return *this;
     }
 
+    /**
+     * @brief Sets an inclusive upper bound on every numeric scalar leaf.
+     * @param max Bound of the same scalar kind, or std::nullopt to remove the bound.
+     * @return This field; replaces any previous max()/less_than() bound.
+     * Applies recursively through scalar arrays; use max(1.0) for floating leaves.
+     * @throws Error Immediately for a nonempty bound on a table-valued field.
+     * Schema validation also rejects nonnumeric fields and mismatched bound kinds.
+     */
     Field& max(std::optional<Scalar> max)
     {
         if (max.has_value() && !detail::scalar_leaf_kind(m_type))
@@ -279,6 +534,12 @@ struct Field
         return *this;
     }
 
+    /**
+     * @brief Sets an exclusive lower bound on numeric scalar leaves.
+     * @param bound Same-kind scalar that every leaf must exceed, or std::nullopt to clear.
+     * @return This field; replaces min() or a prior greater_than().
+     * Has min()'s type rules and errors. Example: Float("scale").greater_than(0.0).
+     */
     Field& greater_than(std::optional<Scalar> bound)
     {
         min(std::move(bound));
@@ -286,6 +547,12 @@ struct Field
         return *this;
     }
 
+    /**
+     * @brief Sets an exclusive upper bound on numeric scalar leaves.
+     * @param bound Same-kind scalar that every leaf must be below, or std::nullopt to clear.
+     * @return This field; replaces max() or a prior less_than().
+     * Has max()'s type rules and errors. Example: Float("fraction").less_than(1.0).
+     */
     Field& less_than(std::optional<Scalar> bound)
     {
         max(std::move(bound));
@@ -293,6 +560,14 @@ struct Field
         return *this;
     }
 
+    /**
+     * @brief Requires a minimum length for this field's outermost array.
+     * @param min_elements Nonnegative inclusive minimum, or std::nullopt to clear it.
+     * @return This field. Counts elements, not flattened leaves or map entries.
+     * @throws Error For a nonempty bound on a non-array field. Schema validation
+     *               rejects negative bounds or a minimum greater than the maximum.
+     * Example: Int("atoms").array().min_elements(1).
+     */
     Field& min_elements(std::optional<int> min_elements)
     {
         if (min_elements.has_value() && !m_type.holds<ArrayType>())
@@ -301,6 +576,13 @@ struct Field
         return *this;
     }
 
+    /**
+     * @brief Limits the length of this field's outermost array.
+     * @param max_elements Nonnegative inclusive maximum, or std::nullopt to clear it.
+     * @return This field. Inner lengths need element specifications or tensor extents.
+     * @throws Error For a nonempty bound on a non-array field. Schema validation
+     *               rejects negative bounds or a maximum smaller than the minimum.
+     */
     Field& max_elements(std::optional<int> max_elements)
     {
         if (max_elements.has_value() && !m_type.holds<ArrayType>())
@@ -309,6 +591,15 @@ struct Field
         return *this;
     }
 
+    /**
+     * @brief Restricts each scalar leaf to an explicit set of values.
+     * @param values Same-kind scalars copied into the declaration; an empty list
+     *               rejects every scalar leaf. Matching compares both kind and value.
+     * @return This field, replacing any previous allowed set.
+     * @throws Error Immediately for table-valued fields; schema validation rejects
+     *               entries with a different scalar kind. Applies through scalar arrays.
+     * Example: Int("order").allowed_values({1, 2, 4}).
+     */
     Field& allowed_values(std::initializer_list<Scalar> values)
     {
         if (!detail::scalar_leaf_kind(m_type))
@@ -318,6 +609,13 @@ struct Field
         return *this;
     }
 
+    /**
+     * @brief Restricts string leaves using copied string literals or C strings.
+     * @param values Non-null, null-terminated strings to permit; matching is exact.
+     * @return This field, replacing the previous allowed set.
+     * Has the scalar overload's validation rules. Example: String("mode").allowed_values({"a",
+     * "b"}).
+     */
     Field& allowed_values(std::initializer_list<const char*> values)
     {
         std::vector<Scalar> converted;
@@ -326,6 +624,13 @@ struct Field
         return allowed_values(std::move(converted));
     }
 
+    /**
+     * @brief Sets a runtime-built set of permitted scalar values.
+     * @param values Same-kind scalars moved into the declaration; duplicates are harmless.
+     * @return This field. The set applies to each scalar leaf, including inside arrays.
+     * @throws Error Immediately for table-valued fields; schema validation rejects
+     *               a mismatched scalar kind. An empty set permits no scalar value.
+     */
     Field& allowed_values(std::vector<Scalar> values)
     {
         if (!detail::scalar_leaf_kind(m_type))

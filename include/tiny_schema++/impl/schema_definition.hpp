@@ -12,24 +12,58 @@ namespace tiny_schema
 {
 struct Config;
 
+/**
+ * @brief An explicit table contract: fields, absence rules, and cross-field checks.
+ *
+ * A field-based schema is closed by default. Schema::Tagged selects a complete
+ * payload schema using a discriminator in the same table. Config applies these
+ * declarations to values; validate() only checks the declaration itself.
+ * Copies duplicate fields and callbacks but share nested schema/type pointers.
+ */
 struct Schema
 {
-    // Closed schemas reject keys not listed in fields. Map fields internally use an
-    // open schema whose extra entry type/field validates every arbitrary key against the same
-    // value specification.
+    /// Named fields in normalization order; names must be nonempty and unique.
     std::vector<Field> fields;
-    // Select a schema for this table, without introducing a containing field.
+    /// Alternative schemas for this table; mutually exclusive with fields and extra-entry rules.
     std::optional<TaggedTableType> tagged;
 
+    /// Retain undeclared entries when true; otherwise reject them.
     bool allow_extra_entries = false;
+    /// Type checked for every extra entry when permitted and no extra_entry_field is set.
     std::optional<Type> extra_entry_type = std::nullopt;
+    /// Unnamed constrained entry specification; takes precedence over extra_entry_type.
     std::optional<Field> extra_entry_field = std::nullopt;
-    // Validators see normalized values after defaults and nested validation.
+    /// Owned callbacks run in order after normalization; prefer add_validator() to append one.
     std::vector<std::function<void(const Config&)>> validators;
 
+    /** @brief Creates a closed schema with no fields; only an empty table is accepted. */
     Schema() = default;
+    /**
+     * @brief Creates a closed table schema from explicit field declarations.
+     * @param init Named fields, copied in their normalization order.
+     * Definition checks occur in validate() or when Config uses the schema.
+     * Example: Schema{Field::Int("steps").min(0), Field::Bool("enabled").default_value(true)}.
+     */
     Schema(std::initializer_list<Field> init) : fields(init) {}
 
+    /**
+     * @brief Appends a cross-field check to run on normalized table values.
+     * @param validator Copyable callable accepting const Config&. Return normally
+     *                  to accept; throw an exception to reject. Stored by value.
+     * @return This schema, for chaining.
+     * @throws Error If validator is empty. During Config normalization, thrown
+     *               exceptions are nested inside Error with the table's path.
+     * Callbacks see defaults and validated children and run in registration order.
+     * They must not retain Config references and must tolerate separate validation
+     * operations, such as a later binding conversion, invoking them again.
+     * @code
+     * Schema interval{Field::Int("start"), Field::Int("end")};
+     * interval.add_validator([](const Config& config) {
+     *     if (config.get<int>("start") >= config.get<int>("end"))
+     *         throw Error("start must be less than end");
+     * });
+     * @endcode
+     */
     Schema& add_validator(std::function<void(const Config&)> validator)
     {
         if (!validator)
@@ -38,13 +72,48 @@ struct Schema
         return *this;
     }
 
+    /**
+     * @brief Creates a table schema selected by a string discriminator in its input.
+     * @param discriminator Nonempty key naming the selector, for example "kind".
+     * @param alternatives Nonempty mapping of nonempty tags to field-based payload
+     *                     schemas. Payloads must not declare the discriminator key.
+     * @return A tagged schema owning a copy of each payload with its discriminator
+     *         field inserted and constrained to the corresponding tag.
+     * @throws Error For empty names/alternatives, tagged payloads, or discriminator conflicts.
+     * The input must contain the discriminator for dispatch; the inserted field's
+     * default does not choose a case when the selector is missing. To nest the
+     * result, use Field::Table or Field::Tagged.
+     */
     static Schema Tagged(const std::string& discriminator,
                          const std::unordered_map<std::string, Schema>& alternatives);
 
+    /**
+     * @brief Adds another payload to an existing tagged schema.
+     * @param tag Nonempty discriminator value that is not already registered.
+     * @param schema Field-based payload schema without the discriminator key.
+     * @return This schema; copies the payload and inserts its discriminator field.
+     * @throws Error For a non-tagged target, empty/duplicate tag, tagged payload,
+     *               or discriminator conflict. Use validate() for full definition checks.
+     */
     Schema& add_case(const std::string& tag, const Schema& schema);
 
+    /**
+     * @brief Checks whether this schema's declarations can be used consistently.
+     * @throws Error For invalid names, duplicate keys, incompatible constraints,
+     *               malformed entry rules, empty validators, or invalid default shapes/scalars.
+     * Recurses into nested schema definitions. It does not normalize a table or run
+     * cross-field validators. Table defaults receive their child-schema validation
+     * when applied to a Config. Config construction calls this check automatically.
+     */
     void validate() const;
 
+    /**
+     * @brief Collects declared keys at this table level for introspection.
+     * @return An owning, unordered set of names. A tagged schema includes its
+     *         discriminator and the union of keys from all alternatives.
+     * Does not descend through ordinary child fields or enumerate arbitrary map keys.
+     * A name returned for a tagged alternative is not necessarily valid in every case.
+     */
     std::unordered_set<std::string> known_names() const
     {
         std::unordered_set<std::string> known_names;

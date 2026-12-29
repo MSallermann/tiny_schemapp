@@ -17,7 +17,14 @@ namespace tiny_schema
 {
 namespace toml
 {
-/** @brief Copies a parsed TOML table into the format-independent value model. */
+/**
+ * @brief Copies a parsed TOML table into the format-independent value model.
+ * @param tbl Parsed toml++ table, borrowed only during the call.
+ * @return An independent TableValue containing nested arrays/tables and supported scalars.
+ * @throws Error For unsupported scalar kinds, including TOML dates and times.
+ * Does not apply a schema. Use Config(to_raw_parameters(tbl), schema) to normalize
+ * and validate in-memory TOML. Integer and floating-point kinds remain distinct.
+ */
 inline TableValue to_raw_parameters(const ::toml::table& tbl);
 
 namespace detail
@@ -78,7 +85,14 @@ inline TableValue to_raw_parameters(const ::toml::table& tbl)
     return values;
 }
 
-/** @brief Parses a TOML file into raw values without applying a schema. */
+/**
+ * @brief Parses a TOML file into raw values without applying a schema.
+ * @param filename Filesystem path; relative paths use the process's working directory.
+ * @return An owning TableValue, independent of the file and parser storage.
+ * @throws Error On read/parse failure or unsupported TOML values. The filename is
+ *               included and the original exception is nested; use format_error().
+ * Use load(filename, binding) to parse, validate, and construct an object in one call.
+ */
 inline TableValue from_file(const std::string_view filename)
 {
     try
@@ -94,7 +108,22 @@ inline TableValue from_file(const std::string_view filename)
 
 /**
  * @brief Loads a table under an explicit schema, then uses the default or local converter.
- * Converters do not infer schema constraints.
+ * @tparam T Result type, selected explicitly by the caller.
+ * @tparam Conversion Read policy, inferred from conversion or defaulting to converter<T>.
+ * @param filename TOML input path, relative to the working directory if not absolute.
+ * @param schema Contract applied to the parsed root table before conversion.
+ * @param conversion Borrowed read policy for the whole T or supported container elements.
+ * @return The converted T. Custom converters must not retain references to the
+ *         temporary parsed/normalized values after this call returns.
+ * @throws Error On parsing, validation, or conversion failure, nesting the cause
+ *               under a message containing filename.
+ * The supplied schema and any schema enforced by conversion both apply. If a
+ * binding alone defines the complete contract, load(filename, binding) applies
+ * it without this independent initial validation step.
+ * @code
+ * auto config = tiny_schema::toml::load<Config>("input.toml", schema);
+ * auto settings = tiny_schema::toml::load<Settings>("input.toml", schema, converter);
+ * @endcode
  */
 template <typename T, typename Conversion = converter<T>>
     requires tiny_schema::detail::ReadableAs<T, Conversion>
@@ -113,7 +142,15 @@ T load(std::string_view filename, const Schema& schema, const Conversion& conver
     }
 }
 
-/** @brief Loads with T::schema() and the type's default converter. */
+/**
+ * @brief Loads a domain type that supplies a static schema() method.
+ * @tparam T Type with T::schema() convertible to Schema and a default readable converter<T>.
+ * @param filename Input TOML path.
+ * @return T after validation with T::schema() and reading through converter<T>.
+ * @throws Error For failures inside the explicit-schema load operation, with filename
+ *               and nested cause. Exceptions from evaluating T::schema() propagate.
+ * Use load(filename, binding) for types described by an external binding.
+ */
 template <typename T>
     requires tiny_schema::detail::ReadableAs<T, converter<T>> && requires {
         { T::schema() } -> std::convertible_to<Schema>;
@@ -146,14 +183,37 @@ auto load_binding(std::string_view filename, const Binding& binding)
 }
 }  // namespace detail
 
-/** @brief Loads a record using the binding's schema and conversion in one operation. */
+/**
+ * @brief Loads a record using one binding for root validation and construction.
+ * @tparam T Record type, inferred from binding.
+ * @param filename Input TOML path.
+ * @param binding Record binding, borrowed for the call; supplies fields, defaults,
+ *                validators, converters, and the construction policy.
+ * @return An owning T; no explicit load<T> argument is needed.
+ * @throws Error On file, schema, value, or construction failure, with filename and nested cause.
+ * Root validators run once in this operation. Nested bindings still enforce their
+ * own contracts independently of their containing field declarations.
+ * @code
+ * auto settings = tiny_schema::toml::load("input.toml", settings_binding);
+ * @endcode
+ */
 template <typename T>
 T load(std::string_view filename, const RecordBinding<T>& binding)
 {
     return detail::load_binding(filename, binding);
 }
 
-/** @brief Loads an owned polymorphic value using the tagged binding's schema. */
+/**
+ * @brief Loads and dispatches a polymorphic root table through a tagged binding.
+ * @tparam Base Polymorphic base with a virtual destructor, inferred from binding.
+ * @param filename Input TOML path; the root must contain the binding's discriminator.
+ * @param binding Tagged binding with at least one payload case, borrowed for the call.
+ * @return A unique_ptr<Base> owning the selected concrete object.
+ * @throws Error On file/conversion failure, including missing or unknown tags;
+ *               filename and the nested cause are preserved.
+ * The selected payload's validators run before the tagged validators. Payload
+ * construction receives the normalized fields with the discriminator removed.
+ */
 template <typename Base>
     requires std::has_virtual_destructor_v<Base>
 std::unique_ptr<Base> load(std::string_view filename, const TaggedBinding<Base>& binding)
@@ -161,7 +221,13 @@ std::unique_ptr<Base> load(std::string_view filename, const TaggedBinding<Base>&
     return detail::load_binding(filename, binding);
 }
 
-// Convert values to an independent TOML tree. Tables also represent named maps.
+/**
+ * @brief Copies a raw schema-value table into a toml++ tree.
+ * @param values Input table, including any nested arrays or tables.
+ * @return An independent ::toml::table. Named maps are represented as TOML tables.
+ * No schema is applied, and source formatting/comments are not represented in Value.
+ * Use the converter overload for application objects or Config.
+ */
 inline ::toml::table to_table(const TableValue& values);
 
 namespace detail
@@ -214,7 +280,17 @@ inline ::toml::table to_table(const TableValue& values)
     return result;
 }
 
-/** @brief Serializes through a converter; the converted root must be a table. */
+/**
+ * @brief Converts an application value to an independent TOML table.
+ * @tparam T Source type, inferred from value.
+ * @tparam Conversion Write policy, inferred or defaulting to converter<T>.
+ * @param value Source object, borrowed during conversion.
+ * @param conversion Local writer or binding; its output must be a table Value.
+ * @return A ::toml::table suitable for further toml++ processing.
+ * @throws Error If the converter produces a scalar/array root. Other converter
+ *               exceptions propagate unchanged; a binding also validates its output.
+ * Example: tiny_schema::toml::to_table(settings, settings_binding).
+ */
 template <typename T, typename Conversion = converter<T>>
     requires(tiny_schema::detail::WritableAs<T, Conversion>)::toml::table
 to_table(const T& value, const Conversion& conversion = {})
@@ -225,7 +301,16 @@ to_table(const T& value, const Conversion& conversion = {})
     return to_table(encoded.template get<TableValue>());
 }
 
-/** @brief Formats the same converter-produced table used by to_table() and write_file(). */
+/**
+ * @brief Serializes an object or configuration as TOML text.
+ * @tparam T Source type, inferred from value.
+ * @tparam Conversion Write policy, inferred or defaulting to converter<T>.
+ * @param value Object whose representation must have a table at its root.
+ * @param conversion Borrowed local writer or binding; omitted for default conversion.
+ * @return An owning TOML string formatted by toml++; original comments/layout are not retained.
+ * @throws Error If the converted root is not a table or binding validation fails.
+ * Other conversion/formatting exceptions propagate. No file is written.
+ */
 template <typename T, typename Conversion = converter<T>>
     requires(tiny_schema::detail::WritableAs<T, Conversion>)
 std::string to_string(const T& value, const Conversion& conversion = {})
@@ -236,8 +321,22 @@ std::string to_string(const T& value, const Conversion& conversion = {})
     return output.str();
 }
 
-// Creates or overwrites the file. I/O failures (including close) are reported;
-// writing is not atomic, so an I/O failure may leave a partial file.
+/**
+ * @brief Creates or overwrites a file with the object's TOML representation.
+ * @tparam T Source type, inferred from value.
+ * @tparam Conversion Write policy, inferred or defaulting to converter<T>.
+ * @param value Source object or Config, borrowed during serialization.
+ * @param filename Destination path; existing contents are replaced after conversion succeeds.
+ * @param conversion Local writer or binding; the output root must be a table.
+ * @throws Error On conversion, formatting, open, write, or close failure; includes
+ *               filename and nests the original cause for format_error().
+ * Conversion finishes before the file is opened, so a conversion error leaves an
+ * existing file untouched. Writing is not atomic: an I/O failure may leave a partial
+ * file. Parent directories must already exist.
+ * @code
+ * tiny_schema::toml::write_file(settings, "resolved.toml", settings_binding);
+ * @endcode
+ */
 template <typename T, typename Conversion = converter<T>>
     requires(tiny_schema::detail::WritableAs<T, Conversion>)
 void write_file(const T& value, std::string_view filename, const Conversion& conversion = {})

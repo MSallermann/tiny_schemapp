@@ -20,6 +20,12 @@ namespace tiny_schema
  * Callbacks and converters are owned by value and must be copyable; captured
  * references must remain valid. No global registration occurs. read()/write()
  * also make the binding a converter for nested fields and Config::get<T>().
+ * @tparam T Application record type; no inheritance or schema methods are required.
+ *
+ * Choose field(declaration, member) for direct storage, field(declaration, getter,
+ * setter) for properties, and a converter overload for application-specific value
+ * representations. Each declaration's name is its config key; the C++ member name
+ * is independent. Fluent methods mutate this binding and return a reference to it.
  */
 template <typename T>
 class RecordBinding
@@ -29,11 +35,36 @@ class RecordBinding
 
     /**
      * @brief Declares a field using a member pointer or getter and default conversion.
+     * @tparam Getter Member pointer or copyable callable, inferred from getter.
+     * @param declaration Config key, value type, defaults, and constraints to add.
+     * @param getter Member pointer or callable accepting const T& when writing.
+     *               Its value type, with references and cv-qualifiers removed,
+     *               selects converter<Member>.
+     * @return This binding, for further field declarations or validators.
      *
-     * The getter must read from const T&. If invocation on T& yields an assignable
-     * reference with a reader, loading assigns through it automatically. Otherwise
-     * this is a serialization-only field and loading requires construct().
-     * @throws Error If the resulting schema declaration is invalid.
+     * A writable member pointer supports both directions. A callable also supports
+     * automatic loading if invoking it on T& returns an assignable lvalue reference
+     * and its value type has a bidirectional default converter. A getter returning
+     * a value or a const reference supports serialization; supply construct() to
+     * load a record containing such a field, or use the getter/setter overload.
+     *
+     * Loading without construct() starts with T{}, then assigns present fields by
+     * their declared names. An absent optional field keeps its C++ initial value;
+     * a schema default counts as present. Writing always invokes every getter.
+     * The getter is stored by value and must be callable on a const record.
+     * @throws Error If adding the declaration produces an invalid schema, including
+     *               a duplicate name. Accessors are not invoked by field().
+     * @code
+     * struct Settings { int steps = 10; };
+     * auto settings = bind<Settings>()
+     *     .field(Field::Int("iterations").min(0), &Settings::steps);
+     * // The config key is "iterations"; the member is Settings::steps.
+     *
+     * // A reference-returning getter can provide the same writable access:
+     * auto indirect = bind<Settings>().field(
+     *     Field::Int("iterations"),
+     *     [](auto& value) -> auto& { return value.steps; });
+     * @endcode
      */
     template <typename Getter>
     RecordBinding& field(Field declaration, Getter getter)
@@ -58,9 +89,31 @@ class RecordBinding
 
     /**
      * @brief Binds a property using the getter's value type and its default converter.
+     * @tparam Getter Copyable getter callable or const member-function pointer.
+     * @tparam Setter Copyable setter callable or member-function pointer.
+     * @param declaration Config key, type, defaults, and constraints for the property.
+     * @param getter Invoked on const T& during serialization; its unqualified return
+     *               type selects the value type and converter<Member>.
+     * @param setter Invoked on T& and the converted value during automatic loading.
+     * @return This binding, for chaining.
      *
      * The setter is invoked as setter(T&, converted_value), or as a member function
      * taking the value. Its return value is ignored. Missing optional fields skip it.
+     * Setters run in declaration order after validation and default insertion;
+     * construct() replaces this automatic assignment process entirely.
+     * Both callbacks are stored by value. Exceptions they throw during conversion
+     * may propagate unchanged when calling the binding directly.
+     * @throws Error If the resulting schema declaration is invalid.
+     * @code
+     * struct Thermostat {
+     *     double temperature() const { return kelvin; }
+     *     void set_temperature(double value) { kelvin = value; }
+     *     double kelvin = 300.0;
+     * };
+     * auto thermostat = bind<Thermostat>().field(
+     *     Field::Float("temperature").greater_than(0.0),
+     *     &Thermostat::temperature, &Thermostat::set_temperature);
+     * @endcode
      */
     template <typename Getter, typename Setter>
         requires std::invocable<Setter&, T&,
@@ -74,9 +127,34 @@ class RecordBinding
 
     /**
      * @brief Binds a property using an owned local converter for reading and writing.
+     * @tparam Getter Copyable getter accepting const T&.
+     * @tparam Setter Copyable setter accepting T& and the getter's value type.
+     * @tparam Conversion Copyable conversion policy, inferred from conversion.
+     * @param declaration Schema for the serialized representation, not the C++ type.
+     * @param getter Provides the application value to serialize.
+     * @param setter Receives the converted application value when the key is present.
+     * @param conversion Reader and writer for the complete property, or an element
+     *                   converter composed through supported arrays and maps.
+     * @return This binding, for chaining.
      *
      * A converter for the entire property takes precedence over recursive element
      * conversion. Record and tagged bindings can be supplied as converters too.
+     * The binding owns copies of all three objects; reference captures must outlive
+     * it. The field schema and the converter's own validation both apply. As with
+     * the default-converter setter overload, construct() bypasses the setter.
+     * @throws Error If the resulting schema declaration is invalid. Converters and
+     *               accessors run only when reading or writing a record.
+     * @code
+     * struct Length { double metres; };
+     * struct Segment { Length length{1.0}; };
+     * auto length = make_converter<Length>(
+     *     [](ValueView value) { return Length{value.as<double>()}; },
+     *     [](const Length& value) { return to_value(value.metres); });
+     * auto segment = bind<Segment>().field(
+     *     Field::Float("length").min(0.0),
+     *     [](const Segment& value) { return value.length; },
+     *     [](Segment& value, Length length) { value.length = length; }, length);
+     * @endcode
      */
     template <typename Getter, typename Setter, typename Conversion>
         requires std::invocable<Setter&, T&,
@@ -96,7 +174,31 @@ class RecordBinding
         return add_field(std::move(declaration), std::move(access));
     }
 
-    /// @brief Binds a writable member with an explicit local converter.
+    /**
+     * @brief Binds a writable data member with a local conversion policy.
+     * @tparam Member Member value type, inferred from the member pointer.
+     * @tparam Owner Class declaring the member; T or an accessible base of T.
+     * @tparam Conversion Copyable policy supporting reads and writes for Member,
+     *                    directly or through supported container composition.
+     * @param declaration Schema for the member's serialized representation.
+     * @param member Writable data-member pointer. Reading assigns the converted
+     *               value to this member; writing borrows it from const T&.
+     * @param conversion Local converter or binding, copied into this binding.
+     * @return This binding, for chaining.
+     *
+     * Use this overload to adapt an external domain type without changing that
+     * type or specializing converter<T>. For a container member, an element
+     * binding can be supplied and is applied recursively. Absent optional entries
+     * retain the member's initial value; schema defaults are assigned normally.
+     * @throws Error If the resulting schema declaration is invalid.
+     * @code
+     * struct Child { int count = 0; };
+     * struct Parent { Child child; };
+     * auto child = bind<Child>().field(Field::Int("count"), &Child::count);
+     * auto parent = bind<Parent>().field(
+     *     Field::Table("child", child.schema()), &Parent::child, child);
+     * @endcode
+     */
     template <typename Member, typename Owner, typename Conversion>
         requires std::is_assignable_v<Member&, Member> && detail::ReadableAs<Member, Conversion> &&
                  detail::WritableAs<Member, Conversion>
@@ -107,7 +209,30 @@ class RecordBinding
             { value.*member = std::move(child); }, std::move(conversion));
     }
 
-    /// @brief Binds one indexed member element; both directions check bounds.
+    /**
+     * @brief Maps one named config field to an element of an indexed data member.
+     * @tparam Member Member container type, inferred from member.
+     * @tparam Owner Class declaring the member; T or an accessible base of T.
+     * @param declaration Schema for this one element, including its config key.
+     * @param member Pointer to a member supporting std::size() and operator[].
+     * @param index Zero-based element position, captured by value.
+     * @return This binding, for chaining.
+     *
+     * Works with C arrays, std::array, std::vector, and compatible application
+     * containers. The element uses its default converter. Automatic loading needs
+     * a writable lvalue element; the container must already be large enough in
+     * T{}. The binding never resizes it. Serialization also checks the actual size.
+     * A getter/setter overload can provide custom resizing or element conversion.
+     * @throws Error When adding an invalid declaration. Reading or writing throws
+     *               Error if index is outside the member's current bounds.
+     * @code
+     * struct Frame { int atoms[3]{}; };
+     * auto frame = bind<Frame>()
+     *     .field(Field::Int("i").min(0), &Frame::atoms, 0)
+     *     .field(Field::Int("j").min(0), &Frame::atoms, 1)
+     *     .field(Field::Int("k").min(0), &Frame::atoms, 2);
+     * @endcode
+     */
     template <typename Member, typename Owner>
     RecordBinding& field(Field declaration, Member Owner::* member, std::size_t index)
     {
@@ -123,11 +248,22 @@ class RecordBinding
 
     /**
      * @brief Replaces automatic field assignment with a custom constructor callback.
+     * @param constructor Copyable callable receiving const Config& and returning T.
+     *                    Replaces any previously installed constructor.
+     * @return This binding, for chaining.
      *
      * The callback receives a Config validated against this binding's schema and
      * returns T. Use for immutable or non-default-constructible records. Getters
      * still define serialization. The callback must not retain config references.
      * @throws Error If the supplied callback is empty.
+     * @code
+     * struct Point { const double x; };
+     * auto point = bind<Point>()
+     *     .field(Field::Float("x"), &Point::x)
+     *     .construct([](const Config& config) {
+     *         return Point{config.get<double>("x")};
+     *     });
+     * @endcode
      */
     RecordBinding& construct(std::function<T(const Config&)> constructor)
     {
@@ -139,12 +275,21 @@ class RecordBinding
 
     /**
      * @brief Adds a cross-field check to the payload schema and returns this binding.
+     * @param validator Copyable callable accepting const Config&; return normally
+     *                  to accept the values, or throw to reject them.
+     * @return This binding, for chaining. Checks run in the order added.
      *
      * The callback receives normalized values after defaults and nested validation.
      * It runs when the schema is used, including from_config() and to_config().
      * Throw to reject a config; schema validation preserves the cause inside Error.
      * Callbacks are owned, must be copyable, and must tolerate repeated validation.
      * @throws Error If the callback is empty.
+     * @code
+     * binding.add_validator([](const Config& config) {
+     *     if (config.get<int>("start") > config.get<int>("end"))
+     *         throw Error("start must not exceed end");
+     * });
+     * @endcode
      */
     RecordBinding& add_validator(std::function<void(const Config&)> validator)
     {
@@ -152,7 +297,16 @@ class RecordBinding
         return *this;
     }
 
-    /// @brief Normalizes the borrowed table directly, then constructs the record.
+    /**
+     * @brief Implements the converter read operation for this record.
+     * @param view Borrowed table to normalize; its path prefixes diagnostics.
+     * @return An owning T constructed from values validated by this binding.
+     * @throws Error For a non-table, invalid data, or unavailable automatic
+     *               construction. User construction/accessor exceptions may propagate.
+     * The view is used only during the call. Custom constructors must not retain
+     * references to their temporary Config. Config::get<T>(name, binding) and
+     * nested binding fields call this operation; direct Config input uses from_config().
+     */
     T read(ValueView view) const
     {
         view.as_table();
@@ -160,13 +314,26 @@ class RecordBinding
         return construct_normalized(validated);
     }
 
-    /// @brief Converter entry point: returns the validated payload as an owned Value.
+    /**
+     * @brief Implements the converter write operation for this record.
+     * @param value Record whose declared getters provide the payload entries.
+     * @return An owned table Value, normalized and validated by this binding.
+     * @throws Error On validation failure. Getter/converter exceptions may propagate.
+     * Equivalent in content to to_config(value); use to_value(value, binding) to
+     * write through the common converter interface. No discriminator is added.
+     */
     Value write(const T& value) const
     {
         return Value{to_config(value).values()};
     }
 
-    /// @brief Returns a copy of the payload schema built from the field declarations.
+    /**
+     * @brief Exports the payload schema, including defaults and validators.
+     * @return A copy suitable for Config construction or Field::Table declarations.
+     * Top-level fields and validators are copied; nested schema/type pointers retain
+     * their shared ownership. This is not a recursive deep copy. The schema contains
+     * no discriminator; a TaggedBinding adds one when it owns this payload.
+     */
     Schema schema() const
     {
         return schema_;
@@ -174,6 +341,10 @@ class RecordBinding
 
     /**
      * @brief Validates and constructs a record without changing the source config.
+     * @param config Source values; may have been normalized with a different schema.
+     * @return An owning T made by construct(), or T{} with named field assignments.
+     * This binding's schema is applied even when config was already validated.
+     * Defaults and validators run before the constructor or setters are invoked.
      * @throws Error On validation failure or when automatic construction is
      *               unavailable and no construct() callback was supplied.
      * @note User callback exceptions may propagate unchanged.
@@ -184,7 +355,15 @@ class RecordBinding
         return construct_normalized(validated);
     }
 
-    /// @brief Serializes every declared field and validates the resulting payload.
+    /**
+     * @brief Serializes every declared field and validates the resulting payload.
+     * @param value Source record, borrowed while its getters and converters run.
+     * @return An independent Config containing the normalized payload.
+     * Every field is written, including optional fields; optional() controls input
+     * absence and does not suppress a getter. Custom construct() callbacks are not
+     * involved in serialization. Cross-field validators also apply to this output.
+     * @throws Error On invalid output. Getter/converter exceptions may propagate.
+     */
     Config to_config(const T& value) const
     {
         return Config(serialize_fields(value), schema_);
@@ -257,6 +436,10 @@ class RecordBinding
 
 /**
  * @brief Starts a local record binding; T needs no tiny_schema methods.
+ * @tparam T Record type. Automatic loading requires T{} and writable fields;
+ *           use construct() for other construction policies.
+ * @return An empty binding by value. Store the result of the fluent expression
+ *         with auto; callbacks and declarations belong to that binding.
  * @code
  * auto point = bind<Point>()
  *     .field(Field::Float("x"), &Point::x)
@@ -276,13 +459,20 @@ RecordBinding<T> bind()
  * Base must have a virtual destructor and kind() returning a string-like tag.
  * Serialization checks the concrete type with dynamic_cast, requiring RTTI.
  * read()/write() implement the converter contract for std::unique_ptr<Base>.
+ * @tparam Base Polymorphic base with a virtual destructor and kind() for writing.
  */
 template <typename Base>
     requires std::has_virtual_destructor_v<Base>
 class TaggedBinding
 {
    public:
-    /// @brief Chooses the discriminator field; an empty name throws Error.
+    /**
+     * @brief Creates a tagged binding with no cases yet.
+     * @param discriminator Name of the string key used to select a concrete payload.
+     * @throws Error If discriminator is empty.
+     * Add at least one case before requesting a schema or performing conversions.
+     * Normally constructed through tagged<Base>("kind").
+     */
     explicit TaggedBinding(std::string discriminator) : discriminator_(std::move(discriminator))
     {
         if (discriminator_.empty())
@@ -292,6 +482,16 @@ class TaggedBinding
 
     /**
      * @brief Adds an owned payload binding for a derived type and its tag.
+     * @tparam T Publicly derived concrete type, inferred from binding.
+     * @param tag Nonempty, unique discriminator value; must match T::kind() when
+     *            an instance of T is serialized under this case.
+     * @param binding Payload-only record binding, copied/moved into this binding.
+     *                It must not declare the discriminator key itself.
+     * @return This tagged binding, for adding more cases or validators.
+     * Reading uses the tag in the config. Writing uses value.kind() and verifies
+     * that the value can be dynamic_cast to the corresponding concrete type.
+     * Later changes to the supplied record binding's top-level declarations do not
+     * add fields here; nested schema pointers retain their shared ownership.
      * @throws Error For duplicate tags or invalid schemas, including payloads
      *               that declare the discriminator themselves.
      */
@@ -319,6 +519,9 @@ class TaggedBinding
 
     /**
      * @brief Adds a check of the discriminator and selected normalized payload.
+     * @param validator Copyable callable accepting const Config& with both payload
+     *                  fields and the discriminator. Throw to reject the table.
+     * @return This binding, for chaining; callbacks run in the order added.
      *
      * Runs after the selected case's schema validators during loading, saving,
      * and direct use of schema(). Callbacks are owned and must be copyable and
@@ -331,7 +534,14 @@ class TaggedBinding
         return *this;
     }
 
-    /// @brief Returns a Schema::Tagged describing the discriminator and all cases.
+    /**
+     * @brief Exports a Schema::Tagged describing the discriminator and all cases.
+     * @return A schema with copied case records and validators. Immediate case fields
+     *         can be edited independently; deeper nested schema/type pointers are shared.
+     * @throws Error If no cases have been added.
+     * Use in Config construction or a containing Field::Table when only the schema
+     * is needed. This operation does not construct an application object.
+     */
     Schema schema() const
     {
         require_cases();
@@ -345,10 +555,14 @@ class TaggedBinding
 
     /**
      * @brief Dispatches by tag and constructs an owned concrete value.
+     * @param config Source table containing the string discriminator and payload.
+     * @return A non-null unique_ptr<Base> owning the selected derived object.
      *
      * Validates the selected schema once, then removes the discriminator before
      * constructing the payload. The source config is unchanged.
      * @throws Error For missing/invalid/unknown tags or invalid payloads.
+     * @note Also rejects an empty binding. Case constructors and setters can propagate
+     *       their own exceptions; they receive the payload without the discriminator.
      */
     std::unique_ptr<Base> from_config(const Config& config) const
     {
@@ -356,7 +570,14 @@ class TaggedBinding
         return construct_normalized(Config(config.values(), schema_));
     }
 
-    /// @brief Converter entry point for an owning polymorphic value from a table.
+    /**
+     * @brief Implements converter reading for an owned polymorphic value.
+     * @param view Borrowed table with discriminator and payload; path is used in errors.
+     * @return A unique_ptr<Base> owning the selected concrete object.
+     * @throws Error For a non-table, missing/unknown tag, invalid payload, or no cases.
+     * Case construction exceptions may propagate. Used by
+     * config.get<std::unique_ptr<Base>>(name, binding); the view is not retained.
+     */
     std::unique_ptr<Base> read(ValueView view) const
     {
         require_cases();
@@ -365,7 +586,13 @@ class TaggedBinding
             Config(view.value().get<TableValue>(), schema_, std::string{view.path()}));
     }
 
-    /// @brief Serializes an owned polymorphic value; a null pointer throws Error.
+    /**
+     * @brief Implements converter writing for a polymorphic owning pointer.
+     * @param value Non-null pointer, borrowed without transferring ownership.
+     * @return A validated, owning table Value with its discriminator inserted.
+     * @throws Error For null, an unknown kind(), a case/type mismatch, or invalid output.
+     * Calls to_config(*value); getters and converters can propagate their own exceptions.
+     */
     Value write(const std::unique_ptr<Base>& value) const
     {
         if (!value)
@@ -375,6 +602,10 @@ class TaggedBinding
 
     /**
      * @brief Selects by kind(), serializes the payload, and adds the discriminator.
+     * @param value Concrete object viewed through Base; kind() must name a registered case.
+     * @return An independent Config containing the discriminator and validated payload.
+     * The selected payload's validators run before the tagged binding's validators.
+     * This overload accepts a reference; write() accepts std::unique_ptr<Base>.
      * @throws Error For unknown tags, a tag/concrete-type mismatch, or invalid data.
      */
     Config to_config(const Base& value) const
@@ -425,7 +656,20 @@ class TaggedBinding
     Schema schema_;
 };
 
-/// @brief Starts a tagged binding; add concrete payloads with add_case().
+/**
+ * @brief Starts a local polymorphic binding selected by a string config entry.
+ * @tparam Base Base class with a virtual destructor and string-like kind() result.
+ * @param discriminator Config key owned by this binding, commonly "kind" or "type".
+ * @return An empty TaggedBinding<Base>; add at least one payload with add_case().
+ * @throws Error If discriminator is empty.
+ * @code
+ * auto frames = tagged<MoleculeFrame>("kind")
+ *     .add_case("three_atom", three_atom_binding())
+ *     .add_case("water_frame", water_frame_binding());
+ * auto frame = frames.from_config(config); // std::unique_ptr<MoleculeFrame>
+ * auto saved = frames.to_config(*frame);   // Includes "kind".
+ * @endcode
+ */
 template <typename Base>
 TaggedBinding<Base> tagged(std::string discriminator)
 {

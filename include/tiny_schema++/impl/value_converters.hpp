@@ -37,16 +37,32 @@ concept ValueConverterFor = requires(const Converter& conversion, ValueView view
  * Normally created with make_converter<T>(). Both callbacks must be callable
  * through const references. read() borrows its input view for the call; write()
  * returns owned schema storage. Exceptions from callbacks propagate unchanged.
+ * @tparam T Application value returned by the reader and accepted by the writer.
+ * @tparam Read Callable type stored as reader; inferred by make_converter().
+ * @tparam Write Callable type stored as writer; inferred by make_converter().
  */
 template <typename T, typename Read, typename Write>
 struct ValueConverter
 {
     Read reader;
     Write writer;
+    /**
+     * @brief Invokes the stored reader to construct an application value.
+     * @param view Borrowed input and diagnostic path, valid for the duration of the call.
+     * @return The T returned by reader; any borrowing must be documented by that callback.
+     * No additional schema checks or exception wrapping are performed here.
+     * ValueView::as<T>() supplies diagnostic wrapping when used as the entry point.
+     */
     T read(ValueView view) const
     {
         return std::invoke(reader, view);
     }
+    /**
+     * @brief Invokes the stored writer to produce a schema value.
+     * @param value Application object borrowed for the call.
+     * @return The owned Value produced by writer; the callback defines its representation.
+     * Validation and exception handling are the writer's responsibility.
+     */
     Value write(const T& value) const
     {
         return std::invoke(writer, value);
@@ -55,6 +71,9 @@ struct ValueConverter
 
 /**
  * @brief Creates a local converter without modifying T or specializing converter<T>.
+ * @tparam T Complete application type represented by this converter.
+ * @tparam Read Read callback type, inferred from read.
+ * @tparam Write Write callback type, inferred from write.
  * @param read Callable taking ValueView and returning T.
  * @param write Callable taking const T& and returning Value.
  * @return An object owning both callbacks, usable with get<T>(), as<T>(),
@@ -102,11 +121,21 @@ concept WritableAs = requires(const Conversion& c, const T& v) {
 
 /**
  * @brief Serializes a value using an explicit local converter.
+ * @tparam T Source type, inferred from value.
+ * @tparam Converter Conversion policy type, inferred from conversion.
+ * @param value Source object, borrowed for the duration of the call.
+ * @param conversion Reader/writer object or a write-only policy; must be callable
+ *                   through a const reference. It is not retained.
+ * @return An owning Value as produced by the selected writer.
  *
  * A converter for the complete T takes precedence. With the provided defaults,
  * an element converter can also compose through vectors, fixed arrays, and maps.
  * Schema validation is the converter's responsibility; bindings validate their
  * schemas, while a plain callback converter need not. Exceptions propagate.
+ * @code
+ * auto payload = to_value(atom, atom_binding);
+ * auto sequence = to_value(std::vector<Atom>{atom}, atom_binding);
+ * @endcode
  */
 template <typename T, typename Converter>
 Value to_value(const T& value, const Converter& conversion)
