@@ -3,8 +3,9 @@
 
 #pragma once
 
-// Public umbrella header. The implementation is split into dependency layers
-// below impl/ while this include remains stable for library users.
+/** @file
+ * @brief Public entry point for schemas, configurations, converters, and bindings.
+ */
 #include "impl/value_core.hpp"
 #include "impl/field.hpp"
 #include "impl/access.hpp"
@@ -13,4 +14,5 @@
 #include "impl/conversion.hpp"
 #include "impl/normalization.hpp"
 #include "impl/config.hpp"
+#include "impl/default_value_converters.hpp"
 #include "impl/binding.hpp"

@@ -3,7 +3,9 @@
 
 #pragma once
 
-// Runtime value and field constraint validation.
+/** @file
+ * @brief Runtime checks for value types, container shapes, and field constraints.
+ */
 #include "access.hpp"
 
 namespace tiny_schema
@@ -219,7 +221,7 @@ inline void validate_min_value(const Field& desc, const Value& value, std::strin
                     }
                     else
                     {
-                        const T min_ = get_single_as<T>(min_raw, std::string{path} + "_min");
+                        const T min_ = detail::read_scalar<T>(min_raw, std::string{path} + "_min");
 
                         if (desc.m_min_exclusive ? x <= min_ : x < min_)
                         {
@@ -254,7 +256,7 @@ inline void validate_max_value(const Field& desc, const Value& value, std::strin
 
                     if constexpr (std::is_same_v<T, double> || std::is_same_v<T, std::int64_t>)
                     {
-                        const T max_ = get_single_as<T>(max_raw, std::string{path} + "_max");
+                        const T max_ = detail::read_scalar<T>(max_raw, std::string{path} + "_max");
 
                         if (desc.m_max_exclusive ? x >= max_ : x > max_)
                         {

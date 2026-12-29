@@ -1,3 +1,5 @@
+#include "value_test_helpers.hpp"
+
 #include <doctest/doctest.h>
 
 #include <bit>
@@ -64,12 +66,12 @@ struct MoleculeFrameSettings
 
     static MoleculeFrameSettings from_config(const Config& config)
     {
-        MoleculeFrameSettings result{config.get_single<std::string>("kind")};
+        MoleculeFrameSettings result{config.get<std::string>("kind")};
         if (result.kind == "three_atom")
         {
-            result.i = config.get_single<int>("i");
-            result.j = config.get_single<int>("j");
-            result.k = config.get_single<int>("k");
+            result.i = config.get<int>("i");
+            result.j = config.get<int>("j");
+            result.k = config.get<int>("k");
         }
         return result;
     }
@@ -96,7 +98,7 @@ struct LoadOnlySettings
 
     static LoadOnlySettings from_config(const Config& config)
     {
-        return LoadOnlySettings{config.get_single<int>("value")};
+        return LoadOnlySettings{config.get<int>("value")};
     }
 };
 
@@ -194,7 +196,7 @@ TEST_CASE("TOML output round-trips all raw shapes and escaped keys and strings")
     // Conversion owns its data and cannot mutate the raw input.
     auto modified = schema_toml::to_table(raw);
     modified.insert_or_assign("integer", 7);
-    CHECK(get_single<int>(raw.at("integer"), "integer") == 42);
+    CHECK(read_value<int>(raw.at("integer"), "integer") == 42);
 
     const TableValue with_nul{{"text", Scalar{std::string{"a\0b", 3}}}};
     CHECK(::toml::parse(schema_toml::to_string(with_nul))["text"].value<std::string>() ==
@@ -210,7 +212,7 @@ TEST_CASE("TOML output preserves numeric boundaries and floating-point precision
         const TableValue raw{{"value", Scalar{value}}};
         const auto restored =
             schema_toml::to_raw_parameters(::toml::parse(schema_toml::to_string(raw)));
-        CHECK(get_single<std::int64_t>(restored.at("value"), "value") == value);
+        CHECK(read_value<std::int64_t>(restored.at("value"), "value") == value);
     }
     for (const auto bits :
          {UINT64_C(0), UINT64_C(0x8000000000000000), UINT64_C(0x3ff0000000000001),
@@ -220,7 +222,7 @@ TEST_CASE("TOML output preserves numeric boundaries and floating-point precision
         const TableValue raw{{"value", Scalar{std::bit_cast<double>(bits)}}};
         const auto restored =
             schema_toml::to_raw_parameters(::toml::parse(schema_toml::to_string(raw)));
-        const auto value = get_single<double>(restored.at("value"), "value");
+        const auto value = read_value<double>(restored.at("value"), "value");
         CHECK(std::bit_cast<std::uint64_t>(value) == bits);
     }
 }
@@ -507,7 +509,7 @@ TEST_CASE("Strided tensors round trip through TOML")
     const auto restored_raw =
         schema_toml::to_raw_parameters(::toml::parse(schema_toml::to_string(config)));
     const Config restored(restored_raw, schema);
-    const auto matrix = restored.get_tensor<double, 2>("matrix");
+    const auto matrix = restored.get<Tensor<double, 2>>("matrix");
     CHECK(matrix.shape() == std::array<std::size_t, 2>{2, 3});
     CHECK(matrix.data() == std::vector<double>{1, 2, 3, 4, 5, 6});
     CHECK(schema_toml::to_string(make_table({{"matrix", matrix}})) ==
@@ -529,7 +531,7 @@ TEST_CASE("Root tagged schemas round trip without a wrapper table")
     CHECK(parsed["k"].value<int>() == 2);
     CHECK(parsed.size() == 4);
     const Config restored(schema_toml::to_raw_parameters(parsed), MoleculeFrameSettings::schema());
-    CHECK(restored.get_single<int>("k") == 2);
+    CHECK(restored.get<int>("k") == 2);
 
     const Schema collection{Field::Table("frames", MoleculeFrameSettings::schema()).array(),
                             Field::Map("named", MoleculeFrameSettings::schema())};
@@ -538,9 +540,11 @@ TEST_CASE("Root tagged schemas round trip without a wrapper table")
         make_table({{"frames", frames},
                     {"named", std::map<std::string, MoleculeFrameSettings>{{"first", frames[1]}}}}),
         collection);
-    const auto loaded = grouped.get_array<MoleculeFrameSettings>("frames");
+    const auto loaded = grouped.get<std::vector<MoleculeFrameSettings>>("frames");
     REQUIRE(loaded.size() == 2);
     CHECK(loaded[0].kind == "none");
     CHECK(loaded[1].k == 5);
-    CHECK(grouped.get_map<MoleculeFrameSettings>("named").at("first").j == 4);
+    CHECK(grouped.get<std::unordered_map<std::string, MoleculeFrameSettings>>("named")
+              .at("first")
+              .j == 4);
 }

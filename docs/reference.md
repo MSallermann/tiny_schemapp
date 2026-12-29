@@ -66,8 +66,8 @@ not satisfy an integer field. Numeric bounds and allowed values must use the
 field's scalar type: `.min(0.0)` for a float, `.min(0)` for an integer.
 
 Integer values use the full signed 64-bit range. Ordinary integer literals work
-in defaults and bounds. `get_single<int>()` remains valid when the value fits;
-use `get_single<std::int64_t>()` for large counts. Accessors check the destination
+in defaults and bounds. `get<int>()` accepts values within the destination range;
+use `get<std::int64_t>()` for large counts. Accessors check the destination
 range before narrowing or converting a negative value to an unsigned type.
 Floating-point accessors also check range before narrowing from `double` to `float`.
 These checks do not promise lossless precision when narrowing floating-point values.
@@ -82,9 +82,9 @@ Float fields reject NaN and infinity, including scalar leaves of arrays, typed
 map entries, and defaults. Unvalidated raw values do not carry that guarantee.
 TOML date/time values are not supported by the value model.
 
-Compatibility note: the integer alternative of `Scalar` is `std::int64_t`, not
-`int`. Direct calls to `std::get<int>(scalar)` or `std::holds_alternative<int>`
-must use `std::int64_t` instead, or be replaced with checked accessors.
+The integer alternative of `Scalar` is `std::int64_t`. For direct variant access,
+use `std::get<std::int64_t>(scalar)` or `std::holds_alternative<std::int64_t>(scalar)`.
+Use `get<T>()` for checked conversion to another integer type.
 
 ## Fields and shapes
 
@@ -163,7 +163,7 @@ const Schema schema{
         Field::Int("every").min(1).default_value(100)})
         .default_value(make_table_value({}))};
 const Config config({}, schema);
-const auto every = config.get_table("output").get_single<int>("every");
+const auto every = config.get<Config>("output").get<int>("every");
 ```
 
 An absent optional field stays absent, including during serialization. Call
@@ -184,7 +184,7 @@ const auto raw = make_table({
     {"grid", std::vector<std::vector<std::vector<int>>>{
         {{1, 2}, {3, 4}}, {{5, 6}, {7, 8}}}}});
 const Config config(raw, schema);
-const auto grid = config.get_tensor<int, 3>("grid");
+const auto grid = config.get<Tensor<int, 3>>("grid");
 const auto value = grid(1, 0, 1);  // 6
 ```
 
@@ -202,14 +202,12 @@ of the wrong kind, such as a string inside an integer tensor.
 
 For exactly two rows of two values, use `Field::Float("matrix").tensor({2, 2})`.
 Use `Field::Int("indices").tensor({2, 3})` for integer elements. The static
-`Field::Tensor` factory remains available when the scalar kind is supplied as a
-separate argument. A third extent adds a third array level. The extent list
-must be nonempty.
+`Field::Tensor` factory takes the scalar kind as a separate argument. A third
+extent adds a third array level. The extent list must be nonempty.
 
-The older low-level helpers remain available: `get_nested_array<T>` reads two
-array levels into nested vectors, while `get_flat_array<T>` flattens scalar
-leaves in row-major order. Prefer `get_tensor<T, Rank>` when the data has a
-known rank and should be accessed as a tensor.
+Read nested arrays with `config.get<std::vector<std::vector<T>>>(name)`.
+For rectangular data, use `config.get<Tensor<T, Rank>>(name)` and access its
+flattened, row-major values through `data()`.
 
 ## Constrained array and map entries
 
@@ -245,7 +243,7 @@ const auto frame_schema = Schema::Tagged("kind", {
         Field::Int("j").min(0),
         Field::Int("k").min(0)}}});
 const Config frame(tiny_schema::toml::from_file("frame.toml"), frame_schema);
-const auto kind = frame.get_single<std::string>("kind");
+const auto kind = frame.get<std::string>("kind");
 ```
 
 ```toml
@@ -282,7 +280,7 @@ Alternative schemas describe payload fields and must not redeclare `kind`.
 The library adds and validates the discriminator field in each alternative,
 then applies that alternative's defaults. Input must contain a supported string
 tag so the alternative can be selected. Unknown tags and invalid payloads fail
-validation. Read the resulting table with `config.get_table("surface")`.
+validation. Read the resulting table with `config.get<Config>("surface")`.
 
 Alternatives must be ordinary field-based schemas; they may contain tagged fields.
 Put fields and extra-entry rules in the alternatives, rather than on the tagged
@@ -337,8 +335,8 @@ inside another table, array, or map:
 ```cpp
 Schema interval{Field::Int("start"), Field::Int("end")};
 interval.add_validator([](const Config& config) {
-    const auto start = config.get_single<std::int64_t>("start");
-    const auto end = config.get_single<std::int64_t>("end");
+    const auto start = config.get<std::int64_t>("start");
+    const auto end = config.get<std::int64_t>("end");
     if (start >= end)
         throw Error("start must be less than end");
 });
@@ -350,147 +348,192 @@ since typed extraction or later serialization may construct another `Config`.
 
 ## Reading validated values
 
-These methods are called on a `Config`:
+Use `config.get<T>(name)` to choose the destination type, or `config[name]` to
+inspect a borrowed value. Both use the same converters as binding fields.
 
 | Method | Result |
 | --- | --- |
+| `get<T>(name)` | An owning value of `T`, using `converter<T>`. |
+| `get<T>(name, conversion)` | An owning value using an explicit converter. |
+| `operator[](name)` | A checked, borrowed `ValueView`. |
 | `contains(name)` | Whether a field is present after defaults have been applied. |
-| `at(name)` | A `const Value&`; throws if the field is absent. |
-| `values()` | A `const TableValue&` containing normalized values. |
-| `get_single<T>(name)` | A scalar converted to `T`, or a domain object constructed from a table. |
-| `get_table(name)` | A child `Config` containing already-normalized values. |
-| `get_table(name, factory)` | The factory result for a table; an alias of `get_single(name, factory)`. |
-| `get_array<T>(name)` | A `std::vector<T>`, preserving element order. |
-| `get_map<T>(name)` | A `std::unordered_map<std::string, T>`. |
-| `get_single(name, factory)` | The factory result for a table. |
-| `get_array(name, factory)` | A vector of factory results, preserving element order. |
-| `get_map(name, factory)` | A string-keyed map of factory results. |
-| `get_flat_array<T>(name)` | A flattened `std::vector<T>` of scalar leaves in row-major order. |
-| `get_tensor<T, Rank>(name)` | A rectangular `Tensor<T, Rank>` with `shape()`, `data()`, and checked `operator()`. |
-| `get_tensor<T, Rank>(name, factory)` | The factory result for a parsed `Tensor<T, Rank>`. |
+| `at(name)`, `values()` | Low-level access to stored `Value` and `TableValue` objects. |
 
-The free functions `get_single<T>(value, path)`, `get_array<T>(value, path)`,
-`get_nested_array<T>(value, path)`, `get_flat_array<T>(value, path)`, and
-`get_tensor<T, Rank>(value, path)` read raw `Value` objects with type/range
-checks. They do not apply a schema or its defaults.
-Use `std::string`, not `const char*`, when reading strings.
-
-### Constructing objects with a factory
-
-Pass a callable accepting `const Config&` to select and construct domain objects,
-including polymorphic objects. For example, given this configuration:
-
-```toml
-[coordinate]
-kind = "distance"
-i = 2
-j = 5
-```
-
-The factory receives the **child table**, so it reads `"kind"`, `"i"`, and `"j"`
-directly. It constructs and returns your application object:
+Defaults support scalars, `std::vector`, `std::array`, string-keyed `std::map` and
+`std::unordered_map`, `Tensor<T, Rank>`, `Value`, `Scalar`, and `Config`.
+Arrays and maps compose recursively. Standard containers are optional destination
+types, not a requirement for application storage:
 
 ```cpp
-// InternalCoordinate and Distance are application-defined types.
-std::shared_ptr<InternalCoordinate> internal_coordinate_from_config(
-    const tiny_schema::Config& child)
+auto steps = config.get<int>("steps");
+auto samples = config.get<std::vector<double>>("samples");
+auto matrix = config.get<Tensor<double, 2>>("matrix");
+auto atoms = config.get<AtomList>("atoms"); // Application-provided converter.
+```
+
+Use `std::string` when reading strings. `get<Config>(name)` returns an owning
+child configuration containing its normalized values, including defaults.
+
+For raw values, use `ValueView(value, path).as<T>()`. This uses the same converters
+without applying a schema or its defaults. The source value must outlive the view.
+
+### Borrowed value views
+
+Views provide checked access and iteration without exposing storage containers:
+
+```cpp
+for (auto value : config["samples"].as_array())
+    consume(value.as<double>());
+
+for (auto [key, value] : config["weights"].as_table())
+    consume_weight(key, value.as<double>());
+
+auto count = config["output"].as_table()["every"].as<int>();
+```
+
+`ValueView::as<T>(conversion)` uses the same contract as `Config::get<T>`.
+`ArrayView` has `size()`, `empty()`, checked `at(index)` / `operator[]`, and
+iteration. `TableView` additionally has `contains(key)`; iteration yields
+`{key, value}` entries. Missing keys, wrong shapes, bounds errors, and scalar
+conversion failures throw `Error` with path context. `ValueView::value()` exposes
+the underlying `const Value&` when low-level interoperability is needed.
+
+Views, their iterators, and table keys borrow the source `Value` or `Config`.
+Keep that owner alive and do not replace its storage while using them. Creating
+a view directly from a temporary `Value`, or indexing a temporary `Config`, is
+rejected. Converter results should own their data; do not retain these views.
+
+### External and local converters
+
+The converter contract and callable adapters live in
+[`impl/value_converters.hpp`](../include/tiny_schema++/impl/value_converters.hpp).
+The supplied scalar, domain, and container defaults live in
+[`impl/default_value_converters.hpp`](../include/tiny_schema++/impl/default_value_converters.hpp).
+The public `schema.hpp` header includes both.
+
+A converter has two const operations: `read(ValueView) -> T` and
+`write(const T&) -> Value`. Specialize `tiny_schema::converter<T>` outside the
+application type for its default representation. No schema methods, inheritance,
+or global registration are required. For example, given an application-owned
+`AtomList` with `append(int)`, `size()`, and `at(index)`:
+
+```cpp
+template <>
+struct tiny_schema::converter<AtomList>
 {
-    const auto kind = child.get<std::string>("kind");
-    if (kind == "distance") {
-        return std::make_shared<Distance>(
-            child.get<int>("i"), child.get<int>("j"));
+    AtomList read(tiny_schema::ValueView view) const
+    {
+        AtomList atoms;
+        for (auto item : view.as_array()) atoms.append(item.as<int>());
+        return atoms;
     }
-    throw std::runtime_error("Unknown coordinate kind: " + kind);
-}
 
-auto coordinate = config.get_single("coordinate", internal_coordinate_from_config);
-// Inferred type: std::shared_ptr<InternalCoordinate>
+    tiny_schema::Value write(const AtomList& atoms) const
+    {
+        return tiny_schema::make_array(atoms.size(),
+            [&](std::size_t i) { return atoms.at(i); });
+    }
+};
 ```
 
-The getter finds `"coordinate"` in the parent config, creates a child `Config`
-containing that table, and invokes the factory with it. The factory does not need
-to look up `"coordinate"` again. `get_table("coordinate", internal_coordinate_from_config)`
-is equivalent.
+That specialization serves `config.get<AtomList>()`, `view.as<AtomList>()`,
+`to_value(atoms)`, `make_table({{"atoms", atoms}})`, and automatic binding fields.
+Declare it in a shared header before first use. Schema constraints remain explicit
+in `Field`; converters handle representation and construction.
 
-For arrays of tables or maps of tables, the same factory receives one child config
-per element or map entry. Given corresponding fields in the parent configuration:
+Use a local converter when one type needs another representation. A converter
+object can be written directly, or assembled with `make_converter<T>(read, write)`:
 
 ```cpp
-auto coordinates = config.get_array("coordinates", internal_coordinate_from_config);
-auto named = config.get_map("named_coordinates", internal_coordinate_from_config);
-// Inferred types: std::vector<std::shared_ptr<InternalCoordinate>> and
-// std::unordered_map<std::string, std::shared_ptr<InternalCoordinate>>, respectively.
+struct Point { double x, y; };
+auto point = make_converter<Point>(
+    [](ValueView view) {
+        auto table = view.as_table();
+        return Point{table["x"].as<double>(), table["y"].as<double>()};
+    },
+    [](const Point& p) { return make_table_value({{"x", p.x}, {"y", p.y}}); });
+
+Point p = config.get<Point>("position", point);
+Value saved = to_value(p, point);
+
+struct Particle { Point position; };
+auto particle = bind<Particle>().field(
+    Field::Table("position", {Field::Float("x"), Field::Float("y")}),
+    &Particle::position, point);
 ```
 
-Function pointers, lambdas, and stateful callables are supported, including move-only
-callables and results such as `std::unique_ptr`. Results are returned by value.
-The callable is invoked as an lvalue
-without copying it, once for each table on a successful call. Arrays preserve order;
-maps preserve keys without specifying iteration order. Empty collections do not
-invoke the factory.
+Use `.field(field, getter, setter, conversion)` for properties. Local converters
+are owned by the binding and must be copyable. A local converter for the complete
+destination type takes precedence; otherwise it is applied recursively to the
+elements of vectors, fixed arrays, and string-keyed maps. The same rule applies
+to `get<T>`, `as<T>`, and `to_value(value, conversion)`.
 
-Factories receive an owning child `Config` made from the already-normalized table,
-including defaults inserted by the parent schema. The getter does not infer a schema
-from the result type or apply additional validation. Ordinary typed `get_single<T>()`,
-`get_array<T>()`, and `get_map<T>()` use the same factory implementation with
-`T::from_config`; none of them calls `T::schema()`. Primitive getters continue to
-check and convert scalar values.
+A record binding implements this contract for its value type; a tagged binding
+implements it for `std::unique_ptr<Base>`. Pass either wherever a converter is
+accepted, including nested containers. Tagged writes reject null pointers. No
+separate child-binding conversion mechanism exists. Defaults for
+containers also use each element's default converter. Tensor defaults support
+scalar elements; use a converter for the whole application tensor for other
+representations.
 
-Single values must be tables; array elements and map values must also be tables.
-Factory exceptions retain their cause and gain the field, array-index, or map-key
-context through `format_error`. A factory must not retain references into its temporary
-child config. Type selection and inheritance remain entirely application-defined.
+Converters do not infer schemas. `Config` applies its explicit schema before
+extraction, and bindings validate their own schema on both conversion directions.
+Reading directly from a raw `ValueView` performs conversion checks only.
 
-`get_table(name, factory)` is an alias of `get_single(name, factory)`. Its
-`get_table(name, schema, factory)` overload also supports explicit child validation.
-Calling `get_table(name)` alone still returns the normalized child `Config`.
+### Constructing application objects
 
-Tensor factories instead receive `const Tensor<T, Rank>&`, after the existing
-parser checks scalar conversions, rank, and rectangular shape:
+A local converter can construct objects that the application does not own or cannot
+modify. Its reader receives the selected value; table readers can obtain an owning
+child `Config` with `view.as<Config>()`:
 
 ```cpp
-auto matrix = config.get_tensor<double, 2>("matrix", [](const Tensor<double, 2>& tensor) {
-    return std::make_unique<Tensor<double, 2>>(tensor);
-});
+auto coordinates = make_converter<std::unique_ptr<Coordinate>>(
+    [](ValueView view) {
+        const auto child = view.as<Config>();
+        return std::make_unique<Coordinate>(child.get<int>("i"), child.get<int>("j"));
+    },
+    [](const std::unique_ptr<Coordinate>& coordinate) {
+        return make_table_value({{"i", coordinate->i()}, {"j", coordinate->j()}});
+    });
+
+auto coordinate = config.get<std::unique_ptr<Coordinate>>("coordinate", coordinates);
+auto list = config.get<std::vector<std::unique_ptr<Coordinate>>>("coordinates", coordinates);
+auto named = config.get<std::map<std::string, std::unique_ptr<Coordinate>>>(
+    "named_coordinates", coordinates);
 ```
 
-The factory can construct an application-specific matrix or tensor type from
-`shape()` and row-major `data()`. Its return type is inferred, including move-only
-results. Callables are invoked as lvalues without copying. Parsing failures do not
-invoke the factory; factory exceptions include the field name. The parsed tensor
-is temporary, so the result must not retain references into it. No schema validation
-is added by this overload; tensor constraints belong in the parent schema.
+The same element converter composes through arrays and maps. Results may be
+move-only. Arrays preserve order; maps preserve keys. Empty collections do not
+invoke the element converter. Conversion failures retain the field, array-index,
+or map-key context in `format_error()`.
 
-### Explicit validation during extraction
+For application matrices, a reader can use `view.as<Tensor<double, 2>>()` and
+construct the result from its shape and row-major data. The tensor converter
+checks rank, rectangularity, scalar kind, and destination range.
 
-Supply a schema to validate each child table before parsing it:
+### Validation during conversion
+
+Declare child constraints in the parent schema to check them when constructing
+`Config`. Reading a child with `get<Config>()` preserves normalized values without
+rerunning validators. The default converter for types with `T::from_config()`
+does not implicitly apply `T::schema()`.
+
+Bindings validate their declared schema when reading and writing. A custom
+converter can apply another schema explicitly inside its reader:
 
 ```cpp
-// Typed domain objects
-config.get_single<T>("item", schema);
-config.get_array<T>("items", schema);
-config.get_map<T>("items_by_name", schema);
-
-// Caller-provided factories, including polymorphic results
-config.get_single("item", schema, factory);
-config.get_array("items", schema, factory);
-config.get_map("items_by_name", schema, factory);
+auto particles = make_converter<Particle>(
+    [schema](ValueView view) {
+        const auto child = view.as<Config>();
+        const Config checked(child.values(), schema, std::string{view.path()});
+        return Particle::from_config(checked);
+    },
+    [](const Particle& particle) { return to_value(particle.to_config()); });
+auto particle = config.get<Particle>("particle", particles);
 ```
 
-For arrays and maps, the schema describes each element or map value, not the
-container. It may be a tagged schema. Defaults, field constraints, and validators
-are applied before the parser runs; validation failures include the child path
-and do not invoke its parser. Source values remain unchanged. Empty collections
-return empty results without invoking validation or the factory.
-
-The typed overloads require only `T::from_config`, and use the schema supplied by
-the caller. To opt into the type's own schema, pass `T::schema()` explicitly.
-These schema-taking overloads operate on domain objects constructed from tables;
-primitive getters do not accept a table schema.
-
-**Migration:** typed `get_array<T>` and `get_map<T>` no longer implicitly validate
-against `T::schema()`. Pass it explicitly to retain that behavior, or declare the
-required constraints in the parent schema.
+Validation runs before construction and leaves the source values unchanged.
+Passing the view's path preserves the full child location in validation errors.
 
 ### Creating a modified config
 
@@ -513,7 +556,10 @@ config, remain present and must be accepted by that schema.
 
 ## Domain types
 
-A type can opt into conversion with these methods:
+External converters and bindings keep application types independent of this library
+(see above). As a convenience, types that already provide `from_config()` and
+`to_config()` have a default converter. A type may also provide a schema for
+the typed TOML loader:
 
 ```cpp
 struct Entry
@@ -527,7 +573,7 @@ struct Entry
 
     static Entry from_config(const Config& config)
     {
-        return {config.get_single<std::int64_t>("value")};
+        return {config.get<std::int64_t>("value")};
     }
 
     Config to_config() const
@@ -542,9 +588,9 @@ struct Entry
 as the root diagnostic path, then calls `from_config`. Neither a default
 constructor nor `to_config()` is required for loading.
 
-`config.get_single<T>(name)`, `get_array<T>(name)`, and `get_map<T>(name)` call
-`T::from_config` on normalized child tables. Only `from_config` is required;
-none of these getters applies `T::schema()` implicitly. Supply an explicit schema
+`config.get<T>(name)` and containers of `T` use this default converter to call
+`T::from_config` on normalized child tables. Reading requires only `from_config`;
+it does not apply `T::schema()` implicitly. Supply an explicit schema
 as described above when additional validation is needed. Normally, declare the
 child schema in the parent so validation happens at config construction:
 
@@ -559,9 +605,9 @@ const Config config(make_table({
     {"entries", std::vector<Entry>{{2}, {3}}},
     {"presets", std::map<std::string, Entry>{{"first", {4}}}}}), schema);
 
-const auto entry = config.get_single<Entry>("entry");
-const auto entries = config.get_array<Entry>("entries");
-const auto presets = config.get_map<Entry>("presets");
+const auto entry = config.get<Entry>("entry");
+const auto entries = config.get<std::vector<Entry>>("entries");
+const auto presets = config.get<std::unordered_map<std::string, Entry>>("presets");
 ```
 
 The matching TOML uses a table, an array of tables, and named child tables:
@@ -588,7 +634,7 @@ as the [simulation example](../examples/simulation_settings.hpp) does.
 
 `bind<T>()` defines a local record mapping with `schema()`, `from_config(config)`,
 and `to_config(value)`. The schema is built from explicit `Field` declarations.
-Bindings own their callbacks and child bindings; no global registration is used.
+Bindings own their callbacks and converters; no global registration is used.
 
 The supported field forms are:
 
@@ -597,8 +643,8 @@ The supported field forms are:
 | `.field(field, &T::member)` | Assigns a writable scalar, container, tensor, table, or domain member from its named config value. |
 | `.field(field, &T::array_member, index)` | Assigns the indexed element, with bounds checking. |
 | `.field(field, getter, setter)` | Infers the conversion type from the getter and invokes the setter. |
-| `.field(field, &T::member, child_binding)` | Converts a domain value, or container of domain values, through the explicit record binding, then assigns the member. |
-| `.field(field, getter, setter, child_binding)` | Converts domain values through the explicit record binding, then invokes the setter with the complete field value. |
+| `.field(field, &T::member, conversion)` | Uses a local converter (including a record binding), then assigns the member. |
+| `.field(field, getter, setter, conversion)` | Uses a local converter, then invokes the setter with the complete field value. |
 | `.field(field, getter)` | Serializes using the getter; a getter returning only a value requires custom construction for loading. |
 
 Without a custom constructor, loading validates the entire config, creates `T{}`,
@@ -608,9 +654,39 @@ Missing optional fields retain their C++ defaults. Setters may be member functio
 taking a value, or callables taking `(T&, value)`; no setter return value is used.
 Callbacks must be copyable.
 
+### Binding validators
+
+Use `add_validator(callback)` to attach cross-field checks to a binding's schema:
+
+```cpp
+struct Interval { int begin, end; };
+auto interval = bind<Interval>()
+    .field(Field::Int("begin"), &Interval::begin)
+    .field(Field::Int("end"), &Interval::end)
+    .add_validator([](const Config& config) {
+        if (config.get<int>("begin") >= config.get<int>("end"))
+            throw Error("begin must precede end");
+    });
+```
+
+The callback receives normalized values after defaults and nested validation.
+Checks run in registration order when the binding loads or saves a value, and
+when a `Config` is constructed with `binding.schema()`. Loading validates before
+calling setters or a custom construction callback. Throw to reject a config;
+`format_error()` includes the validator's cause and validation path.
+
+Tagged bindings also support `add_validator`. Their callbacks see the discriminator
+and selected payload, and run after the selected case's schema validators. Put
+case-specific checks on the concrete record binding and shared checks on the
+tagged binding.
+
+`add_validator` returns the binding for chaining and rejects empty callbacks.
+Bindings own their validators, which must be copyable. Validators must tolerate
+repeated calls: nesting, extraction, and serialization can each validate values.
+
 ### Arrays, tensors, maps, and tables
 
-The C++ member or getter type determines the conversion. `Field` still defines
+The C++ member or getter type determines the conversion. `Field` defines
 the schema explicitly; a C++ container does not infer a field's constraints.
 Both direct member pointers and getter/setter pairs support these shapes:
 
@@ -619,10 +695,10 @@ Both direct member pointers and getter/setter pairs support these shapes:
 | `std::vector<int>` | `Field::Int("items").array()` | Dynamic array; empty arrays are supported. |
 | `std::array<int, 3>` | `Field::Int("axes").array(3)` | Fixed array; loading checks the C++ extent even if the schema omits it. |
 | `std::vector<std::array<int, 2>>` | `Field::Int("pairs").array(2).array()` | Recursive conversion of nested containers. |
-| `Tensor<double, 2>` | `Field::Float("matrix").tensor({Extent::Dynamic, 2})` | Owning row-major tensor using the existing tensor reader. |
+| `Tensor<double, 2>` | `Field::Float("matrix").tensor({Extent::Dynamic, 2})` | Owning row-major tensor with checked shape and scalar conversion. |
 | `std::map<std::string, double>` | `Field::Map("weights", Field::Float(no_name).min(0.0))` | String-keyed map; `std::unordered_map` is also supported. |
 | `TableValue` or `Config` | `Field::Table("options", options_schema)` | A normalized table, including defaults supplied by its schema. |
-| Domain type or container of domain types | `Field::Table(...)`, `.array()`, or `Field::Map(...)` | Existing domain conversion methods or an explicit child binding. |
+| Domain type or container of domain types | `Field::Table(...)`, `.array()`, or `Field::Map(...)` | A default or local converter, including a record binding. |
 
 For example:
 
@@ -658,7 +734,7 @@ container allocator/comparator/hash state is not persisted; the destination
 container uses its default-constructed state.
 
 Tensor elements can be numeric, boolean, or string scalars. Conversion checks rank and rectangularity; declared extents and field
-constraints are also enforced. As with `Config::get_tensor`, dimensions that cannot
+constraints are also enforced. As with `Config::get<Tensor<T, Rank>>`, dimensions that cannot
 be observed after an empty dimension are returned as zero. The containing C++ type
 must initialize any `Tensor` or `Config` members itself to be default-constructible,
 as shown above for `matrix`, or provide a custom construction callback.
@@ -667,9 +743,9 @@ Conversion errors such as a fixed-array length mismatch or scalar range overflow
 throw `tiny_schema::Error`. Table schemas are applied before assignment, so nested
 defaults and validation also work for arrays and maps of tables.
 
-### Using existing domain conversion methods
+### Domain conversion methods
 
-The `Entry` type in the previous section already defines `from_config()` and
+The `Entry` type defines `from_config()` and
 `to_config()`. It can be a member or property in another binding:
 
 ```cpp
@@ -685,8 +761,7 @@ Config saved = settings.to_config(Settings{Entry{7}});
 Settings restored = settings.from_config(saved);
 ```
 
-The member's C++ type selects `Config::get_single<Entry>()` when loading and
-`to_value(entry)` when saving. An explicit getter/setter pair uses the same
+The member's C++ type selects `converter<Entry>` for loading and saving. An explicit getter/setter pair uses the same
 conversion path. Declare the child's schema in `Field::Table`: the library does
 not look up `Entry::schema()` implicitly. The child need not have a default
 constructor if the parent initializes it itself.
@@ -712,7 +787,7 @@ auto position = bind<Position>()
     .field(Field::Float("x").min(0.0), &Position::x)
     .field(Field::Float("y").min(0.0), &Position::y)
     .construct([](const Config& config) {
-        return Position{config.get_single<double>("x"), config.get_single<double>("y")};
+        return Position{config.get<double>("x"), config.get<double>("y")};
     });
 
 struct Particle
@@ -757,10 +832,10 @@ auto scene = bind<Scene>()
     .field(Field::Map("landmarks", position.schema()), &Scene::landmarks, position);
 ```
 
-For types with existing `from_config()` / `to_config()` methods, omit the child
+For types with `from_config()` / `to_config()` methods, omit the child
 binding: automatic conversion recursively calls those methods at the domain leaves.
 
-### Custom construction and migration
+### Custom construction
 
 Domain values need not be represented as tables. A getter/setter pair can project
 a unit or identifier wrapper to a scalar, with the conversion written explicitly:
@@ -776,14 +851,12 @@ auto measurement = bind<Measurement>()
 `.construct(callback)` replaces automatic field assignment. It receives a validated
 `Config` and must return `T`. Use it for immutable or non-default-constructible
 parents and for conversions not covered by automatic member assignment. Ordinary
-getters can serialize all values supported by `to_value`, including containers.
-The owning container types listed above support automatic loading. Other storage
-representations can use custom construction with `get_array`, `get_map`, or the
-appropriate config API.
+getters serialize through the same converters as `to_value`. Application storage
+representations can supply a converter and use automatic assignment, or use custom
+construction when the parent requires it.
 
-Existing `T::schema()`, `T::from_config()`, and `T::to_config()` methods can delegate
-to a binding. Existing TOML loaders, writers, and `Config` factory overloads remain
-available; bindings do not register types or alter those interfaces.
+`T::schema()`, `T::from_config()`, and `T::to_config()` can delegate to a binding
+to share its schema and conversions with typed TOML loading and writing.
 
 ## Compile-time helpers
 
@@ -839,13 +912,15 @@ lvalues without copying them. A zero size produces an empty array without callin
 the getter. Exceptions from the getter or conversion propagate to the caller.
 
 Conversion accepts `Value`, `Scalar`, `TableValue`, `Config`, scalar C++ values,
-and objects providing `Config to_config() const`. It recurses through:
+and types with an external `converter<T>`. Objects providing `Config to_config() const`
+are supported by the default converter. Conversion recurses through:
 
 - `std::vector<T>`, `std::array<T, N>`, and `std::span<T, Extent>`;
 - `std::map<std::string, T>` and `std::unordered_map<std::string, T>`.
 
-These containers can be mixed and nested. Each object's `to_config()` supplies
-its mapping, validation, and defaults; no container loop is needed in the caller.
+These containers can be mixed and nested. Each element uses its default converter;
+no container loop is needed in the caller. A domain object's `to_config()` can
+supply its mapping, validation, and defaults through the default adapter.
 Spans support mutable or const elements and fixed or dynamic extents. Conversion
 copies their elements into owned values; the result does not retain the span.
 Converting a `Config` copies its normalized values. Empty arrays remain arrays,
@@ -972,7 +1047,7 @@ catch (const std::exception& error)
 }
 ```
 
-Underlying TOML parser and stream exceptions remain available as nested causes
+Underlying TOML parser and stream exceptions are included as nested causes
 when wrapped by the file helpers. If you call `::toml::parse` yourself, it reports
 its own parse exception directly.
 

@@ -58,19 +58,19 @@ Schema schema{
     Field::String("initial_state_file").optional()};
 
 schema.add_validator([](const Config& config) {
-    const auto steps = config.get_single<std::int64_t>("steps");
-    const auto output = config.get_table("output");
-    const auto every = output.get_single<std::int64_t>("every");
+    const auto steps = config.get<std::int64_t>("steps");
+    const auto output = config.get<Config>("output");
+    const auto every = output.get<std::int64_t>("every");
     if (every > steps)
         throw Error("output.every must not exceed steps");
 });
 
 const Config config(tiny_schema::toml::from_file("input.toml"), schema, "input.toml");
-const auto box = config.get_tensor<double, 2>("box");
-const auto output = config.get_table("output");
-std::cout << "Using " << config.get_single<std::int64_t>("steps")
+const auto box = config.get<Tensor<double, 2>>("box");
+const auto output = config.get<Config>("output");
+std::cout << "Using " << config.get<std::int64_t>("steps")
           << " steps and output interval "
-          << output.get_single<std::int64_t>("every") << " with a "
+          << output.get<std::int64_t>("every") << " with a "
           << box.shape()[0] << "x" << box.shape()[1] << " box\n";
 ```
 
@@ -97,7 +97,7 @@ amplitude = 0.01
 The omitted temperature and output filename receive defaults, while the
 optional `initial_state_file` is simply absent. The tensor accessor provides
 shape-aware indexing; structured arrays and maps can be read into domain types
-with `get_array<T>()` and `get_map<T>()`.
+with `get<YourType>()`.
 
 ## Use your own settings type
 
@@ -122,8 +122,8 @@ struct Settings
 
     static Settings from_config(const Config& config)
     {
-        return {config.get_single<std::int64_t>("steps"),
-                config.get_single<double>("temperature")};
+        return {config.get<std::int64_t>("steps"),
+                config.get<double>("temperature")};
     }
 
     Config to_config() const
@@ -148,8 +148,8 @@ recurses through containers and other objects with `to_config()`.
 ## Explicit bindings
 
 Bindings keep field declarations and serialization together without registration,
-macros, or reflection. Getters can be lambdas or member pointers; their results use
-the same `to_value` conversions as `make_table`.
+macros, or reflection. Getters can be lambdas or member pointers. Bindings,
+`Config::get<T>()`, and value builders share one converter interface.
 
 ```cpp
 struct Point { int x, y; };
@@ -186,6 +186,11 @@ object and the converted value, or can be member functions taking the value.
 Loading validates the config before calling setters. As with member pointers,
 automatic loading requires a default-constructible object.
 
+Both record and tagged bindings support `.add_validator(callback)` for cross-field
+checks. The callback receives `const Config&` with normalized values, and runs on
+loading, saving, and direct use of the binding's schema. See
+[binding validators](docs/reference.md#binding-validators) for an example.
+
 For types without a default constructor, getter-only fields, or other member
 types, supply `.construct([](const Config& config) { return T{/* ... */}; })`.
 This callback replaces automatic assignment. Member declarations describe object
@@ -205,7 +210,7 @@ Indexed access checks bounds when loading and serializing. Both conversion direc
 validate against the binding's schema. Bindings own copies of their callbacks,
 which must be copyable.
 
-Domain-valued fields can use the type's existing `from_config()` / `to_config()`
+Domain-valued fields can use the type's `from_config()` / `to_config()`
 methods. Alternatively, pass a child binding explicitly to keep the domain type
 independent of tiny_schema:
 
@@ -239,8 +244,53 @@ adds it when serializing. Serialization selects a case using `kind()` and checks
 the concrete type with `dynamic_cast` (RTTI must be enabled). Unknown tags and
 type mismatches throw `tiny_schema::Error`.
 
-Existing `schema()`, `from_config()`, and `to_config()` methods can delegate to
-these binding methods; the existing loading and writing APIs remain unchanged.
+`schema()`, `from_config()`, and `to_config()` methods can delegate to a binding
+to share its field declarations and conversions with the typed TOML loader and writer.
+
+## Choose your own storage
+
+`config.get<T>(name)` reads into the type your application uses. Standard
+containers are defaults, not required storage types. To adapt a domain type
+without modifying it, specialize `tiny_schema::converter<T>` with two operations:
+
+```cpp
+template <>
+struct tiny_schema::converter<AtomList>
+{
+    AtomList read(tiny_schema::ValueView view) const
+    {
+        AtomList atoms;
+        for (auto item : view.as_array()) atoms.append(item.as<int>());
+        return atoms;
+    }
+
+    tiny_schema::Value write(const AtomList& atoms) const
+    {
+        return tiny_schema::make_array(atoms.size(),
+            [&](std::size_t i) { return atoms.at(i); });
+    }
+};
+
+auto atoms = config.get<AtomList>("atoms");
+```
+
+Here `AtomList` is an application type with `append`, `size`, and `at`; it needs
+no tiny_schema methods or standard container storage. The same converter works
+in `.field(Field::Int("atoms").array(), &Frame::atoms)` and `make_table`.
+
+For a local representation, pass a converter explicitly:
+`config.get<Point>("position", point_binding)` or
+`.field(declaration, &Particle::position, point_binding)`. A record binding is
+itself a converter; `make_converter<T>(read, write)` also creates one from lambdas.
+Converters compose through nested arrays and maps.
+
+For direct access, `config["atoms"].as_array()` and
+`config["options"].as_table()` provide checked, iterable views. Views borrow the
+config, which must outlive them. See [converters and views](docs/reference.md#reading-validated-values)
+for the complete contract and examples.
+
+Use `get<T>()` to select the destination type and `get<T>(name, conversion)`
+to supply a local converter.
 
 ## Nested settings
 
@@ -264,8 +314,8 @@ file = "trajectory.xyz"
 Read a child configuration, then use its accessors:
 
 ```cpp
-const auto output = config.get_table("output");
-const auto file = output.get_single<std::string>("file");
+const auto output = config.get<Config>("output");
+const auto file = output.get<std::string>("file");
 ```
 
 ### Arrays: an ordered sequence
@@ -279,7 +329,7 @@ const Schema schema{
 temperatures = [280.0, 300.0, 320.0]
 ```
 
-Read this as a `std::vector<double>` with `config.get_array<double>("temperatures")`.
+Read this as a `std::vector<double>` with `config.get<std::vector<double>>("temperatures")`.
 
 ### Maps: arbitrary names with a shared value specification
 
@@ -292,7 +342,7 @@ const Schema schema{
 weights = { translate = 0.75, rotate = 0.25 }
 ```
 
-Read it with `config.get_map<double>("weights")`, which returns a
+Read it with `config.get<std::unordered_map<std::string, double>>("weights")`, which returns a
 `std::unordered_map<std::string, double>`. The `nullptr` field describes each
 value; it does not introduce another TOML key.
 
@@ -312,7 +362,7 @@ matrix = [[1.0, 2.0], [3.0, 4.0]]
 Read it with shape-aware indexing:
 
 ```cpp
-const auto matrix = config.get_tensor<double, 2>("matrix");
+const auto matrix = config.get<Tensor<double, 2>>("matrix");
 const auto value = matrix(1, 0);  // 3.0
 const auto rows = matrix.shape()[0];
 ```
@@ -320,7 +370,7 @@ const auto rows = matrix.shape()[0];
 `Extent::Dynamic` accepts any length in that dimension; numeric extents enforce
 exact lengths. Both forms require rectangular data. `matrix.data()` returns the
 underlying row-major `std::vector<double>`. Add another tensor extent and use
-`get_tensor<double, 3>()` for a 3D array, for example `tensor(1, 0, 2)`.
+`get<Tensor<double, 3>>()` for a 3D array, for example `tensor(1, 0, 2)`.
 
 Arrays and maps can also contain structured settings types. See the
 [domain-type examples](docs/reference.md#domain-types) and

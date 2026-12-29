@@ -3,7 +3,9 @@
 
 #pragma once
 
-// Conversion from ordinary C++ containers into schema values.
+/** @file
+ * @brief Value serialization entry points and builders for tables, arrays, and tensors.
+ */
 #include "schema_definition.hpp"
 #include <functional>
 #include <span>
@@ -20,47 +22,71 @@ concept ConvertibleToConfig = requires(const T& value) {
     { value.to_config() } -> std::same_as<Config>;
 };
 
-inline Value to_value(const Value& value)
+/**
+ * @brief Default conversion customization point, declared early for value builders.
+ *
+ * Specialize with const read(ValueView) -> T and write(const T&) -> Value.
+ * The contract and local callback adapter are documented in value_converters.hpp;
+ * supplied implementations are in default_value_converters.hpp.
+ */
+template <typename T, typename Enable = void>
+struct converter;
+
+/**
+ * @brief Serializes through converter<T>, returning an owned schema Value.
+ *
+ * Table and array builders use this same customization point recursively.
+ * Conversion does not itself infer a schema; validation depends on the converter
+ * (for example, a domain to_config() may validate). Exceptions propagate.
+ */
+template <typename T>
+Value to_value(const T& value)
+{
+    return converter<T>{}.write(value);
+}
+
+namespace detail
+{
+inline Value write_value(const Value& value)
 {
     return value;
 }
-inline Value to_value(const Scalar& value)
+inline Value write_value(const Scalar& value)
 {
     return Value{value};
 }
-inline Value to_value(const TableValue& values)
+inline Value write_value(const TableValue& values)
 {
     return Value{values};
 }
-inline Value to_value(const Config& value);
-inline Value to_value(const char* value)
+inline Value write_value(const char* value)
 {
     return Value{Scalar{std::string{value}}};
 }
-inline Value to_value(std::string_view value)
+inline Value write_value(std::string_view value)
 {
     return Value{Scalar{std::string{value}}};
 }
-inline Value to_value(const std::string& value)
+inline Value write_value(const std::string& value)
 {
     return Value{Scalar{value}};
 }
-inline Value to_value(bool value)
+inline Value write_value(bool value)
 {
     return Value{Scalar{value}};
 }
-inline Value to_value(double value)
+inline Value write_value(double value)
 {
     return Value{Scalar{value}};
 }
-inline Value to_value(float value)
+inline Value write_value(float value)
 {
     return Value{Scalar{static_cast<double>(value)}};
 }
 
 template <typename T>
     requires(std::is_integral_v<T> && !std::is_same_v<T, bool>)
-Value to_value(T value)
+Value write_value(T value)
 {
     if (!std::in_range<std::int64_t>(value))
         throw Error("Integral value is outside tiny_schema's supported signed 64-bit range");
@@ -68,51 +94,16 @@ Value to_value(T value)
 }
 
 template <ConvertibleToConfig T>
-Value to_value(const T& value)
+Value write_value(const T& value)
 {
     return to_value(value.to_config());
 }
 
-// Declare every container overload before defining them so recursive conversion works for
-// mixed nesting too, such as a vector of maps or an array of vectors.
-template <typename T>
-Value to_value(const std::vector<T>& values);
-
-template <typename T, std::size_t N>
-Value to_value(const std::array<T, N>& values);
-
-template <typename T, std::size_t Extent>
-Value to_value(std::span<T, Extent> values);
-
 template <typename T, std::size_t Rank>
-Value to_value(const Tensor<T, Rank>& tensor);
-
-template <typename T, typename Compare, typename Allocator>
-Value to_value(const std::map<std::string, T, Compare, Allocator>& values);
-
-template <typename T, typename Hash, typename Equal, typename Allocator>
-Value to_value(const std::unordered_map<std::string, T, Hash, Equal, Allocator>& values);
-
-template <typename T>
-Value to_value(const std::vector<T>& values)
-{
-    ArrayValue result;
-    result.reserve(values.size());
-    for (const auto& value : values) result.push_back(to_value(value));
-    return Value{std::move(result)};
-}
-
-template <typename T, std::size_t N>
-Value to_value(const std::array<T, N>& values)
-{
-    ArrayValue result;
-    result.reserve(N);
-    for (const auto& value : values) result.push_back(to_value(value));
-    return Value{std::move(result)};
-}
+Value write_value(const Tensor<T, Rank>& tensor);
 
 template <typename T, std::size_t Extent>
-Value to_value(std::span<T, Extent> values)
+Value write_value(std::span<T, Extent> values)
 {
     ArrayValue result;
     result.reserve(values.size());
@@ -120,26 +111,6 @@ Value to_value(std::span<T, Extent> values)
     return Value{std::move(result)};
 }
 
-template <typename T, typename Compare, typename Allocator>
-Value to_value(const std::map<std::string, T, Compare, Allocator>& values)
-{
-    TableValue result;
-    result.reserve(values.size());
-    for (const auto& [key, value] : values) result.emplace(key, to_value(value));
-    return Value{std::move(result)};
-}
-
-template <typename T, typename Hash, typename Equal, typename Allocator>
-Value to_value(const std::unordered_map<std::string, T, Hash, Equal, Allocator>& values)
-{
-    TableValue result;
-    result.reserve(values.size());
-    for (const auto& [key, value] : values) result.emplace(key, to_value(value));
-    return Value{std::move(result)};
-}
-
-namespace detail
-{
 template <std::size_t Rank>
 constexpr std::size_t tensor_element_count(const std::array<std::size_t, Rank>& shape)
 {
@@ -256,7 +227,7 @@ Value make_tensor(std::span<T, Extent> buffer, const std::array<std::size_t, Ran
 }
 
 template <typename T, std::size_t Rank>
-Value to_value(const Tensor<T, Rank>& tensor)
+Value detail::write_value(const Tensor<T, Rank>& tensor)
 {
     if (detail::tensor_element_count(tensor.shape()) != tensor.data().size())
         throw Error("Tensor shape does not match its stored element count");

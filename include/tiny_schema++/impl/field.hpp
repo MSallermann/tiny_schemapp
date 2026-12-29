@@ -3,7 +3,9 @@
 
 #pragma once
 
-// Field construction and fluent field modifiers.
+/** @file
+ * @brief Named schema fields with fluent defaults, constraints, and container declarations.
+ */
 #include "value_core.hpp"
 
 namespace tiny_schema
@@ -15,6 +17,13 @@ struct NoNameTag
 
 inline constexpr NoNameTag no_name{};
 
+/**
+ * @brief One named table field, including its type, defaults, and constraints.
+ *
+ * Float, Int, Bool, and String declare scalars; Table declares fixed nested keys;
+ * Map declares arbitrary string keys with a shared value type; Array (or array())
+ * declares repeated values. Fields without defaults are required unless optional.
+ */
 struct Field
 {
     std::string m_name;

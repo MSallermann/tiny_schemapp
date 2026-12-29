@@ -9,6 +9,8 @@
 
 #include <tiny_schema++/schema.hpp>
 
+#include "value_test_helpers.hpp"
+
 using namespace tiny_schema;
 
 namespace
@@ -51,7 +53,7 @@ struct Entry
 
     static Entry from_config(const Config& parameters)
     {
-        return {parameters.get_single<int>("value")};
+        return {parameters.get<int>("value")};
     }
 
     Config to_config() const
@@ -73,12 +75,12 @@ TEST_CASE("Schema normalizes defaults and nested values")
 
     const Config parameters(raw, schema, "simulation");
 
-    CHECK(parameters.get_single<double>("temperature") == doctest::Approx(300.0));
-    CHECK(parameters.get_array<int>("indices").empty());
+    CHECK(parameters.get<double>("temperature") == doctest::Approx(300.0));
+    CHECK(parameters.get<std::vector<int>>("indices").empty());
 
-    const auto child = parameters.get_table("child");
-    CHECK(child.get_single<int>("count") == 2);
-    CHECK(child.get_single<std::string>("label") == "x");
+    const auto child = parameters.get<Config>("child");
+    CHECK(child.get<int>("count") == 2);
+    CHECK(child.get<std::string>("label") == "x");
 }
 
 TEST_CASE("Schema constructs arrays and maps of structured values")
@@ -91,8 +93,8 @@ TEST_CASE("Schema constructs arrays and maps of structured values")
                              {"second", TableValue{{"value", scalar(5)}}}}}};
 
     const Config parameters(raw, schema);
-    const auto entries = parameters.get_array<Entry>("entries");
-    const auto named = parameters.get_map<Entry>("named");
+    const auto entries = parameters.get<std::vector<Entry>>("entries");
+    const auto named = parameters.get<std::unordered_map<std::string, Entry>>("named");
 
     REQUIRE(entries.size() == 2);
     CHECK(entries[0].value == 2);
@@ -116,7 +118,7 @@ TEST_CASE("Library failures use tiny_schema::Error")
     const Schema schema{Field::Int("count")};
 
     CHECK_THROWS_AS(Config({}, schema), Error);
-    CHECK_THROWS_AS(get_single<int>(Value{Scalar{1.0}}, "count"), Error);
+    CHECK_THROWS_AS(read_value<int>(Value{Scalar{1.0}}, "count"), Error);
 }
 
 TEST_CASE("Nested errors have a convenient formatted report")
@@ -222,14 +224,14 @@ TEST_CASE("Optional fields may be absent and remain visible when supplied")
     const Config absent({}, schema);
     CHECK_FALSE(absent.contains("seed"));
     CHECK(absent.contains("defaulted"));
-    CHECK(absent.get_single<int>("defaulted") == 5);
+    CHECK(absent.get<int>("defaulted") == 5);
     CHECK_FALSE(absent.contains("child"));
 
     const Config present({{"seed", scalar(7)}, {"child", TableValue{{"count", scalar(2)}}}},
                          schema);
     CHECK(present.contains("seed"));
-    CHECK(present.get_single<int>("seed") == 7);
-    CHECK(present.get_table("child").get_single<int>("count") == 2);
+    CHECK(present.get<int>("seed") == 7);
+    CHECK(present.get<Config>("child").get<int>("count") == 2);
 }
 
 TEST_CASE("Schema validators run on normalized nested tables")
@@ -238,8 +240,8 @@ TEST_CASE("Schema validators run on normalized nested tables")
     range.add_validator(
         [](const Config& config)
         {
-            const auto start = config.get_single<int>("start");
-            const auto end = config.get_single<int>("end");
+            const auto start = config.get<int>("start");
+            const auto end = config.get<int>("end");
             if (start >= end)
                 throw Error("Expected start to be less than end");
         });
@@ -269,7 +271,7 @@ TEST_CASE("Schema validators use Config accessors without reapplying the schema"
         [&](const Config& config)
         {
             ++child_calls;
-            CHECK(config.get_single<int>("count") == 2);
+            CHECK(config.get<int>("count") == 2);
         });
     Schema schema{Field::Int("limit").default_value(3), Field::Int("optional").optional(),
                   Field::Table("child", child)};
@@ -280,21 +282,18 @@ TEST_CASE("Schema validators use Config accessors without reapplying the schema"
             CHECK(child_calls == 1);
             CHECK(config.contains("limit"));
             CHECK_FALSE(config.contains("optional"));
-            CHECK(config.get_single<int>("limit") == 3);
-            CHECK(config.get_table("child").get_single<int>("count") == 2);
+            CHECK(config.get<int>("limit") == 3);
+            CHECK(config.get<Config>("child").get<int>("count") == 2);
             CHECK(config.values().size() == 2);
         });
     schema.add_validator(
         [](const Config& config)
-        {
-            CHECK(config.get_table("child").get_single<int>("count") <
-                  config.get_single<int>("limit"));
-        });
+        { CHECK(config.get<Config>("child").get<int>("count") < config.get<int>("limit")); });
 
     const Config config({{"child", TableValue{}}}, schema, "root");
     CHECK(child_calls == 1);
     CHECK(root_calls == 1);
-    CHECK(config.get_table("child").get_single<int>("count") == 2);
+    CHECK(config.get<Config>("child").get<int>("count") == 2);
 }
 
 TEST_CASE("Unnamed fields constrain map values")
@@ -331,12 +330,12 @@ TEST_CASE("Copies of validated values do not share mutable containers")
 
     auto copied_values = config.values();
     copied_values.at("child").get<TableValue>().at("count") = scalar(2);
-    CHECK(config.get_table("child").get_single<int>("count") == 1);
+    CHECK(config.get<Config>("child").get<int>("count") == 1);
 
     auto copied_config = config;
     auto copied_config_values = copied_config.values();
     copied_config_values.at("child").get<TableValue>().at("count") = scalar(3);
-    CHECK(config.get_table("child").get_single<int>("count") == 1);
+    CHECK(config.get<Config>("child").get<int>("count") == 1);
 }
 
 TEST_CASE("Diagnostics list names and allowed values deterministically")
@@ -367,9 +366,9 @@ TEST_CASE("Diagnostics list names and allowed values deterministically")
 
 TEST_CASE("Integral access checks the requested target range")
 {
-    CHECK(get_single_as<std::int8_t>(Scalar{127}, "value") == 127);
-    CHECK_THROWS_AS(get_single_as<std::int8_t>(Scalar{128}, "value"), std::runtime_error);
-    CHECK_THROWS_AS(get_single_as<unsigned>(Scalar{-1}, "value"), std::runtime_error);
+    CHECK(read_value<std::int8_t>(Scalar{127}, "value") == 127);
+    CHECK_THROWS_AS(read_value<std::int8_t>(Scalar{128}, "value"), std::runtime_error);
+    CHECK_THROWS_AS(read_value<unsigned>(Scalar{-1}, "value"), std::runtime_error);
 }
 
 TEST_CASE("Signed 64-bit integers preserve defaults, constraints, and typed extraction")
@@ -392,14 +391,16 @@ TEST_CASE("Signed 64-bit integers preserve defaults, constraints, and typed extr
                     {"seeds", std::map<std::string, std::int64_t>{{"first", high}}}}),
         schema);
 
-    CHECK(config.get_single<std::int64_t>("count") == large);
-    CHECK(config.get_single<std::int64_t>("choice") == high);
-    CHECK(config.get_array<std::int64_t>("levels") == std::vector<std::int64_t>{large, high});
-    CHECK(config.get_map<std::uint64_t>("seeds").at("first") == static_cast<std::uint64_t>(high));
-    CHECK_THROWS_AS(config.get_single<std::int32_t>("count"), Error);
-    CHECK_THROWS_AS(config.get_array<std::int32_t>("levels"), Error);
-    CHECK_THROWS_AS(config.get_map<std::uint32_t>("seeds"), Error);
-    CHECK_THROWS_AS(config.get_single<double>("count"), Error);
+    CHECK(config.get<std::int64_t>("count") == large);
+    CHECK(config.get<std::int64_t>("choice") == high);
+    CHECK(config.get<std::vector<std::int64_t>>("levels") ==
+          std::vector<std::int64_t>{large, high});
+    CHECK(config.get<std::unordered_map<std::string, std::uint64_t>>("seeds").at("first") ==
+          static_cast<std::uint64_t>(high));
+    CHECK_THROWS_AS(config.get<std::int32_t>("count"), Error);
+    CHECK_THROWS_AS(config.get<std::vector<std::int32_t>>("levels"), Error);
+    CHECK_THROWS_AS((config.get<std::unordered_map<std::string, std::uint32_t>>("seeds")), Error);
+    CHECK_THROWS_AS(config.get<double>("count"), Error);
 
     auto invalid = config.values();
     invalid.at("count") = to_value(large - 1);
@@ -419,20 +420,20 @@ TEST_CASE("Integer conversion rejects overflow without changing scalar types")
 {
     const auto low = std::numeric_limits<std::int64_t>::min();
     const auto high = std::numeric_limits<std::int64_t>::max();
-    CHECK(get_single<std::int64_t>(to_value(low), "value") == low);
-    CHECK(get_single<std::int64_t>(to_value(high), "value") == high);
-    CHECK(get_single<std::int64_t>(to_value(static_cast<std::uint64_t>(high)), "value") == high);
-    CHECK(get_single<std::uint64_t>(to_value(0), "value") == 0);
+    CHECK(read_value<std::int64_t>(to_value(low), "value") == low);
+    CHECK(read_value<std::int64_t>(to_value(high), "value") == high);
+    CHECK(read_value<std::int64_t>(to_value(static_cast<std::uint64_t>(high)), "value") == high);
+    CHECK(read_value<std::uint64_t>(to_value(0), "value") == 0);
     CHECK_THROWS_AS(to_value(static_cast<std::uint64_t>(high) + 1), Error);
     CHECK_THROWS_AS(to_value(std::numeric_limits<std::uint64_t>::max()), Error);
-    CHECK_THROWS_AS(get_single<std::uint64_t>(to_value(low), "value"), Error);
-    CHECK_THROWS_AS(get_single<bool>(to_value(1), "value"), Error);
-    CHECK_THROWS_AS(get_single<std::int64_t>(to_value(true), "value"), Error);
+    CHECK_THROWS_AS(read_value<std::uint64_t>(to_value(low), "value"), Error);
+    CHECK_THROWS_AS(read_value<bool>(to_value(1), "value"), Error);
+    CHECK_THROWS_AS(read_value<std::int64_t>(to_value(true), "value"), Error);
 
     for (const int value : {std::numeric_limits<int>::min(), 0, std::numeric_limits<int>::max()})
-        CHECK(get_single<int>(to_value(value), "value") == value);
-    CHECK_THROWS_AS(get_single<std::int32_t>(to_value(INT64_C(2147483648)), "value"), Error);
-    CHECK_THROWS_AS(get_single<std::int32_t>(to_value(INT64_C(-2147483649)), "value"), Error);
+        CHECK(read_value<int>(to_value(value), "value") == value);
+    CHECK_THROWS_AS(read_value<std::int32_t>(to_value(INT64_C(2147483648)), "value"), Error);
+    CHECK_THROWS_AS(read_value<std::int32_t>(to_value(INT64_C(-2147483649)), "value"), Error);
 }
 
 TEST_CASE("Nested validation failures propagate through table schemas")
@@ -458,12 +459,13 @@ TEST_CASE("Tagged tables select payload schemas and insert defaults")
           make_table({{"kind", "constant"},
                       {"value", std::array{std::array{1.0, 2.0}, std::array{3.0, 4.0}}}})}});
     const Config config(raw, schema);
-    const auto surface = config.get_table("surface");
-    CHECK(surface.get_single<std::string>("kind") == "constant");
-    CHECK(surface.get_flat_array<double>("value") == std::vector<double>{1.0, 2.0, 3.0, 4.0});
+    const auto surface = config.get<Config>("surface");
+    CHECK(surface.get<std::string>("kind") == "constant");
+    CHECK(surface.get<Tensor<double, 2>>("value").data() ==
+          std::vector<double>{1.0, 2.0, 3.0, 4.0});
 
     const auto with_default = make_table({{"surface", make_table({{"kind", "polynomial"}})}});
-    CHECK(Config(with_default, schema).get_table("surface").get_single<double>("coefficient") ==
+    CHECK(Config(with_default, schema).get<Config>("surface").get<double>("coefficient") ==
           doctest::Approx(1.0));
 
     CHECK_THROWS_AS(
@@ -488,21 +490,21 @@ TEST_CASE("with_values creates a validated config using the destination schema")
         [&](const Config& config)
         {
             ++calls;
-            if (config.get_single<int>("i") == config.get_single<int>("j"))
+            if (config.get<int>("i") == config.get<int>("j"))
                 throw Error("Frame indices must differ");
         });
     const auto tagged = frame.with_values({{"kind", "three_atom"}}, destination);
     CHECK(calls == 1);
-    CHECK(tagged.get_single<std::string>("kind") == "three_atom");
-    CHECK(tagged.get_single<std::string>("label") == "frame");
-    CHECK(tagged.get_single<int>("k") == 2);
+    CHECK(tagged.get<std::string>("kind") == "three_atom");
+    CHECK(tagged.get<std::string>("label") == "frame");
+    CHECK(tagged.get<int>("k") == 2);
     CHECK_FALSE(frame.contains("kind"));
     CHECK_FALSE(frame.contains("label"));
 
     const TableValue additions = make_table({{"i", 3}});
     const auto updated = tagged.with_values(additions, destination);
-    CHECK(updated.get_single<int>("i") == 3);
-    CHECK(tagged.get_single<int>("i") == 0);
+    CHECK(updated.get<int>("i") == 3);
+    CHECK(tagged.get<int>("i") == 0);
     CHECK_THROWS_AS(tagged.with_values({{"i", -1}}, destination), Error);
     CHECK_THROWS_AS(tagged.with_values({{"i", "wrong"}}, destination), Error);
     CHECK_THROWS_AS(tagged.with_values({{"i", 1}}, destination), Error);
@@ -510,8 +512,8 @@ TEST_CASE("with_values creates a validated config using the destination schema")
     CHECK_THROWS_AS(tagged.with_values({{"kind", "unknown"}}, destination), Error);
     CHECK_THROWS_AS(frame.with_values({}, destination), Error);
     CHECK_THROWS_AS(tagged.with_values({}, payload), Error);
-    CHECK(tagged.get_single<int>("i") == 0);
-    CHECK(tagged.with_values({}, destination).get_single<int>("j") == 1);
+    CHECK(tagged.get<int>("i") == 0);
+    CHECK(tagged.with_values({}, destination).get<int>("j") == 1);
 }
 
 TEST_CASE("with_values replaces nested values rather than recursively merging them")
@@ -523,10 +525,10 @@ TEST_CASE("with_values replaces nested values rather than recursively merging th
     auto additions = make_table({{"child", make_table({{"count", 3}})}});
     const auto updated = original.with_values(additions, schema);
     additions.at("child").get<TableValue>().at("count") = to_value(99);
-    CHECK(updated.get_table("child").get_single<int>("count") == 3);
-    CHECK(updated.get_table("child").get_single<int>("other") == 6);
-    CHECK(original.get_table("child").get_single<int>("count") == 1);
-    CHECK(original.get_table("child").get_single<int>("other") == 2);
+    CHECK(updated.get<Config>("child").get<int>("count") == 3);
+    CHECK(updated.get<Config>("child").get<int>("other") == 6);
+    CHECK(original.get<Config>("child").get<int>("count") == 1);
+    CHECK(original.get<Config>("child").get<int>("other") == 2);
     CHECK_THROWS_AS(original.with_values({{"child", 1}}, schema), Error);
 }
 
@@ -538,8 +540,8 @@ TEST_CASE("Root tagged schemas select and validate the current table")
                                        Field::Int("k").min(0).default_value(2)}}});
     const auto raw = make_table({{"kind", "three_atom"}, {"i", 0}, {"j", 1}});
     const Config config(raw, schema, "frame");
-    CHECK(config.get_single<std::string>("kind") == "three_atom");
-    CHECK(config.get_single<int>("k") == 2);
+    CHECK(config.get<std::string>("kind") == "three_atom");
+    CHECK(config.get<int>("k") == 2);
     CHECK(config.values().size() == 4);
     CHECK_FALSE(raw.contains("k"));
     CHECK(Config(make_table({{"kind", "none"}}), schema).values().size() == 1);
@@ -575,8 +577,8 @@ TEST_CASE("Root tagged schemas preserve variant rules and validator order")
         [&](const Config& config)
         {
             calls.push_back("variant");
-            CHECK(config.get_single<std::string>("kind") == "selected");
-            CHECK(config.get_single<int>("value") == 2);
+            CHECK(config.get<std::string>("kind") == "selected");
+            CHECK(config.get<int>("value") == 2);
         });
     Schema other;
     other.add_validator([](const Config&) { FAIL("Unselected validator ran"); });
@@ -585,7 +587,7 @@ TEST_CASE("Root tagged schemas preserve variant rules and validator order")
         [&](const Config& config)
         {
             calls.push_back("root");
-            CHECK(config.get_single<int>("value") == 2);
+            CHECK(config.get<int>("value") == 2);
         });
     CHECK_NOTHROW(Config(make_table({{"kind", "selected"}}), schema));
     CHECK(calls == std::vector<std::string>{"variant", "root"});
@@ -622,9 +624,9 @@ TEST_CASE("Tagged schemas embed in tables arrays and maps")
                                     {"frames", std::vector{point}},
                                     {"named", make_table({{"first", point}})}}),
                         schema);
-    CHECK(config.get_table("frame").get_single<int>("index") == 3);
-    CHECK(config.get_table("named").get_table("first").get_single<int>("index") == 3);
-    CHECK(get_single<int>(config.at("frames").get<ArrayValue>()[0].get<TableValue>().at("index"),
+    CHECK(config.get<Config>("frame").get<int>("index") == 3);
+    CHECK(config.get<Config>("named").get<Config>("first").get<int>("index") == 3);
+    CHECK(read_value<int>(config.at("frames").get<ArrayValue>()[0].get<TableValue>().at("index"),
                           "index") == 3);
     const Schema array_schema{Field::Table("frames", variant).array()};
     try
@@ -648,13 +650,13 @@ TEST_CASE("Tagged schemas add cases with defaults and validators")
         [&](const Config& config)
         {
             ++calls;
-            CHECK(config.get_single<std::string>("kind") == "sum");
-            if (config.get_single<int>("value") > 5)
+            CHECK(config.get<std::string>("kind") == "sum");
+            if (config.get<int>("value") > 5)
                 throw Error("Sum is too large");
         });
     CHECK(&schema.add_case("sum", sum).add_case("other", Schema{}) == &schema);
     const Config config(make_table({{"kind", "sum"}}), schema);
-    CHECK(config.get_single<int>("value") == 2);
+    CHECK(config.get<int>("value") == 2);
     CHECK(calls == 1);
     CHECK_NOTHROW(Config(make_table({{"kind", "none"}}), schema));
     CHECK_NOTHROW(Config(make_table({{"kind", "other"}}), schema));
@@ -668,8 +670,8 @@ TEST_CASE("Tagged schemas add cases with defaults and validators")
     CHECK_THROWS_AS(Config(make_table({{"kind", "copy_only"}}), schema), Error);
     const Schema parent{Field::Table("child", schema)};
     CHECK(Config(make_table({{"child", make_table({{"kind", "sum"}})}}), parent)
-              .get_table("child")
-              .get_single<int>("value") == 2);
+              .get<Config>("child")
+              .get<int>("value") == 2);
 }
 
 TEST_CASE("add_case rejects invalid registrations without changing the schema")
@@ -711,15 +713,17 @@ TEST_CASE("Value helpers construct tables and nested scalar arrays")
 {
     const auto table = make_table_value({{"kind", "constant"}});
     REQUIRE(table.holds<TableValue>());
-    CHECK(get_single<std::string>(table.get<TableValue>().at("kind"), "kind") == "constant");
+    CHECK(read_value<std::string>(table.get<TableValue>().at("kind"), "kind") == "constant");
 
     const auto matrix = make_array(std::vector<std::vector<int>>{{0, 1, 2}, {3, 4, 5}});
-    CHECK(get_nested_array<int>(matrix, "exponents") ==
+    CHECK(read_value<std::vector<std::vector<int>>>(matrix, "exponents") ==
           std::vector<std::vector<int>>{{0, 1, 2}, {3, 4, 5}});
-    const auto tensor = get_tensor<int, 2>(matrix, "exponents");
+    const auto tensor = read_value<Tensor<int, 2>>(matrix, "exponents");
     CHECK(tensor.shape() == std::array<std::size_t, 2>{2, 3});
     CHECK(tensor(1, 2) == 5);
-    CHECK_THROWS_AS(get_nested_array<int>(make_array(std::vector<int>{0, 1}), "exponents"), Error);
+    CHECK_THROWS_AS(
+        read_value<std::vector<std::vector<int>>>(make_array(std::vector<int>{0, 1}), "exponents"),
+        Error);
 }
 
 TEST_CASE("Config provides rectangular tensor access")
@@ -730,7 +734,7 @@ TEST_CASE("Config provides rectangular tensor access")
                                  {{1, 2}, {3, 4}}, {{5, 6}, {7, 8}}, {{9, 10}, {11, 12}}}}});
     const Config config(raw, schema);
 
-    const auto grid = config.get_tensor<int, 3>("grid");
+    const auto grid = config.get<Tensor<int, 3>>("grid");
     CHECK(grid.shape() == std::array<std::size_t, 3>{3, 2, 2});
     CHECK(grid(0, 0, 0) == 1);
     CHECK(grid(1, 0, 1) == 6);
@@ -738,7 +742,7 @@ TEST_CASE("Config provides rectangular tensor access")
     CHECK(grid.data() == std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
     CHECK_THROWS_AS(grid(3, 0, 0), Error);
     CHECK_THROWS_AS(grid(-1, 0, 0), Error);
-    CHECK_THROWS_AS((config.get_tensor<int, 2>("grid")), Error);
+    CHECK_THROWS_AS((config.get<Tensor<int, 2>>("grid")), Error);
 
     const auto jagged_raw =
         make_table({{"grid", std::vector<std::vector<std::vector<int>>>{{{1, 2}}, {{3}}}}});
@@ -757,27 +761,28 @@ TEST_CASE("Tensor serialization follows logical shape and element strides")
     const std::array<std::size_t, 2> shape{2, 3};
     const int contiguous[]{1, 2, 3, 4, 5, 6};
     const auto value = make_tensor(std::span{contiguous}, shape);
-    CHECK(get_nested_array<int>(value, "matrix") ==
+    CHECK(read_value<std::vector<std::vector<int>>>(value, "matrix") ==
           std::vector<std::vector<int>>{{1, 2, 3}, {4, 5, 6}});
 
     int padded[]{0, 1, 2, 3, -1, 4, 5, 6, -1};
     const auto strided =
         make_tensor(std::span{padded}.subspan(1), shape, std::array<std::size_t, 2>{4, 1});
     padded[1] = 99;
-    CHECK(get_nested_array<int>(strided, "matrix") ==
+    CHECK(read_value<std::vector<std::vector<int>>>(strided, "matrix") ==
           std::vector<std::vector<int>>{{1, 2, 3}, {4, 5, 6}});
-    CHECK(get_nested_array<int>(make_tensor(std::span{contiguous}, std::array<std::size_t, 2>{3, 2},
-                                            std::array<std::size_t, 2>{1, 3}),
-                                "transpose") ==
-          std::vector<std::vector<int>>{{1, 4}, {2, 5}, {3, 6}});
-    CHECK(get_nested_array<int>(
+    CHECK(read_value<std::vector<std::vector<int>>>(
+              make_tensor(std::span{contiguous}, std::array<std::size_t, 2>{3, 2},
+                          std::array<std::size_t, 2>{1, 3}),
+              "transpose") == std::vector<std::vector<int>>{{1, 4}, {2, 5}, {3, 6}});
+    CHECK(read_value<std::vector<std::vector<int>>>(
               make_tensor(std::span{contiguous}, shape, std::array<std::size_t, 2>{0, 1}),
               "broadcast") == std::vector<std::vector<int>>{{1, 2, 3}, {1, 2, 3}});
     const auto cube = make_tensor(std::span{contiguous}, std::array<std::size_t, 3>{1, 2, 3});
-    CHECK(get_tensor<int, 3>(cube, "cube").data() == std::vector<int>{1, 2, 3, 4, 5, 6});
-    CHECK(get_array<int>(make_tensor(std::span{contiguous}, std::array<std::size_t, 1>{3},
-                                     std::array<std::size_t, 1>{2}),
-                         "stride") == std::vector<int>{1, 3, 5});
+    CHECK(read_value<Tensor<int, 3>>(cube, "cube").data() == std::vector<int>{1, 2, 3, 4, 5, 6});
+    CHECK(read_value<std::vector<int>>(
+              make_tensor(std::span{contiguous}, std::array<std::size_t, 1>{3},
+                          std::array<std::size_t, 1>{2}),
+              "stride") == std::vector<int>{1, 3, 5});
 }
 
 TEST_CASE("Tensor serialization checks buffer bounds and arithmetic")
@@ -796,7 +801,8 @@ TEST_CASE("Tensor serialization checks buffer bounds and arithmetic")
                     Error);
     const auto empty = make_tensor(std::span<const int>{}, std::array<std::size_t, 2>{2, 0},
                                    std::array<std::size_t, 2>{maximum, maximum});
-    CHECK(get_nested_array<int>(empty, "empty") == std::vector<std::vector<int>>{{}, {}});
+    CHECK(read_value<std::vector<std::vector<int>>>(empty, "empty") ==
+          std::vector<std::vector<int>>{{}, {}});
     CHECK(make_tensor(std::span<const int>{}, std::array<std::size_t, 2>{0, 3})
               .get<ArrayValue>()
               .empty());
@@ -818,8 +824,9 @@ TEST_CASE("Tensor callbacks visit logical indices once in row-major order")
     for (std::size_t i = 0; i < visited.size(); ++i)
         CHECK(visited[i] == std::array<std::size_t, 3>{i / 6, (i / 3) % 2, i % 3});
     const int contiguous[]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
-    const auto expected = get_tensor<int, 3>(make_tensor(std::span{contiguous}, shape), "expected");
-    const auto actual = get_tensor<int, 3>(value, "actual");
+    const auto expected =
+        read_value<Tensor<int, 3>>(make_tensor(std::span{contiguous}, shape), "expected");
+    const auto actual = read_value<Tensor<int, 3>>(value, "actual");
     CHECK(actual.shape() == expected.shape());
     CHECK(actual.data() == expected.data());
 }
@@ -832,8 +839,8 @@ TEST_CASE("Tensor callbacks preserve empty dimensions without reading scalars")
     {
         const auto actual = make_tensor(shape, getter);
         const auto expected = make_tensor(std::span<const int>{}, shape);
-        CHECK(get_nested_array<int>(actual, "actual") ==
-              get_nested_array<int>(expected, "expected"));
+        CHECK(read_value<std::vector<std::vector<int>>>(actual, "actual") ==
+              read_value<std::vector<std::vector<int>>>(expected, "expected"));
     }
     const auto middle = make_tensor(std::array<std::size_t, 3>{2, 0, 3}, getter);
     REQUIRE(middle.get<ArrayValue>().size() == 2);
@@ -851,11 +858,13 @@ TEST_CASE("Tensor callbacks support move-only state and ordinary scalar conversi
     auto getter = [calls = std::make_unique<int>(0)](const auto&) mutable
     { return static_cast<float>(++*calls) / 2; };
     const std::array<std::size_t, 1> shape{2};
-    CHECK(get_array<double>(make_tensor(shape, getter), "values") == std::vector<double>{0.5, 1.0});
-    CHECK(get_array<double>(make_tensor(shape, std::move(getter)), "values") ==
+    CHECK(read_value<std::vector<double>>(make_tensor(shape, getter), "values") ==
+          std::vector<double>{0.5, 1.0});
+    CHECK(read_value<std::vector<double>>(make_tensor(shape, std::move(getter)), "values") ==
           std::vector<double>{1.5, 2.0});
-    CHECK(get_array<std::string>(make_tensor(shape, [](const auto&) { return "text"; }),
-                                 "strings") == std::vector<std::string>{"text", "text"});
+    CHECK(read_value<std::vector<std::string>>(
+              make_tensor(shape, [](const auto&) { return "text"; }), "strings") ==
+          std::vector<std::string>{"text", "text"});
     CHECK_THROWS_AS(
         make_tensor(shape, [](const auto&) { return std::numeric_limits<std::uint64_t>::max(); }),
         Error);
@@ -864,15 +873,16 @@ TEST_CASE("Tensor callbacks support move-only state and ordinary scalar conversi
 TEST_CASE("Owning tensors serialize through ordinary value conversion")
 {
     const Tensor<int, 2> tensor({2, 2}, {1, 2, 3, 4});
-    const auto restored = get_tensor<int, 2>(to_value(tensor), "tensor");
+    const auto restored = read_value<Tensor<int, 2>>(to_value(tensor), "tensor");
     CHECK(restored.shape() == tensor.shape());
     CHECK(restored.data() == tensor.data());
     const auto table = make_table({{"tensor", tensor}, {"batch", std::vector{tensor}}});
-    CHECK(get_tensor<int, 2>(table.at("tensor"), "tensor").data() == tensor.data());
-    CHECK(get_tensor<int, 3>(table.at("batch"), "batch").shape() ==
+    CHECK(read_value<Tensor<int, 2>>(table.at("tensor"), "tensor").data() == tensor.data());
+    CHECK(read_value<Tensor<int, 3>>(table.at("batch"), "batch").shape() ==
           std::array<std::size_t, 3>{1, 2, 2});
     const Tensor<bool, 1> flags({2}, {true, false});
-    CHECK(get_array<bool>(to_value(flags), "flags") == std::vector<bool>{true, false});
+    CHECK(read_value<std::vector<bool>>(to_value(flags), "flags") ==
+          std::vector<bool>{true, false});
     CHECK_THROWS_AS(to_value(Tensor<int, 2>({2, 2}, {1, 2, 3})), Error);
     CHECK_THROWS_AS(to_value(Tensor<int, 1>({1}, {1, 2})), Error);
 }
@@ -888,21 +898,24 @@ TEST_CASE("Array callbacks serialize each index in order")
                                       return source[index];
                                   });
     CHECK(visited == std::vector<std::size_t>{0, 1, 2});
-    CHECK(get_array<int>(value, "array") == get_array<int>(make_array(source), "source"));
+    CHECK(read_value<std::vector<int>>(value, "array") ==
+          read_value<std::vector<int>>(make_array(source), "source"));
     const auto nested =
         make_array(2, [](std::size_t index) { return std::vector<std::size_t>{index, index + 1}; });
-    CHECK(get_nested_array<int>(nested, "nested") == std::vector<std::vector<int>>{{0, 1}, {1, 2}});
+    CHECK(read_value<std::vector<std::vector<int>>>(nested, "nested") ==
+          std::vector<std::vector<int>>{{0, 1}, {1, 2}});
     const auto tables =
         make_array(2, [](std::size_t index) { return make_table({{"index", index}}); });
-    CHECK(get_single<int>(tables.get<ArrayValue>()[1].get<TableValue>().at("index"), "index") == 1);
+    CHECK(read_value<int>(tables.get<ArrayValue>()[1].get<TableValue>().at("index"), "index") == 1);
 }
 
 TEST_CASE("Array callbacks support move-only state and skip empty arrays")
 {
     auto getter = [calls = std::make_unique<int>(0)](std::size_t) mutable { return ++*calls; };
     CHECK(make_array(0, getter).get<ArrayValue>().empty());
-    CHECK(get_array<int>(make_array(2, getter), "array") == std::vector<int>{1, 2});
-    CHECK(get_array<int>(make_array(2, std::move(getter)), "array") == std::vector<int>{3, 4});
+    CHECK(read_value<std::vector<int>>(make_array(2, getter), "array") == std::vector<int>{1, 2});
+    CHECK(read_value<std::vector<int>>(make_array(2, std::move(getter)), "array") ==
+          std::vector<int>{3, 4});
     CHECK_THROWS_AS(
         make_array(1, [](std::size_t) { return std::numeric_limits<std::uint64_t>::max(); }),
         Error);
@@ -920,19 +933,19 @@ TEST_CASE("Value helpers copy spans with fixed and dynamic extents")
     const auto readonly = to_value(std::span<const int, 4>{source});
     source[1] = 9;
 
-    CHECK(get_array<int>(fixed, "fixed") == std::vector<int>{1, 2, 3, 4});
-    CHECK(get_array<int>(slice, "slice") == std::vector<int>{2, 3});
-    CHECK(get_array<int>(pointers, "pointers") == std::vector<int>{2, 3});
-    CHECK(get_array<int>(readonly, "readonly") == std::vector<int>{1, 2, 3, 4});
+    CHECK(read_value<std::vector<int>>(fixed, "fixed") == std::vector<int>{1, 2, 3, 4});
+    CHECK(read_value<std::vector<int>>(slice, "slice") == std::vector<int>{2, 3});
+    CHECK(read_value<std::vector<int>>(pointers, "pointers") == std::vector<int>{2, 3});
+    CHECK(read_value<std::vector<int>>(readonly, "readonly") == std::vector<int>{1, 2, 3, 4});
     CHECK(make_array(std::span<const int>{}).get<ArrayValue>().empty());
     CHECK(make_array(std::span<int, 0>{}).get<ArrayValue>().empty());
 
     const std::vector<std::span<const int>> rows{std::span{source}.first(2),
                                                  std::span{source}.last(2)};
-    CHECK(get_nested_array<int>(to_value(rows), "rows") ==
+    CHECK(read_value<std::vector<std::vector<int>>>(to_value(rows), "rows") ==
           std::vector<std::vector<int>>{{1, 9}, {3, 4}});
     const std::array<std::vector<int>, 2> nested{{{1, 2}, {3, 4}}};
-    CHECK(get_nested_array<int>(make_array(std::span{nested}), "nested") ==
+    CHECK(read_value<std::vector<std::vector<int>>>(make_array(std::span{nested}), "nested") ==
           std::vector<std::vector<int>>{{1, 2}, {3, 4}});
 }
 
@@ -957,23 +970,23 @@ TEST_CASE("Value helpers serialize objects and configs inside arrays and maps")
                     Field::Table("fixed", Entry::schema()).array(),
                     Field::Map("ordered", Entry::schema()), Field::Map("named", Entry::schema())});
 
-    CHECK(config.get_single<Entry>("entry").value == 1);
-    CHECK(config.get_table("child").get_single<int>("count") == 5);
-    const auto restored_entries = config.get_array<Entry>("entries");
+    CHECK(config.get<Entry>("entry").value == 1);
+    CHECK(config.get<Config>("child").get<int>("count") == 5);
+    const auto restored_entries = config.get<std::vector<Entry>>("entries");
     REQUIRE(restored_entries.size() == 2);
     CHECK(restored_entries[0].value == 2);
     CHECK(restored_entries[1].value == 3);
-    const auto restored_fixed = config.get_array<Entry>("fixed");
+    const auto restored_fixed = config.get<std::vector<Entry>>("fixed");
     REQUIRE(restored_fixed.size() == 2);
     CHECK(restored_fixed[0].value == 4);
     CHECK(restored_fixed[1].value == 5);
-    CHECK(config.get_map<Entry>("ordered").at("first").value == 6);
-    CHECK(config.get_map<Entry>("named").at("second").value == 7);
+    CHECK(config.get<std::unordered_map<std::string, Entry>>("ordered").at("first").value == 6);
+    CHECK(config.get<std::unordered_map<std::string, Entry>>("named").at("second").value == 7);
 
     auto exported = to_value(config);
     exported.get<TableValue>().at("child").get<TableValue>().at("count") = to_value(9);
-    CHECK(config.get_table("child").get_single<int>("count") == 5);
-    CHECK(child.get_single<int>("count") == 5);
+    CHECK(config.get<Config>("child").get<int>("count") == 5);
+    CHECK(child.get<int>("count") == 5);
 }
 
 TEST_CASE("Value helpers convert mixed nested containers and preserve empty shapes")
@@ -982,22 +995,24 @@ TEST_CASE("Value helpers convert mixed nested containers and preserve empty shap
     const auto grouped = make_array(groups);
     const auto& pair = grouped.get<ArrayValue>().at(0).get<TableValue>().at("pair");
     REQUIRE(pair.get<ArrayValue>().size() == 2);
-    CHECK(get_single<int>(pair.get<ArrayValue>()[0].get<TableValue>().at("value"), "value") == 1);
-    CHECK(get_single<int>(pair.get<ArrayValue>()[1].get<TableValue>().at("value"), "value") == 2);
+    CHECK(read_value<int>(pair.get<ArrayValue>()[0].get<TableValue>().at("value"), "value") == 1);
+    CHECK(read_value<int>(pair.get<ArrayValue>()[1].get<TableValue>().at("value"), "value") == 2);
 
     const std::array<std::unordered_map<std::string, std::vector<int>>, 2> rows{
         std::unordered_map<std::string, std::vector<int>>{{"values", {3, 4}}},
         std::unordered_map<std::string, std::vector<int>>{{"values", {}}}};
     const auto row_values = make_array(rows);
-    CHECK(get_array<int>(row_values.get<ArrayValue>()[0].get<TableValue>().at("values"),
-                         "values") == std::vector<int>{3, 4});
+    CHECK(read_value<std::vector<int>>(
+              row_values.get<ArrayValue>()[0].get<TableValue>().at("values"), "values") ==
+          std::vector<int>{3, 4});
     CHECK(row_values.get<ArrayValue>()[1].get<TableValue>().at("values").get<ArrayValue>().empty());
 
     const auto matrix = to_value(std::vector<std::array<int, 2>>{{1, 2}, {3, 4}});
-    CHECK(get_nested_array<int>(matrix, "matrix") == std::vector<std::vector<int>>{{1, 2}, {3, 4}});
+    CHECK(read_value<std::vector<std::vector<int>>>(matrix, "matrix") ==
+          std::vector<std::vector<int>>{{1, 2}, {3, 4}});
 
     const auto configs = to_value(std::vector<Config>{Entry{5}.to_config()});
-    CHECK(get_single<int>(configs.get<ArrayValue>()[0].get<TableValue>().at("value"), "value") ==
+    CHECK(read_value<int>(configs.get<ArrayValue>()[0].get<TableValue>().at("value"), "value") ==
           5);
     CHECK(to_value(std::map<std::string, Entry>{}).get<TableValue>().empty());
     CHECK(to_value(std::unordered_map<std::string, Entry>{}).get<TableValue>().empty());
@@ -1049,7 +1064,7 @@ TEST_CASE("Floating-point access checks narrowing without rejecting valid bounda
     for (double value : {0.0, 1.25, -1.25, limit, -limit})
     {
         const Config p({{"value", scalar(value)}}, schema);
-        CHECK(p.get_single<float>("value") == static_cast<float>(value));
+        CHECK(p.get<float>("value") == static_cast<float>(value));
     }
 
     for (double value : {std::nextafter(limit, std::numeric_limits<double>::infinity()),
@@ -1058,9 +1073,9 @@ TEST_CASE("Floating-point access checks narrowing without rejecting valid bounda
     {
         CAPTURE(value);
         const Config p({{"value", scalar(value)}}, schema);
-        CHECK_THROWS_AS(p.get_single<float>("value"), std::runtime_error);
-        CHECK(p.get_single<double>("value") == value);
-        CHECK(p.get_single<long double>("value") == static_cast<long double>(value));
+        CHECK_THROWS_AS(p.get<float>("value"), std::runtime_error);
+        CHECK(p.get<double>("value") == value);
+        CHECK(p.get<long double>("value") == static_cast<long double>(value));
     }
 }
 
@@ -1072,8 +1087,8 @@ TEST_CASE("Floating-point array and map access also check narrowing")
                     {"weights", TableValue{{"large", scalar(-1e100)}}}},
                    schema);
 
-    CHECK_THROWS_AS(p.get_array<float>("values"), std::runtime_error);
-    CHECK_THROWS_AS(p.get_map<float>("weights"), std::runtime_error);
-    CHECK(p.get_array<double>("values").at(1) == 1e100);
-    CHECK(p.get_map<double>("weights").at("large") == -1e100);
+    CHECK_THROWS_AS(p.get<std::vector<float>>("values"), std::runtime_error);
+    CHECK_THROWS_AS((p.get<std::unordered_map<std::string, float>>("weights")), std::runtime_error);
+    CHECK(p.get<std::vector<double>>("values").at(1) == 1e100);
+    CHECK(p.get<std::unordered_map<std::string, double>>("weights").at("large") == -1e100);
 }

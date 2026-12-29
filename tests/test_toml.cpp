@@ -1,3 +1,5 @@
+#include "value_test_helpers.hpp"
+
 #include <doctest/doctest.h>
 
 #include <cstdint>
@@ -24,7 +26,7 @@ struct Item
 
     static Item from_config(const Config& p)
     {
-        return {p.get_single<int>("value")};
+        return {p.get<int>("value")};
     }
 };
 
@@ -46,17 +48,17 @@ TEST_CASE("TOML files load and validate through the public header")
     const auto raw = schema_toml::from_file(filename);
     const Config p(raw, example_schema(), filename);
 
-    CHECK(p.get_single<double>("temperature") == doctest::Approx(300.0));
-    CHECK(p.get_single<bool>("enabled"));
-    CHECK(p.get_array<int>("indices") == std::vector<int>{1, 2, 3});
-    CHECK(p.get_table("child").get_single<int>("count") == 2);
-    CHECK(p.get_table("child").get_single<std::string>("label") == "default");
-    CHECK(p.get_array<Item>("entries").at(0).value == 4);
-    CHECK(p.get_map<Item>("named").at("first").value == 5);
+    CHECK(p.get<double>("temperature") == doctest::Approx(300.0));
+    CHECK(p.get<bool>("enabled"));
+    CHECK(p.get<std::vector<int>>("indices") == std::vector<int>{1, 2, 3});
+    CHECK(p.get<Config>("child").get<int>("count") == 2);
+    CHECK(p.get<Config>("child").get<std::string>("label") == "default");
+    CHECK(p.get<std::vector<Item>>("entries").at(0).value == 4);
+    CHECK(p.get<std::unordered_map<std::string, Item>>("named").at("first").value == 5);
 
     // Both translation units include the full library and exercise the file loader.
     const Config other(load_from_other_translation_unit(filename), example_schema());
-    CHECK(other.get_single<double>("temperature") == doctest::Approx(300.0));
+    CHECK(other.get<double>("temperature") == doctest::Approx(300.0));
 }
 
 TEST_CASE("TOML conversion preserves strict scalar types and nested arrays")
@@ -71,14 +73,14 @@ matrix = [[1, 2], [3, 4]]
                         Field::Int("matrix").array().array()};
     const Config p(raw, schema);
 
-    CHECK(p.get_single<int>("integer") == 42);
-    CHECK(p.get_single<double>("float") == doctest::Approx(42.0));
-    CHECK(p.get_single<std::string>("text") == "hello");
-    const auto matrix = p.get_tensor<int, 2>("matrix");
+    CHECK(p.get<int>("integer") == 42);
+    CHECK(p.get<double>("float") == doctest::Approx(42.0));
+    CHECK(p.get<std::string>("text") == "hello");
+    const auto matrix = p.get<Tensor<int, 2>>("matrix");
     CHECK(matrix.shape() == std::array<std::size_t, 2>{2, 2});
     CHECK(matrix(1, 0) == 3);
     CHECK(matrix(1, 1) == 4);
-    CHECK_THROWS_AS(p.get_single<double>("integer"), Error);
+    CHECK_THROWS_AS(p.get<double>("integer"), Error);
 }
 
 TEST_CASE("TOML loading reports parse and unsupported-type errors")
@@ -95,7 +97,7 @@ TEST_CASE("TOML integers preserve supported boundaries and reject overflow")
     {
         const auto raw =
             schema_toml::to_raw_parameters(::toml::parse("value = " + std::to_string(value)));
-        CHECK(get_single<int>(raw.at("value"), "value") == value);
+        CHECK(read_value<int>(raw.at("value"), "value") == value);
     }
 
     for (const std::int64_t value :
@@ -108,10 +110,11 @@ TEST_CASE("TOML integers preserve supported boundaries and reject overflow")
             "value = " + text + "\nvalues = [1, " + text + "]\n[child]\nvalue = " + text));
         const Config config(raw, {Field::Int("value"), Field::Int("values").array(),
                                   Field::Table("child", {Field::Int("value")})});
-        CHECK(config.get_single<std::int64_t>("value") == value);
-        CHECK(config.get_array<std::int64_t>("values") == std::vector<std::int64_t>{1, value});
-        CHECK(config.get_table("child").get_single<std::int64_t>("value") == value);
-        CHECK_THROWS_AS(config.get_single<std::int32_t>("value"), Error);
+        CHECK(config.get<std::int64_t>("value") == value);
+        CHECK(config.get<std::vector<std::int64_t>>("values") ==
+              std::vector<std::int64_t>{1, value});
+        CHECK(config.get<Config>("child").get<std::int64_t>("value") == value);
+        CHECK_THROWS_AS(config.get<std::int32_t>("value"), Error);
     }
 
     CHECK_THROWS_AS((void)::toml::parse("value = 9223372036854775808"), ::toml::parse_error);

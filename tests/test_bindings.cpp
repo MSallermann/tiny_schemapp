@@ -2,6 +2,8 @@
 
 #include <tiny_schema++/schema.hpp>
 
+#include "value_test_helpers.hpp"
+
 using namespace tiny_schema;
 
 namespace
@@ -41,8 +43,8 @@ auto three_atom_binding()
         .construct(
             [](const Config& config)
             {
-                return ThreeAtomFrame{config.get_single<int>("i"), config.get_single<int>("j"),
-                                      config.get_single<int>("k")};
+                return ThreeAtomFrame{config.get<int>("i"), config.get<int>("j"),
+                                      config.get<int>("k")};
             });
 }
 
@@ -50,11 +52,10 @@ auto frame_binding()
 {
     return tagged<MoleculeFrame>("kind")
         .add_case("three_atom", three_atom_binding())
-        .add_case("water_frame",
-                  bind<WaterFrame>()
-                      .field(Field::Int("oxygen").min(0), &WaterFrame::oxygen)
-                      .construct([](const Config& config)
-                                 { return WaterFrame{config.get_single<int>("oxygen")}; }));
+        .add_case("water_frame", bind<WaterFrame>()
+                                     .field(Field::Int("oxygen").min(0), &WaterFrame::oxygen)
+                                     .construct([](const Config& config)
+                                                { return WaterFrame{config.get<int>("oxygen")}; }));
 }
 
 class Distance
@@ -71,7 +72,7 @@ class Distance
     }
     static Distance from_config(const Config& config)
     {
-        return Distance{config.get_single<double>("value")};
+        return Distance{config.get<double>("value")};
     }
     Config to_config() const
     {
@@ -106,9 +107,8 @@ auto position_binding()
     return bind<Position>()
         .field(Field::Float("x").min(0.0), &Position::x)
         .field(Field::Float("y").min(0.0), &Position::y)
-        .construct(
-            [](const Config& config)
-            { return Position{config.get_single<double>("x"), config.get_single<double>("y")}; });
+        .construct([](const Config& config)
+                   { return Position{config.get<double>("x"), config.get<double>("y")}; });
 }
 }  // namespace
 
@@ -129,9 +129,9 @@ TEST_CASE("record binding round trips a non-default-constructible value")
 {
     const auto binding = three_atom_binding();
     const auto config = binding.to_config(ThreeAtomFrame{1, 2, 3});
-    CHECK(config.get_single<int>("i") == 1);
-    CHECK(config.get_single<int>("j") == 2);
-    CHECK(config.get_single<int>("k") == 3);
+    CHECK(config.get<int>("i") == 1);
+    CHECK(config.get<int>("j") == 2);
+    CHECK(config.get<int>("k") == 3);
     const auto restored = binding.from_config(config);
     CHECK(restored.atoms == std::array<int, 3>{1, 2, 3});
     CHECK_THROWS_AS(binding.to_config(ThreeAtomFrame{-1, 2, 3}), Error);
@@ -210,8 +210,8 @@ TEST_CASE("explicit field setters load properties through member functions or la
     CHECK(value.count() == 7);
     CHECK(value.label == "example");
     const auto saved = binding.to_config(value);
-    CHECK(saved.get_single<int>("count") == 7);
-    CHECK(saved.get_single<std::string>("label") == "example");
+    CHECK(saved.get<int>("count") == 7);
+    CHECK(saved.get<std::string>("label") == "example");
 
     const Config invalid(make_table({{"count", 0}, {"label", "example"}}),
                          Schema{Field::Int("count"), Field::String("label")});
@@ -237,7 +237,7 @@ TEST_CASE("bindings convert domain members and properties with existing conversi
     const auto restored = binding.from_config(saved);
     CHECK(restored.distance.value() == 2.5);
     CHECK(restored.uncertainty.value() == 0.1);
-    CHECK(saved.get_table("distance").get_single<double>("value") == 2.5);
+    CHECK(saved.get<Config>("distance").get<double>("value") == 2.5);
 
     const Config invalid(
         make_table({{"distance", make_table({{"value", -1.0}})}, {"uncertainty", Distance{0.1}}}),
@@ -252,7 +252,7 @@ TEST_CASE("bindings convert domain members and properties with existing conversi
         [](const Measurement& value) { return value.distance.value(); },
         [](Measurement& value, double distance) { value.distance = Distance{distance}; });
     const auto scalar_config = scalar.to_config(Measurement{Distance{3.5}, Distance{0.0}});
-    CHECK(scalar_config.get_single<double>("distance") == 3.5);
+    CHECK(scalar_config.get<double>("distance") == 3.5);
     CHECK(scalar.from_config(scalar_config).distance.value() == 3.5);
 }
 
@@ -291,8 +291,8 @@ TEST_CASE("explicit child bindings convert domain members and properties without
     particle.origin = Position{1.0, 2.0};
     particle.set_position(Position{3.0, 4.0});
     const auto saved = copy.to_config(particle);
-    CHECK(saved.get_table("origin").get_single<double>("x") == 1.0);
-    CHECK(saved.get_table("position").get_single<double>("y") == 4.0);
+    CHECK(saved.get<Config>("origin").get<double>("x") == 1.0);
+    CHECK(saved.get<Config>("position").get<double>("y") == 4.0);
     const auto restored = binding.from_config(saved);
     CHECK(restored.origin.x() == 1.0);
     CHECK(restored.origin.y() == 2.0);
@@ -300,12 +300,109 @@ TEST_CASE("explicit child bindings convert domain members and properties without
     CHECK(restored.position().y() == 4.0);
 
     const Config invalid(make_table({{"origin", make_table({{"x", -1.0}, {"y", 2.0}})},
-                                     {"position", saved.get_table("position")}}),
+                                     {"position", saved.get<Config>("position")}}),
                          Schema{Field::Table("origin", {Field::Float("x"), Field::Float("y")}),
                                 Field::Table("position", position_binding().schema())});
     CHECK_THROWS_AS(binding.from_config(invalid), Error);
     particle.set_position(Position{-1.0, 4.0});
     CHECK_THROWS_AS(binding.to_config(particle), Error);
+}
+
+TEST_CASE("record binding validators check normalized values before construction and on saving")
+{
+    struct Interval
+    {
+        int begin = 0;
+        int end = 0;
+    };
+    int checks = 0;
+    const auto binding = bind<Interval>()
+                             .add_validator(
+                                 [&](const Config& config)
+                                 {
+                                     ++checks;
+                                     if (config.get<int>("begin") >= config.get<int>("end"))
+                                         throw Error("begin must precede end");
+                                 })
+                             .field(Field::Int("begin"), &Interval::begin)
+                             .field(Field::Int("end").default_value(5), &Interval::end)
+                             .add_validator(
+                                 [](const Config& config)
+                                 {
+                                     if (config.get<int>("end") > 10)
+                                         throw Error("end exceeds limit");
+                                 });
+    REQUIRE(binding.schema().validators.size() == 2);
+    const Config input(make_table({{"begin", 2}}), Schema{Field::Int("begin")});
+    const auto loaded = binding.from_config(input);
+    CHECK(loaded.end == 5);
+    CHECK(checks == 1);
+    CHECK(binding.to_config(loaded).get<int>("end") == 5);
+    CHECK(checks == 2);
+    CHECK_THROWS_AS(binding.to_config(Interval{5, 5}), Error);
+    CHECK_THROWS_AS(binding.to_config(Interval{2, 11}), Error);
+    CHECK_THROWS_AS(Config(make_table({{"begin", 6}}), binding.schema()), Error);
+
+    int constructions = 0;
+    auto custom = binding;
+    custom.construct(
+        [&](const Config& config)
+        {
+            ++constructions;
+            return Interval{config.get<int>("begin"), config.get<int>("end")};
+        });
+    const Config invalid(make_table({{"begin", 6}}), Schema{Field::Int("begin")});
+    try
+    {
+        custom.from_config(invalid);
+        FAIL("Expected validator failure");
+    }
+    catch (const Error& error)
+    {
+        CHECK(format_error(error).find("begin must precede end") != std::string::npos);
+    }
+    CHECK(constructions == 0);
+    CHECK(custom.from_config(input).end == 5);
+    CHECK(constructions == 1);
+    CHECK_THROWS_AS(custom.add_validator({}), Error);
+    CHECK(custom.schema().validators.size() == 2);
+}
+
+TEST_CASE("tagged binding validators see normalized cases and run on both conversion directions")
+{
+    bool payload_checked = false;
+    auto water =
+        bind<WaterFrame>()
+            .field(Field::Int("oxygen").default_value(4), &WaterFrame::oxygen)
+            .add_validator([&](const Config&) { payload_checked = true; })
+            .construct([](const Config& config) { return WaterFrame{config.get<int>("oxygen")}; });
+    auto binding = tagged<MoleculeFrame>("kind")
+                       .add_validator(
+                           [&](const Config& config)
+                           {
+                               if (config.get<std::string>("kind") == "water_frame")
+                               {
+                                   CHECK(payload_checked);
+                                   if (config.get<int>("oxygen") > 5)
+                                       throw Error("oxygen exceeds limit");
+                               }
+                           })
+                       .add_case("water_frame", water)
+                       .add_case("three_atom", three_atom_binding());
+    REQUIRE(binding.schema().validators.size() == 1);
+    const Config input(make_table({{"kind", "water_frame"}}), Schema{Field::String("kind")});
+    const auto loaded = binding.from_config(input);
+    CHECK(dynamic_cast<const WaterFrame&>(*loaded).oxygen == 4);
+    CHECK(binding.to_config(*loaded).get<int>("oxygen") == 4);
+    CHECK(binding.from_config(binding.to_config(ThreeAtomFrame{1, 2, 3}))->kind() == "three_atom");
+    const Config invalid(make_table({{"kind", "water_frame"}, {"oxygen", 6}}),
+                         Schema{Field::String("kind"), Field::Int("oxygen")});
+    const auto copy = binding;
+    CHECK_THROWS_AS(copy.from_config(invalid), Error);
+    CHECK_THROWS_AS(copy.to_config(WaterFrame{6}), Error);
+    CHECK_THROWS_AS(Config(invalid.values(), copy.schema()), Error);
+    CHECK_THROWS_AS(binding.add_validator({}), Error);
+    CHECK(binding.schema().validators.size() == 1);
 }
 
 TEST_CASE("tagged binding dispatches and serializes multiple payload cases")
@@ -320,17 +417,38 @@ TEST_CASE("tagged binding dispatches and serializes multiple payload cases")
     REQUIRE(dynamic_cast<const ThreeAtomFrame*>(three.get()) != nullptr);
     CHECK(static_cast<const ThreeAtomFrame&>(*three).atoms == std::array<int, 3>{4, 5, 6});
     const auto three_config = binding.to_config(*three);
-    CHECK(three_config.get_single<std::string>("kind") == "three_atom");
-    CHECK(three_config.get_single<int>("k") == 6);
+    CHECK(three_config.get<std::string>("kind") == "three_atom");
+    CHECK(three_config.get<int>("k") == 6);
     const auto water =
         binding.from_config(Config(make_table({{"kind", "water_frame"}, {"oxygen", 7}}), schema));
     REQUIRE(dynamic_cast<const WaterFrame*>(water.get()) != nullptr);
     CHECK(static_cast<const WaterFrame&>(*water).oxygen == 7);
     const auto water_config = binding.to_config(*water);
-    CHECK(water_config.get_single<std::string>("kind") == "water_frame");
-    CHECK(water_config.get_single<int>("oxygen") == 7);
+    CHECK(water_config.get<std::string>("kind") == "water_frame");
+    CHECK(water_config.get<int>("oxygen") == 7);
     CHECK_FALSE(three_atom_binding().to_config(ThreeAtomFrame{1, 2, 3}).contains("kind"));
     CHECK_THROWS_AS(tagged<MoleculeFrame>("i").add_case("three_atom", three_atom_binding()), Error);
+}
+
+TEST_CASE("tagged bindings convert nested polymorphic fields through the shared interface")
+{
+    struct Scene
+    {
+        std::vector<std::unique_ptr<MoleculeFrame>> frames;
+    };
+    const auto frames = frame_binding();
+    const auto scene = bind<Scene>().field(Field::Table("frames", frames.schema()).array(),
+                                           &Scene::frames, frames);
+    Scene original;
+    original.frames.push_back(std::make_unique<ThreeAtomFrame>(1, 2, 3));
+    original.frames.push_back(std::make_unique<WaterFrame>(4));
+    const auto config = scene.to_config(original);
+    const auto restored = scene.from_config(config);
+    REQUIRE(restored.frames.size() == 2);
+    CHECK(dynamic_cast<const ThreeAtomFrame&>(*restored.frames[0]).atoms[2] == 3);
+    CHECK(dynamic_cast<const WaterFrame&>(*restored.frames[1]).oxygen == 4);
+    CHECK(config.get<decltype(Scene::frames)>("frames", frames)[1]->kind() == "water_frame");
+    CHECK_THROWS_AS(frames.write(std::unique_ptr<MoleculeFrame>{}), Error);
 }
 
 TEST_CASE("tagged binding rejects unknown tags")
@@ -460,10 +578,10 @@ TEST_CASE("bindings load maps and raw table fields including normalized defaults
     CHECK(restored.weights.at("first") == 0.5);
     CHECK(restored.groups.at("a") == std::vector<int>{1, 2});
     CHECK(restored.groups.at("empty").empty());
-    CHECK(tiny_schema::get_single<int>(restored.metadata.at("version"), "version") == 1);
-    CHECK(restored.settings.get_single<bool>("enabled"));
+    CHECK(read_value<int>(restored.metadata.at("version"), "version") == 1);
+    CHECK(restored.settings.get<bool>("enabled"));
     const auto saved = binding.to_config(restored);
-    CHECK(saved.get_table("metadata").get_single<std::string>("name") == "example");
+    CHECK(saved.get<Config>("metadata").get<std::string>("name") == "example");
     CHECK(binding.from_config(saved).weights == restored.weights);
     CHECK(binding.from_config(saved).groups == restored.groups);
     auto empty = restored;

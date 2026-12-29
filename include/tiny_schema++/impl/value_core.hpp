@@ -2,6 +2,10 @@
 // Copyright (c) 2026 Moritz Sallermann
 
 #pragma once
+
+/** @file
+ * @brief Format-independent value storage, schema type descriptors, and diagnostic errors.
+ */
 #include <array>
 #include <algorithm>
 #include <bit>
@@ -82,7 +86,7 @@ inline std::string format_error(const std::exception& error)
 //       Field::Float("temperature").min(0.0),
 //       Field::String("labels").array().default_empty()};
 //   Config params(raw_table, schema, "simulation");
-//   double temperature = params.get_single<double>("temperature");
+//   double temperature = params.get<double>("temperature");
 //
 // Nested tables, arrays of tables, and string-keyed maps are built from the same primitives.
 
@@ -521,10 +525,5 @@ inline std::string as_comma_separated_list(std::vector<std::string> values);
 inline std::vector<std::string> sorted_names(const std::unordered_set<std::string>& names);
 inline std::vector<std::string> sorted_names(
     const std::unordered_map<std::string, std::shared_ptr<Schema>>& values);
-
-// Describes one named entry in a table schema. Use Float/Int/Bool/String for primitive entries,
-// Table for a fixed set of nested keys, Map for arbitrary string keys with one shared value type,
-// and Array (or the fluent array()) for repeated values. Fluent modifiers add defaults and
-// constraints; parameters without defaults are required unless marked optional.
 
 }  // namespace tiny_schema

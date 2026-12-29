@@ -3,7 +3,9 @@
 
 #pragma once
 
-// The public schema contract and schema-definition validation.
+/** @file
+ * @brief Table and tagged schema declarations, validators, and schema consistency checks.
+ */
 #include "validation.hpp"
 
 namespace tiny_schema

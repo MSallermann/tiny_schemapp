@@ -3,6 +3,9 @@
 
 #pragma once
 
+/** @file
+ * @brief TOML parsing and writing for schema values and validated configurations.
+ */
 #include <fstream>
 #include <sstream>
 

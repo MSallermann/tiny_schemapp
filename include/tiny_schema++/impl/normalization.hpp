@@ -3,7 +3,9 @@
 
 #pragma once
 
-// Validated value normalization and default insertion.
+/** @file
+ * @brief Recursive schema validation and default insertion into an owned value tree.
+ */
 #include "conversion.hpp"
 
 namespace tiny_schema

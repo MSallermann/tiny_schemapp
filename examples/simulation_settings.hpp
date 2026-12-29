@@ -3,6 +3,9 @@
 
 #pragma once
 
+/** @file
+ * @brief Example simulation settings with nested schemas and configuration conversion.
+ */
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -28,7 +31,7 @@ struct MoveSettings
 
     static MoveSettings from_config(const Config& config)
     {
-        return {config.get_single<std::string>("kind"), config.get_single<double>("amplitude")};
+        return {config.get<std::string>("kind"), config.get<double>("amplitude")};
     }
 
     Config to_config() const
@@ -52,7 +55,7 @@ struct OutputSettings
 
     static OutputSettings from_config(const Config& config)
     {
-        return {config.get_single<std::string>("file"), config.get_single<std::int64_t>("every")};
+        return {config.get<std::string>("file"), config.get<std::int64_t>("every")};
     }
 
     Config to_config() const
@@ -91,9 +94,9 @@ struct SimulationSettings
         result.add_validator(
             [](const Config& config)
             {
-                const auto steps = config.get_single<std::int64_t>("steps");
-                const auto output = config.get_table("output");
-                const auto every = output.get_single<std::int64_t>("every");
+                const auto steps = config.get<std::int64_t>("steps");
+                const auto output = config.get<Config>("output");
+                const auto every = output.get<std::int64_t>("every");
                 if (every > steps)
                     throw Error("output.every must not exceed steps");
             });
@@ -102,16 +105,17 @@ struct SimulationSettings
 
     static SimulationSettings from_config(const Config& config)
     {
-        SimulationSettings result{config.get_single<std::int64_t>("steps"),
-                                  config.get_single<std::int64_t>("seed"),
-                                  config.get_single<double>("temperature"),
-                                  get_nested_array<double>(config.at("box"), "box"),
-                                  config.get_single<OutputSettings>("output"),
-                                  config.get_array<MoveSettings>("moves"),
-                                  config.get_map<MoveSettings>("presets"),
-                                  std::nullopt};
+        SimulationSettings result{
+            config.get<std::int64_t>("steps"),
+            config.get<std::int64_t>("seed"),
+            config.get<double>("temperature"),
+            config.get<std::vector<std::vector<double>>>("box"),
+            config.get<OutputSettings>("output"),
+            config.get<std::vector<MoveSettings>>("moves"),
+            config.get<std::unordered_map<std::string, MoveSettings>>("presets"),
+            std::nullopt};
         if (config.contains("initial_state_file"))
-            result.initial_state_file = config.get_single<std::string>("initial_state_file");
+            result.initial_state_file = config.get<std::string>("initial_state_file");
         return result;
     }
 
