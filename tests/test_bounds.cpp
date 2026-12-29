@@ -101,6 +101,5 @@ TEST_CASE("Exclusive bounds preserve numeric type checks and error messages")
                     std::runtime_error);
     CHECK_THROWS_WITH_AS(
         Config({{"value", scalar(0.0)}}, Schema{Field::Float("value").greater_than(0.0)}),
-        doctest::Contains("Validation error for 'value': must be greater than 0.000000"),
-        std::runtime_error);
+        "value: expected a value > 0, got 0.", std::runtime_error);
 }

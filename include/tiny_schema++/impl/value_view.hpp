@@ -51,8 +51,9 @@ class ValueView
      *
      * Defaults return owned values; custom converters must document any borrowing.
      * No schema is inferred or applied by the view itself.
-     * @throws Error Wraps converter exceptions with this path; format_error()
-     *               includes the original nested cause.
+     * @throws Error For conversion failure. Library diagnostics already carry the
+     *               failing path; user exceptions are wrapped once with this path.
+     *               format_error() includes the original nested cause.
      * @code
      * auto count = config["count"].as<int>();
      * auto child = config["child"].as<Child>(child_binding);
@@ -71,9 +72,14 @@ class ValueView
             else
                 return converter<T>{}.read(*this, conversion);
         }
+        catch (const detail::ValueError&)
+        {
+            throw;
+        }
         catch (...)
         {
-            std::throw_with_nested(Error("Error converting value '" + path_ + "'"));
+            std::throw_with_nested(
+                detail::ValueError(detail::value_location(path_) + ": conversion failed."));
         }
     }
 
@@ -272,7 +278,7 @@ class TableView
         const auto it = values_->find(std::string{key});
         auto path = detail::child_parameter_path(path_, key);
         if (it == values_->end())
-            throw Error("Missing table entry '" + path + "'");
+            throw detail::ValueError(path + ": missing table entry.");
         return ValueView(it->second, std::move(path));
     }
     /**
@@ -365,14 +371,14 @@ class TableView
 inline ArrayView ValueView::as_array() const
 {
     if (!value_->holds<ArrayValue>())
-        throw Error("Expected an array at '" + path_ + "'");
+        throw detail::ValueError(detail::type_mismatch(path_, "an array", *value_));
     return ArrayView(value_->get<ArrayValue>(), path_);
 }
 
 inline TableView ValueView::as_table() const
 {
     if (!value_->holds<TableValue>())
-        throw Error("Expected a table at '" + path_ + "'");
+        throw detail::ValueError(detail::type_mismatch(path_, "a table", *value_));
     return TableView(value_->get<TableValue>(), path_);
 }
 

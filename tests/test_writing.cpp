@@ -357,12 +357,12 @@ TEST_CASE("Typed TOML loading reports filename and preserves underlying failures
     SUBCASE("wrong scalar type")
     {
         input = "value = 1.0";
-        reason = "expected Int";
+        reason = "expected an integer";
     }
     SUBCASE("failed constraint")
     {
         input = "value = 0";
-        reason = "minimum";
+        reason = "expected a value >= 1, got 0";
     }
     SUBCASE("unknown field")
     {
@@ -413,7 +413,7 @@ TEST_CASE("Typed TOML loading preserves domain construction errors")
         }
         catch (const Error& conversion_error)
         {
-            CHECK(std::string{conversion_error.what()}.find(filename) != std::string::npos);
+            CHECK(std::string{conversion_error.what()} == "<root>: construction failed.");
             CHECK_THROWS_WITH_AS(std::rethrow_if_nested(conversion_error),
                                  "domain construction failed", std::runtime_error);
         }
@@ -533,6 +533,55 @@ TEST_CASE("Strided tensors round trip through TOML")
     CHECK(matrix.data() == std::vector<double>{1, 2, 3, 4, 5, 6});
     CHECK(schema_toml::to_string(make_table({{"matrix", matrix}})) ==
           schema_toml::to_string(config));
+}
+
+TEST_CASE("TOML tensor diagnostics retain filenames without repeating traversal context")
+{
+    struct Settings
+    {
+        std::vector<std::vector<double>> positions;
+    };
+    const auto binding = bind<Settings>().field(
+        Field::Float("positions").tensor({Extent::Dynamic, 3}), &Settings::positions);
+    TemporaryDirectory directory;
+    const auto filename = (directory.path / "tensor.toml").string();
+    std::vector<std::vector<double>> positions;
+    std::string expected;
+    SUBCASE("one invalid row")
+    {
+        positions = {{1, 2, 3}, {4, 5}};
+        expected =
+            "positions[1]: expected 3 elements, got 2.\n"
+            "    Expected shape: [*, 3] (* means any length).";
+    }
+    SUBCASE("multiple invalid rows")
+    {
+        positions = {{1}, {2, 3}};
+        expected =
+            "Configuration validation failed (2 errors):\n"
+            "    positions[0]: expected 3 elements, got 1.\n"
+            "      Expected shape: [*, 3] (* means any length).\n"
+            "    positions[1]: expected 3 elements, got 2.\n"
+            "      Expected shape: [*, 3] (* means any length).";
+    }
+    schema_toml::write_file(make_table({{"positions", positions}}), filename);
+
+    const auto check = [&](auto load)
+    {
+        try
+        {
+            load();
+            FAIL("Expected the short row to be rejected");
+        }
+        catch (const Error& error)
+        {
+            CHECK(std::string{error.what()}.find(filename) != std::string::npos);
+            CHECK(format_error(error) == "Error when loading configuration from " + filename +
+                                             "\n  caused by: " + expected);
+        }
+    };
+    check([&] { return schema_toml::load(filename, binding); });
+    check([&] { return schema_toml::load<Settings>(filename, binding.schema(), binding); });
 }
 
 TEST_CASE("Root tagged schemas round trip without a wrapper table")

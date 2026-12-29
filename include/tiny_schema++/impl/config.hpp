@@ -30,8 +30,13 @@ struct Config
      * Checks the schema definition, fills defaults, validates nested tables, then
      * runs cross-field validators on normalized values. Missing required entries
      * and undeclared keys in a closed schema are rejected.
-     * @throws Error On an invalid schema or input. Validator failures are nested
-     *               inside Error; use format_error() to include their causes.
+     * Independent input failures are collected in declaration/index order, with
+     * map and extra keys sorted. Invalid branches skip dependent checks; validators
+     * run only on tables whose fields and children passed validation. Every validator
+     * on such a table runs even if an earlier callback rejects it.
+     * @throws Error With the complete validation report in what(), including validator
+     *               cause messages. Invalid schema declarations fail immediately.
+     *               No partially validated Config is returned.
      * @code
      * Config config(make_table({{"steps", 10}}),
      *               Schema{Field::Int("steps").min(0)}, "simulation");
@@ -69,7 +74,7 @@ struct Config
      */
     ValueView operator[](std::string_view name) const&
     {
-        return ValueView(at(name), std::string{name});
+        return ValueView(at(name), detail::child_parameter_path("", name));
     }
     ValueView operator[](std::string_view) const&& = delete;
 
@@ -96,7 +101,8 @@ struct Config
     template <typename T, typename Converter = converter<T>>
     T get(std::string_view name, const Converter& conversion = {}) const
     {
-        return ValueView(at(name), std::string{name}).template as<T>(conversion);
+        return ValueView(at(name), detail::child_parameter_path("", name))
+            .template as<T>(conversion);
     }
 
     /**
@@ -112,7 +118,8 @@ struct Config
         const auto it = values_.find(std::string{name});
         if (it == values_.end())
         {
-            throw Error("Missing validated parameter '" + std::string{name} + "'");
+            throw detail::ValueError(detail::child_parameter_path("", name) +
+                                     ": missing configuration entry.");
         }
         return it->second;
     }
@@ -188,13 +195,14 @@ struct Config
     friend class TaggedBinding;
 
     friend TableValue detail::run_schema_validators(TableValue values, const Schema& schema,
-                                                    std::string_view path);
+                                                    std::string_view path,
+                                                    detail::ValidationErrors& errors);
 };
 
-/** @internal @brief Runs table callbacks once after field normalization, preserving nested causes.
+/** @internal @brief Runs every callback on a valid table, collecting each complete cause chain.
  */
 inline TableValue detail::run_schema_validators(TableValue values, const Schema& schema,
-                                                std::string_view path)
+                                                std::string_view path, ValidationErrors& errors)
 {
     if (schema.validators.empty())
         return values;
@@ -203,16 +211,19 @@ inline TableValue detail::run_schema_validators(TableValue values, const Schema&
     Config config(std::move(values));
     for (const auto& validator : schema.validators)
     {
-        try
-        {
-            validator(config);
-        }
-        catch (...)
-        {
-            std::throw_with_nested(
-                Error("Error while validating table '" +
-                      (path.empty() ? std::string{"<root>"} : std::string{path}) + "'"));
-        }
+        errors.check(
+            [&]
+            {
+                try
+                {
+                    validator(config);
+                }
+                catch (...)
+                {
+                    std::throw_with_nested(
+                        ValueError("Error while validating table '" + value_location(path) + "'"));
+                }
+            });
     }
 
     return std::move(config.values_);

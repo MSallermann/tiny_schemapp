@@ -53,7 +53,22 @@ inline void append_formatted_error(std::string& output, const std::exception& er
         output.append(depth * 2, ' ');
         output += "caused by: ";
     }
-    output += error.what();
+    // A diagnostic may include its own shape/details. Indent continuation lines
+    // along with the nested cause so file and application context remain readable.
+    std::string_view message = error.what();
+    while (!message.empty())
+    {
+        const auto newline = message.find('\n');
+        if (newline == std::string_view::npos)
+        {
+            output += message;
+            break;
+        }
+        output += message.substr(0, newline + 1);
+        message.remove_prefix(newline + 1);
+        if (!message.empty())
+            output.append(depth * 2, ' ');
+    }
 
     try
     {
@@ -145,8 +160,9 @@ namespace detail
 template <typename T>
 struct KindOf;
 
-template <>
-struct KindOf<double>
+template <typename T>
+    requires std::is_floating_point_v<T>
+struct KindOf<T>
 {
     using type = FloatKind;
 };
@@ -557,7 +573,14 @@ constexpr std::string_view single_kind_to_str(const SingleParameterKind& kind)
         [](const auto& x) -> std::string_view
         {
             using T = std::decay_t<decltype(x)>;
-            return T::name;
+            if constexpr (std::same_as<T, FloatKind>)
+                return "floating-point number";
+            else if constexpr (std::same_as<T, IntKind>)
+                return "integer";
+            else if constexpr (std::same_as<T, BoolKind>)
+                return "boolean";
+            else
+                return "string";
         },
         kind);
 }
@@ -566,59 +589,6 @@ constexpr std::string_view single_kind_to_str(const SingleParameterKind& kind)
 constexpr bool is_same_kind(const SingleParameterKind& a, const SingleParameterKind& b)
 {
     return a.index() == b.index();
-}
-
-/** @internal @brief Formats a schema type and its nested array shape. */
-inline std::string parameter_type_name(const Type& type)
-{
-    return type.visit(
-        [](const auto& t) -> std::string
-        {
-            using T = std::decay_t<decltype(t)>;
-
-            if constexpr (std::is_same_v<T, SingleType>)
-            {
-                return std::string{single_kind_to_str(t.kind)};
-            }
-            else if constexpr (std::is_same_v<T, ArrayType>)
-            {
-                std::string result = "array<" + parameter_type_name(*t.element_type) + ">";
-                if (t.exact_elements.has_value())
-                    result += "[" + std::to_string(t.exact_elements.value()) + "]";
-                return result;
-            }
-            else if constexpr (std::is_same_v<T, TableType>)
-            {
-                return "table";
-            }
-            else if constexpr (std::is_same_v<T, TaggedTableType>)
-            {
-                return "tagged table";
-            }
-        });
-}
-
-/** @internal @brief Formats the stored value category for type mismatch diagnostics. */
-inline std::string raw_value_type_name(const Value& value)
-{
-    return value.visit(
-        [](const auto& x) -> std::string
-        {
-            using T = std::decay_t<decltype(x)>;
-
-            if constexpr (std::is_same_v<T, Scalar>)
-            {
-                return "single<" + std::string(single_kind_to_str(raw_single_to_kind(x))) + ">";
-            }
-            else if constexpr (std::is_same_v<T, ArrayValuePtr>)
-            {
-                return "array";
-            }
-            else if constexpr (std::is_same_v<T, TableValuePtr>)
-            {
-                return "table";
-            }
-        });
 }
 
 // Map field builders need these declarations before Schema is complete.

@@ -51,9 +51,11 @@ struct Schema
      * @param validator Copyable callable accepting const Config&. Return normally
      *                  to accept; throw an exception to reject. Stored by value.
      * @return This schema, for chaining.
-     * @throws Error If validator is empty. During Config normalization, thrown
-     *               exceptions are nested inside Error with the table's path.
+     * @throws Error If validator is empty. During Config normalization, callback
+     *               failures join the validation report with their table path and causes.
      * Callbacks see defaults and validated children and run in registration order.
+     * A table with invalid fields or children skips its callbacks. Otherwise all
+     * callbacks run, including those after a failing callback on the same table.
      * They must not retain Config references and must tolerate separate validation
      * operations, such as a later binding conversion, invoking them again.
      * @code
@@ -312,8 +314,9 @@ inline void validate_field_definition(const Field& field, std::string_view path,
 
     if (field.m_default_value.has_value())
     {
+        ValidationErrors errors{false};
         normalize_value<false>(*field.m_default_value, field.m_type, field_path + " (default)",
-                               &field);
+                               errors, &field);
     }
 }
 

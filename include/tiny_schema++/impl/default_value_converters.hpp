@@ -69,7 +69,9 @@ struct converter<T>
     T read(ValueView view) const
     {
         if (!view.value().holds<Scalar>())
-            throw Error("Expected a scalar at '" + std::string{view.path()} + "'");
+            throw detail::ValueError(detail::type_mismatch(
+                view.path(), detail::parameter_type_name(Type::single(detail::KindOf_t<T>{})),
+                view.value()));
         return detail::read_scalar<T>(view.value().get<Scalar>(), view.path());
     }
     /**
@@ -185,7 +187,7 @@ struct converter<Scalar>
     Scalar read(ValueView view) const
     {
         if (!view.value().holds<Scalar>())
-            throw Error("Expected a scalar at '" + std::string{view.path()} + "'");
+            throw detail::ValueError(detail::type_mismatch(view.path(), "a scalar", view.value()));
         return view.value().get<Scalar>();
     }
     /**
@@ -249,14 +251,26 @@ struct converter<T>
      * @brief Delegates table conversion to the domain type's static factory.
      * @param view Borrowed table to copy into the Config passed to T::from_config().
      * @return T as returned by the domain factory.
-     * @throws Error If view is not a table. Factory exceptions propagate unchanged.
+     * @throws Error If view is not a table or the factory fails. Factory exceptions
+     *               are nested with the input location, even when the factory uses
+     *               its own Config and therefore reports relative field paths.
      * Does not call T::schema(). The factory controls validation and must not retain
      * references to the temporary Config passed to it.
      */
     T read(ValueView view) const
         requires detail::ConstructibleFromConfig<T>
     {
-        return T::from_config(converter<Config>{}.read(view));
+        const auto config = converter<Config>{}.read(view);
+        try
+        {
+            return T::from_config(config);
+        }
+        catch (...)
+        {
+            // This is an application construction boundary, not container traversal.
+            std::throw_with_nested(
+                detail::ValueError(detail::value_location(view.path()) + ": construction failed."));
+        }
     }
     /**
      * @brief Delegates serialization to the domain object's to_config() method.
@@ -292,7 +306,7 @@ struct converter<Tensor<T, Rank>>
     Tensor<T, Rank> read(ValueView view) const
         requires(std::is_arithmetic_v<T> || std::same_as<T, std::string>)
     {
-        std::array<std::optional<std::size_t>, Rank> dimensions{};
+        detail::ArrayShape observed;
         std::vector<T> data;
         // Each depth shares one extent across all rows; leaves use scalar converters.
         auto visit = [&](ValueView current, std::size_t depth, auto&& self) -> void
@@ -302,18 +316,33 @@ struct converter<Tensor<T, Rank>>
                 data.push_back(current.template as<T>());
                 return;
             }
+            if (!current.value().holds<ArrayValue>())
+            {
+                // Describe the remaining array levels only on the failure path.
+                Type expected = Type::single(detail::KindOf_t<T>{});
+                for (std::size_t axis = depth; axis < Rank; ++axis)
+                    expected = Type::array(std::move(expected));
+                throw detail::ValueError(detail::type_mismatch(
+                    current.path(), detail::parameter_type_name(expected), current.value()));
+            }
             const auto entries = current.as_array();
-            if (!dimensions[depth].has_value())
-                dimensions[depth] = entries.size();
-            else if (*dimensions[depth] != entries.size())
-                throw Error("Tensor dimension " + std::to_string(depth) + " at '" +
-                            std::string{current.path()} + "' is not rectangular");
+            observed.observe(depth, entries.size(), current.path());
             for (auto entry : entries) self(entry, depth + 1, self);
         };
-        visit(view, 0, visit);
+        try
+        {
+            visit(view, 0, visit);
+        }
+        catch (const detail::ValueError& error)
+        {
+            throw detail::ValueError(
+                format_error(error) +
+                detail::expected_shape(std::vector<std::optional<std::size_t>>(Rank)));
+        }
         typename Tensor<T, Rank>::shape_type shape{};
         for (std::size_t dimension = 0; dimension < Rank; ++dimension)
-            shape[dimension] = dimensions[dimension].value_or(0);
+            shape[dimension] =
+                dimension < observed.dimensions.size() ? observed.dimensions[dimension].size : 0;
         return Tensor<T, Rank>{shape, std::move(data)};
     }
 
@@ -402,7 +431,7 @@ struct converter<std::array<T, N>>
     {
         const auto array = view.as_array();
         if (array.size() != N)
-            throw Error("Wrong array length at '" + std::string{view.path()} + "'");
+            throw detail::ValueError(detail::array_length_error(view.path(), N, array.size()));
         return [&]<std::size_t... I>(std::index_sequence<I...>)
         {
             return container_type{array[I].template as<T>(conversion)...};

@@ -12,11 +12,11 @@ namespace tiny_schema::detail
 {
 // Defined after Config so callbacks can use its typed accessors.
 inline TableValue run_schema_validators(TableValue values, const Schema& schema,
-                                        std::string_view path);
+                                        std::string_view path, ValidationErrors& errors);
 
 /** @internal @brief Normalizes each table entry once, then runs this table's validators. */
 inline TableValue normalize_table_against_schema(const TableValue& raw_values, const Schema& schema,
-                                                 std::string_view path);
+                                                 std::string_view path, ValidationErrors& errors);
 
 /** @internal @brief Checks a discriminator and returns the selected schema without copying it. */
 inline const Schema& select_tagged_schema(const TableValue& table, const TaggedTableType& tagged,
@@ -25,35 +25,73 @@ inline const Schema& select_tagged_schema(const TableValue& table, const TaggedT
     const auto it = table.find(tagged.discriminator);
     if (it == table.end() || !it->second.holds<Scalar>() ||
         !std::holds_alternative<std::string>(it->second.get<Scalar>()))
-        throw Error("Tagged table '" + std::string{path} + "' needs a string discriminator '" +
-                    tagged.discriminator + "'");
+        throw ValueError("Tagged table '" + std::string{path} + "' needs a string discriminator '" +
+                         tagged.discriminator + "'");
     const auto& tag = std::get<std::string>(it->second.get<Scalar>());
     const auto alternative = tagged.alternatives.find(tag);
     if (alternative == tagged.alternatives.end())
-        throw Error("Unknown tag '" + tag + "' for tagged table '" + std::string{path} +
-                    "'. Available tags: [" +
-                    as_comma_separated_list(sorted_names(tagged.alternatives)) + "]");
+        throw ValueError("Unknown tag '" + tag + "' for tagged table '" + std::string{path} +
+                         "'. Available tags: [" +
+                         as_comma_separated_list(sorted_names(tagged.alternatives)) + "]");
     return *alternative->second;
 }
 
 template <bool Normalize>
-inline std::conditional_t<Normalize, Value, void> normalize_value(const Value& value,
-                                                                  const Type& type,
-                                                                  std::string_view path,
-                                                                  const Field* field,
-                                                                  const FieldConstraints* inherited)
+inline std::conditional_t<Normalize, Value, void> normalize_value(
+    const Value& value, const Type& type, std::string_view path, ValidationErrors& errors,
+    const Field* field, const FieldConstraints* inherited, ArrayShape* shape, std::size_t depth)
 {
+    if (!shape && type.holds<ArrayType>())
+    {
+        // One observation set per array field, shared through its recursive walk.
+        // Only this boundary appends shape context, so errors remain concise.
+        ArrayShape observed;
+        const auto first_error = errors.messages.size();
+        try
+        {
+            if constexpr (Normalize)
+            {
+                auto result =
+                    normalize_value(value, type, path, errors, field, inherited, &observed, 0);
+                if (errors.messages.size() != first_error && scalar_leaf_kind(type))
+                {
+                    const auto context = expected_shape(type);
+                    for (auto i = first_error; i < errors.messages.size(); ++i)
+                        errors.messages[i] += context;
+                }
+                return result;
+            }
+            else
+                return normalize_value<false>(value, type, path, errors, field, inherited,
+                                              &observed, 0);
+        }
+        catch (const ValueError& error)
+        {
+            if (scalar_leaf_kind(type))
+                throw ValueError(format_error(error) + expected_shape(type));
+            throw;
+        }
+    }
     if (type.holds<SingleType>())
     {
-        if (!value.holds<Scalar>())
-            throw Error("Validation error for '" + std::string{path} + "': expected single, got " +
-                        raw_value_type_name(value));
+        if (!errors.check(
+                [&]
+                {
+                    if (!value.holds<Scalar>())
+                        throw ValueError(type_mismatch(path, parameter_type_name(type), value));
+                    validate_scalar(type.get<SingleType>().kind, value.get<Scalar>(), path);
+                }))
+        {
+            if constexpr (Normalize)
+                return Value{};
+            else
+                return;
+        }
         const auto& scalar = value.get<Scalar>();
-        validate_scalar(type.get<SingleType>().kind, scalar, path);
         if (field)
-            validate_scalar_constraints(*field, scalar, path);
+            validate_scalar_constraints(*field, scalar, path, errors);
         for (auto constraints = inherited; constraints; constraints = constraints->parent)
-            validate_scalar_constraints(*constraints->field, scalar, path);
+            validate_scalar_constraints(*constraints->field, scalar, path, errors);
         if constexpr (Normalize)
             return value;
         else
@@ -62,41 +100,43 @@ inline std::conditional_t<Normalize, Value, void> normalize_value(const Value& v
     if (type.holds<ArrayType>())
     {
         if (!value.holds<ArrayValue>())
-            throw Error("Validation error for '" + std::string{path} + "': expected array, got " +
-                        raw_value_type_name(value));
+        {
+            errors.add(type_mismatch(path, parameter_type_name(type), value));
+            if constexpr (Normalize)
+                return Value{};
+            else
+                return;
+        }
         const auto& array = value.get<ArrayValue>();
         const auto& declaration = type.get<ArrayType>();
         if (declaration.exact_elements && array.size() != *declaration.exact_elements)
-            throw Error("Validation error for '" + std::string{path} + "': expected " +
-                        std::to_string(*declaration.exact_elements) + " elements, got " +
-                        std::to_string(array.size()));
+            errors.add(array_length_error(path, *declaration.exact_elements, array.size()));
         if (field)
-            validate_array_length(*field, array.size(), path);
+            validate_array_length(*field, array.size(), path, errors);
+        // Explicit lengths take precedence over a length inferred from another row.
+        // Record the declared extent even for a short row, avoiding misleading
+        // inferred-length errors on later rows while still checking all elements.
+        errors.check(
+            [&]
+            { shape->observe(depth, declaration.exact_elements.value_or(array.size()), path); });
         const FieldConstraints constraints{field, inherited};
         const auto* element_field = field ? field->m_array_element_field.get() : nullptr;
-        std::optional<std::size_t> width;
         ArrayValue result;
         if constexpr (Normalize)
             result.reserve(array.size());
         for (std::size_t index = 0; index < array.size(); ++index)
         {
-            if (declaration.rectangular && declaration.element_type->holds<ArrayType>() &&
-                array[index].holds<ArrayValue>())
-            {
-                const auto size = array[index].get<ArrayValue>().size();
-                if (width && *width != size)
-                    throw Error("Validation error for '" + std::string{path} +
-                                "': nested arrays are not rectangular");
-                width = size;
-            }
+            if (!declaration.rectangular)
+                shape->reset_children(depth);
             const auto element_path = std::string{path} + "[" + std::to_string(index) + "]";
             if constexpr (Normalize)
-                result.push_back(normalize_value(array[index], *declaration.element_type,
-                                                 element_path, element_field,
-                                                 field ? &constraints : inherited));
+                result.push_back(normalize_value(
+                    array[index], *declaration.element_type, element_path, errors, element_field,
+                    field ? &constraints : inherited, shape, depth + 1));
             else
                 normalize_value<false>(array[index], *declaration.element_type, element_path,
-                                       element_field, field ? &constraints : inherited);
+                                       errors, element_field, field ? &constraints : inherited,
+                                       shape, depth + 1);
         }
         if constexpr (Normalize)
             return Value{std::move(result)};
@@ -104,25 +144,49 @@ inline std::conditional_t<Normalize, Value, void> normalize_value(const Value& v
             return;
     }
     if (!value.holds<TableValue>())
-        throw Error("Validation error for '" + std::string{path} + "': expected table, got " +
-                    raw_value_type_name(value));
+    {
+        errors.add(type_mismatch(path, "a table", value));
+        if constexpr (Normalize)
+            return Value{};
+        else
+            return;
+    }
     const auto& table = value.get<TableValue>();
-    const auto& schema = type.holds<TaggedTableType>()
-                             ? select_tagged_schema(table, type.get<TaggedTableType>(), path)
-                             : *type.get<TableType>().schema;
+    const Schema* schema = nullptr;
+    if (!errors.check(
+            [&]
+            {
+                schema = type.holds<TaggedTableType>()
+                             ? &select_tagged_schema(table, type.get<TaggedTableType>(), path)
+                             : type.get<TableType>().schema.get();
+            }))
+    {
+        if constexpr (Normalize)
+            return Value{};
+        else
+            return;
+    }
     // Table children start their own field constraints; array bounds never cross into tables.
     if constexpr (Normalize)
-        return Value{normalize_table_against_schema(table, schema, path)};
+        return Value{normalize_table_against_schema(table, *schema, path, errors)};
 }
 
 inline TableValue normalize_table_against_schema(const TableValue& raw_values, const Schema& schema,
-                                                 std::string_view path)
+                                                 std::string_view path, ValidationErrors& errors)
 {
+    // This table may still be valid when an earlier sibling failed. Only its own
+    // subtree's errors prevent callbacks from observing a partial configuration.
+    const auto first_error = errors.messages.size();
     if (schema.tagged)
     {
-        auto values = normalize_table_against_schema(
-            raw_values, select_tagged_schema(raw_values, *schema.tagged, path), path);
-        return run_schema_validators(std::move(values), schema, path);
+        const Schema* selected = nullptr;
+        if (!errors.check([&]
+                          { selected = &select_tagged_schema(raw_values, *schema.tagged, path); }))
+            return {};
+        auto values = normalize_table_against_schema(raw_values, *selected, path, errors);
+        if (errors.messages.size() != first_error)
+            return values;
+        return run_schema_validators(std::move(values), schema, path, errors);
     }
 
     TableValue values_out{};
@@ -141,18 +205,14 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
         else if (desc.m_optional)
             continue;
         else
-            throw Error("Missing required parameter '" + field_path + "' of type `" +
-                        parameter_type_name(desc.m_type) + "`");
+        {
+            errors.add(field_path + ": missing required value; expected " +
+                       parameter_type_name(desc.m_type) + ".");
+            continue;
+        }
 
-        try
-        {
-            values_out.emplace(desc.m_name,
-                               normalize_value(*value, desc.m_type, field_path, &desc));
-        }
-        catch (...)
-        {
-            std::throw_with_nested(Error("Error while parsing parameter '" + field_path + "'"));
-        }
+        values_out.emplace(desc.m_name,
+                           normalize_value(*value, desc.m_type, field_path, errors, &desc));
     }
 
     // Declared entries are already normalized. Sort only the remaining entries,
@@ -172,21 +232,23 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
             std::vector<std::string> known_names;
             known_names.reserve(schema.fields.size());
             for (const auto& field : schema.fields) known_names.push_back(field.m_name);
-            throw Error("Unknown parameter '" + child_parameter_path(path, name) +
-                        "'. Known parameters are: [" +
-                        as_comma_separated_list(std::move(known_names)) + "]");
+            errors.add("Unknown parameter '" + child_parameter_path(path, name) +
+                       "'. Known parameters are: [" +
+                       as_comma_separated_list(std::move(known_names)) + "]");
+            continue;
         }
 
         if (schema.extra_entry_field.has_value())
         {
             const auto entry_path = child_parameter_path(path, name);
-            values_out.emplace(name, normalize_value(value, schema.extra_entry_field->m_type,
-                                                     entry_path, &*schema.extra_entry_field));
+            values_out.emplace(
+                name, normalize_value(value, schema.extra_entry_field->m_type, entry_path, errors,
+                                      &*schema.extra_entry_field));
         }
         else if (schema.extra_entry_type.has_value())
         {
             values_out.emplace(name, normalize_value(value, schema.extra_entry_type.value(),
-                                                     child_parameter_path(path, name)));
+                                                     child_parameter_path(path, name), errors));
         }
         else
         {
@@ -194,7 +256,9 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
         }
     }
 
-    return run_schema_validators(std::move(values_out), schema, path);
+    if (errors.messages.size() != first_error)
+        return values_out;
+    return run_schema_validators(std::move(values_out), schema, path, errors);
 }
 
 /** @internal @brief Checks the schema definition and reports full diagnostic chains at the Config
@@ -205,13 +269,20 @@ inline TableValue normalize_config_values(const TableValue& raw_values, const Sc
     try
     {
         schema.validate();
-        return normalize_table_against_schema(raw_values, schema, path);
+        ValidationErrors errors;
+        auto values = normalize_table_against_schema(raw_values, schema, path, errors);
+        errors.throw_if_any();
+        return values;
+    }
+    catch (const ValueError&)
+    {
+        throw;
     }
     catch (const std::exception& error)
     {
         // Config is the validation boundary. Store the complete nested report in the
         // exception message so callers can log error.what() without extra boilerplate.
-        throw Error(format_error(error));
+        throw ValueError(format_error(error));
     }
 }
 

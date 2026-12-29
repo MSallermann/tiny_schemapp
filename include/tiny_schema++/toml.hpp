@@ -131,9 +131,9 @@ T load(std::string_view filename, const Schema& schema, const Conversion& conver
 {
     try
     {
-        Config config(from_file(filename), schema, std::string{filename});
+        Config config(from_file(filename), schema);
         const Value value{std::move(config).values()};
-        return ValueView(value, std::string{filename}).template as<T>(conversion);
+        return ValueView(value).template as<T>(conversion);
     }
     catch (...)
     {
@@ -173,7 +173,7 @@ auto load_binding(std::string_view filename, const Binding& binding)
     try
     {
         const Value value{from_file(filename)};
-        return binding.read(ValueView(value, std::string{filename}));
+        return binding.read(ValueView(value));
     }
     catch (...)
     {

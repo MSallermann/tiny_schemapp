@@ -274,8 +274,9 @@ struct Field
     /**
      * @brief Wraps the current type in another array dimension.
      * @param exact_elements Required length of this dimension, or std::nullopt for any length.
-     * @param rectangular When elements are arrays, require those immediate arrays
-     *                    to have equal lengths. Use tensor() to constrain every level.
+     * @param rectangular When elements are arrays, require equal lengths along the
+     *                    next dimension. Consecutive rectangular levels share their
+     *                    extents across the entire subtree. Use tensor() for every level.
      * @return This field. Repeated calls add dimensions from innermost to outermost.
      * Scalar bounds/allowed values still apply to scalar leaves. Defaults and existing
      * length constraints remain on this field, so ensure they match its resulting type.
@@ -295,6 +296,8 @@ struct Field
      * @throws Error If extents is empty or the field is already an array/table.
      * Example: Float("positions").tensor({Extent::Dynamic, 3}).min(0.0).
      * Empty dimensions have no children on which to enforce deeper extents.
+     * Dynamic dimensions still have a common length across the whole tensor.
+     * Failures identify the offending index and include the declared shape.
      */
     Field& tensor(std::initializer_list<Extent> extents)
     {

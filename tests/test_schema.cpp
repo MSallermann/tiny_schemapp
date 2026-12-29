@@ -21,7 +21,7 @@ static_assert(tiny_schema::detail::is_same_kind(
     tiny_schema::detail::raw_single_to_kind(Scalar{2.5}), FloatKind{}));
 static_assert(tiny_schema::detail::is_same_kind(
     tiny_schema::detail::raw_single_to_kind(Scalar{true}), BoolKind{}));
-static_assert(tiny_schema::detail::single_kind_to_str(StringKind{}) == "String");
+static_assert(tiny_schema::detail::single_kind_to_str(StringKind{}) == "string");
 static_assert(!tiny_schema::detail::is_same_kind(IntKind{}, FloatKind{}));
 static_assert(tiny_schema::detail::is_numeric_kind(IntKind{}) &&
               tiny_schema::detail::is_numeric_kind(FloatKind{}));
@@ -156,9 +156,7 @@ TEST_CASE("Nested errors have a convenient formatted report")
     {
         const auto report = format_error(error);
         CHECK(std::string{error.what()} == report);
-        CHECK(report.find("Error while parsing parameter 'root.child'") != std::string::npos);
-        CHECK(report.find("caused by:") != std::string::npos);
-        CHECK(report.find("below minimum value") != std::string::npos);
+        CHECK(report == "root.child.count: expected a value >= 1, got 0.");
         return;
     }
 
@@ -365,7 +363,8 @@ TEST_CASE("Diagnostics list names and allowed values deterministically")
     }
     catch (const Error& error)
     {
-        CHECK(std::string{error.what()}.find("expected one of ['a', 'b']") != std::string::npos);
+        CHECK(std::string{error.what()}.find("expected one of [\"a\", \"b\"]") !=
+              std::string::npos);
     }
 }
 

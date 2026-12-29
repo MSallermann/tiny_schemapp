@@ -281,6 +281,8 @@ class RecordBinding
      *
      * The callback receives normalized values after defaults and nested validation.
      * It runs when the schema is used, including from_config() and to_config().
+     * Callbacks run only after this table's fields and children pass validation;
+     * failures from all callbacks on that table are collected in one Error report.
      * Throw to reject a config; schema validation preserves the cause inside Error.
      * Callbacks are owned, must be copyable, and must tolerate repeated validation.
      * @throws Error If the callback is empty.
@@ -301,8 +303,9 @@ class RecordBinding
      * @brief Implements the converter read operation for this record.
      * @param view Borrowed table to normalize; its path prefixes diagnostics.
      * @return An owning T constructed from values validated by this binding.
-     * @throws Error For a non-table, invalid data, or unavailable automatic
-     *               construction. User construction/accessor exceptions may propagate.
+     * @throws Error For a non-table, invalid data, or construction failure.
+     *               Construction/accessor exceptions are nested with the record
+     *               location; format_error() includes their original cause.
      * The view is used only during the call. Custom constructors must not retain
      * references to their temporary Config. Config::get<T>(name, binding) and
      * nested binding fields call this operation; direct Config input uses from_config().
@@ -311,7 +314,16 @@ class RecordBinding
     {
         view.as_table();
         const Config validated(view.value().get<TableValue>(), schema_, std::string{view.path()});
-        return construct_normalized(validated);
+        try
+        {
+            return construct_normalized(validated);
+        }
+        catch (...)
+        {
+            // Construction reads relative Config paths; retain the enclosing record location.
+            std::throw_with_nested(
+                detail::ValueError(detail::value_location(view.path()) + ": construction failed."));
+        }
     }
 
     /**
@@ -524,8 +536,11 @@ class TaggedBinding
      * @return This binding, for chaining; callbacks run in the order added.
      *
      * Runs after the selected case's schema validators during loading, saving,
-     * and direct use of schema(). Callbacks are owned and must be copyable and
-     * safe to run repeatedly. Throw to reject a config through the Error mechanism.
+     * and direct use of schema(). Callbacks run only if the selected payload
+     * passed validation. Failures from all
+     * callbacks on this tagged binding are collected in one Error report.
+     * Callbacks are owned, must be copyable, and must be safe to run repeatedly.
+     * Throw to reject a config through the Error mechanism.
      * @throws Error If the callback is empty.
      */
     TaggedBinding& add_validator(std::function<void(const Config&)> validator)
@@ -575,15 +590,24 @@ class TaggedBinding
      * @param view Borrowed table with discriminator and payload; path is used in errors.
      * @return A unique_ptr<Base> owning the selected concrete object.
      * @throws Error For a non-table, missing/unknown tag, invalid payload, or no cases.
-     * Case construction exceptions may propagate. Used by
+     * Case construction exceptions are nested with the input location. Used by
      * config.get<std::unique_ptr<Base>>(name, binding); the view is not retained.
      */
     std::unique_ptr<Base> read(ValueView view) const
     {
         require_cases();
         view.as_table();
-        return construct_normalized(
-            Config(view.value().get<TableValue>(), schema_, std::string{view.path()}));
+        Config validated(view.value().get<TableValue>(), schema_, std::string{view.path()});
+        try
+        {
+            return construct_normalized(std::move(validated));
+        }
+        catch (...)
+        {
+            // Case construction uses a payload Config whose field paths are relative.
+            std::throw_with_nested(
+                detail::ValueError(detail::value_location(view.path()) + ": construction failed."));
+        }
     }
 
     /**

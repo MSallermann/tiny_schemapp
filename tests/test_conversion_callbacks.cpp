@@ -120,7 +120,7 @@ TEST_CASE("Converter exceptions retain field index and map-key context")
                 "unlucky number");
     check_error([&] { config.get<std::map<std::string, Number>>("map", numbers); }, "map.second",
                 "unlucky number");
-    check_error([&] { config.get<Number>("missing", numbers); }, "missing", "Missing");
+    check_error([&] { config.get<Number>("missing", numbers); }, "missing", "missing");
 }
 
 TEST_CASE("Table conversion rejects incorrect representations before construction")
@@ -200,11 +200,11 @@ TEST_CASE("Local table converters can explicitly validate before constructing a 
     CHECK(validations == 3);
     CHECK_FALSE(config.get<Config>("single").contains("value"));
     destination = Schema{Field::Int("required")};
-    check_error([&] { config.get<Number>("single", numbers); }, "single.required", "Missing");
+    check_error([&] { config.get<Number>("single", numbers); }, "single.required", "missing");
     check_error([&] { config.get<std::vector<Number>>("array", numbers); }, "array[0].required",
-                "Missing");
+                "missing");
     check_error([&] { config.get<std::map<std::string, Number>>("map", numbers); },
-                "map.entry.required", "Missing");
+                "map.entry.required", "missing");
 }
 
 TEST_CASE("Tensor converters supply shape and data to application conversion")

@@ -58,6 +58,7 @@ if(TINY_SCHEMA_BUILD_TESTS)
     add_executable(tiny_schema_tests
         tests/test_main.cpp
         tests/test_schema.cpp
+        tests/test_diagnostics.cpp
         tests/test_conversion_callbacks.cpp
         tests/test_bindings.cpp
         tests/test_converters.cpp

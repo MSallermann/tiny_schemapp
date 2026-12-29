@@ -77,7 +77,22 @@ inline void append_formatted_error(std::string& output, const std::exception& er
         output.append(depth * 2, ' ');
         output += "caused by: ";
     }
-    output += error.what();
+    // A diagnostic may include its own shape/details. Indent continuation lines
+    // along with the nested cause so file and application context remain readable.
+    std::string_view message = error.what();
+    while (!message.empty())
+    {
+        const auto newline = message.find('\n');
+        if (newline == std::string_view::npos)
+        {
+            output += message;
+            break;
+        }
+        output += message.substr(0, newline + 1);
+        message.remove_prefix(newline + 1);
+        if (!message.empty())
+            output.append(depth * 2, ' ');
+    }
 
     try
     {
@@ -169,8 +184,9 @@ namespace detail
 template <typename T>
 struct KindOf;
 
-template <>
-struct KindOf<double>
+template <typename T>
+    requires std::is_floating_point_v<T>
+struct KindOf<T>
 {
     using type = FloatKind;
 };
@@ -581,7 +597,14 @@ constexpr std::string_view single_kind_to_str(const SingleParameterKind& kind)
         [](const auto& x) -> std::string_view
         {
             using T = std::decay_t<decltype(x)>;
-            return T::name;
+            if constexpr (std::same_as<T, FloatKind>)
+                return "floating-point number";
+            else if constexpr (std::same_as<T, IntKind>)
+                return "integer";
+            else if constexpr (std::same_as<T, BoolKind>)
+                return "boolean";
+            else
+                return "string";
         },
         kind);
 }
@@ -590,59 +613,6 @@ constexpr std::string_view single_kind_to_str(const SingleParameterKind& kind)
 constexpr bool is_same_kind(const SingleParameterKind& a, const SingleParameterKind& b)
 {
     return a.index() == b.index();
-}
-
-/** @internal @brief Formats a schema type and its nested array shape. */
-inline std::string parameter_type_name(const Type& type)
-{
-    return type.visit(
-        [](const auto& t) -> std::string
-        {
-            using T = std::decay_t<decltype(t)>;
-
-            if constexpr (std::is_same_v<T, SingleType>)
-            {
-                return std::string{single_kind_to_str(t.kind)};
-            }
-            else if constexpr (std::is_same_v<T, ArrayType>)
-            {
-                std::string result = "array<" + parameter_type_name(*t.element_type) + ">";
-                if (t.exact_elements.has_value())
-                    result += "[" + std::to_string(t.exact_elements.value()) + "]";
-                return result;
-            }
-            else if constexpr (std::is_same_v<T, TableType>)
-            {
-                return "table";
-            }
-            else if constexpr (std::is_same_v<T, TaggedTableType>)
-            {
-                return "tagged table";
-            }
-        });
-}
-
-/** @internal @brief Formats the stored value category for type mismatch diagnostics. */
-inline std::string raw_value_type_name(const Value& value)
-{
-    return value.visit(
-        [](const auto& x) -> std::string
-        {
-            using T = std::decay_t<decltype(x)>;
-
-            if constexpr (std::is_same_v<T, Scalar>)
-            {
-                return "single<" + std::string(single_kind_to_str(raw_single_to_kind(x))) + ">";
-            }
-            else if constexpr (std::is_same_v<T, ArrayValuePtr>)
-            {
-                return "array";
-            }
-            else if constexpr (std::is_same_v<T, TableValuePtr>)
-            {
-                return "table";
-            }
-        });
 }
 
 // Map field builders need these declarations before Schema is complete.
@@ -942,8 +912,9 @@ struct Field
     /**
      * @brief Wraps the current type in another array dimension.
      * @param exact_elements Required length of this dimension, or std::nullopt for any length.
-     * @param rectangular When elements are arrays, require those immediate arrays
-     *                    to have equal lengths. Use tensor() to constrain every level.
+     * @param rectangular When elements are arrays, require equal lengths along the
+     *                    next dimension. Consecutive rectangular levels share their
+     *                    extents across the entire subtree. Use tensor() for every level.
      * @return This field. Repeated calls add dimensions from innermost to outermost.
      * Scalar bounds/allowed values still apply to scalar leaves. Defaults and existing
      * length constraints remain on this field, so ensure they match its resulting type.
@@ -963,6 +934,8 @@ struct Field
      * @throws Error If extents is empty or the field is already an array/table.
      * Example: Float("positions").tensor({Extent::Dynamic, 3}).min(0.0).
      * Empty dimensions have no children on which to enforce deeper extents.
+     * Dynamic dimensions still have a common length across the whole tensor.
+     * Failures identify the offending index and include the declared shape.
      */
     Field& tensor(std::initializer_list<Extent> extents)
     {
@@ -1331,6 +1304,351 @@ inline Field Field::Array(const std::string& name, const Field& element_field)
 /** @file
  * @brief Owning tensors and scalar range checks shared by validation and converters.
  */
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Moritz Sallermann
+
+
+/** @file
+ * @brief Deterministic labels and paths for schema and value diagnostics.
+ */
+#include <charconv>
+
+namespace tiny_schema::detail
+{
+/**
+ * @internal
+ * @brief Marks an Error whose message already identifies the failing value.
+ * Conversion boundaries pass these through instead of adding a path at every
+ * recursion level. User exceptions are wrapped once and retain their nested cause.
+ * Applications continue to catch Error; this marker is not a separate public API.
+ */
+class ValueError : public Error
+{
+   public:
+    using Error::Error;
+};
+
+/**
+ * @internal
+ * @brief Collects independent input failures in traversal order for one Config.
+ * Declaration checks use collect=false to stop at the first invalid schema/default.
+ * Only value errors are captured by check(); unrelated implementation exceptions
+ * propagate. Partial normalized values must not escape when messages is nonempty.
+ */
+struct ValidationErrors
+{
+    bool collect = true;
+    std::vector<std::string> messages{};
+
+    /** @brief Records one complete diagnostic, or throws immediately in declaration checks. */
+    void add(std::string message)
+    {
+        if (!collect)
+            throw ValueError(std::move(message));
+        messages.push_back(std::move(message));
+    }
+
+    /** @brief Runs a value check; false means checks depending on it must be skipped. */
+    template <typename Check>
+    bool check(Check&& operation)
+    {
+        try
+        {
+            operation();
+            return true;
+        }
+        catch (const ValueError& error)
+        {
+            if (!collect)
+                throw;
+            messages.push_back(format_error(error));
+            return false;
+        }
+    }
+
+    /** @brief Throws a complete report, keeping a single diagnostic concise. */
+    void throw_if_any() const
+    {
+        if (messages.empty())
+            return;
+        if (messages.size() == 1)
+            throw ValueError(messages.front());
+        std::string report =
+            "Configuration validation failed (" + std::to_string(messages.size()) + " errors):";
+        for (const auto& message : messages)
+        {
+            report += "\n  ";
+            for (char ch : message)
+            {
+                report += ch;
+                if (ch == '\n')
+                    report += "  ";
+            }
+        }
+        throw ValueError(std::move(report));
+    }
+};
+
+/** @internal @brief Uses an explicit root label when no diagnostic path was supplied. */
+inline std::string value_location(std::string_view path)
+{
+    return path.empty() ? "<root>" : std::string{path};
+}
+
+/**
+ * @internal
+ * @brief Quotes and escapes text, limiting previews without cutting UTF-8 characters.
+ * Pass the full byte length for paths, which must never be abbreviated.
+ */
+inline std::string quoted_text(std::string_view text, std::size_t limit = 80)
+{
+    auto length = std::min(text.size(), limit);
+    while (length < text.size() && length > 0 &&
+           (static_cast<unsigned char>(text[length]) & 0xc0) == 0x80)
+        --length;
+    std::string result = "\"";
+    constexpr char hex[] = "0123456789abcdef";
+    for (unsigned char ch : text.substr(0, length))
+    {
+        switch (ch)
+        {
+            case '"':
+                result += "\\\"";
+                break;
+            case '\\':
+                result += "\\\\";
+                break;
+            case '\n':
+                result += "\\n";
+                break;
+            case '\r':
+                result += "\\r";
+                break;
+            case '\t':
+                result += "\\t";
+                break;
+            default:
+                if (ch < 0x20 || ch == 0x7f)
+                {
+                    result += "\\u00";
+                    result += hex[ch >> 4];
+                    result += hex[ch & 0xf];
+                }
+                else
+                    result += static_cast<char>(ch);
+        }
+    }
+    result += '"';
+    if (length < text.size())
+        result += "... (" + std::to_string(text.size()) + " bytes)";
+    return result;
+}
+
+/** @internal @brief Sorts and joins labels for deterministic diagnostics. */
+inline std::string as_comma_separated_list(std::vector<std::string> values)
+{
+    std::sort(values.begin(), values.end());
+    std::string res;
+
+    for (std::size_t i = 0; i < values.size(); ++i)
+    {
+        if (i != 0)
+            res += ", ";
+        res += values[i];
+    }
+
+    return res;
+}
+
+/** @internal @brief Formats a scalar for error messages, quoting strings. */
+inline std::string scalar_to_string(const Scalar& scalar)
+{
+    return std::visit(
+        [](const auto& value) -> std::string
+        {
+            using T = std::decay_t<decltype(value)>;
+            if constexpr (std::is_same_v<T, std::string>)
+                return quoted_text(value);
+            else if constexpr (std::is_same_v<T, bool>)
+                return value ? "true" : "false";
+            else if constexpr (std::same_as<T, double>)
+            {
+                // Shortest round-trippable decimal, independent of the current locale.
+                char buffer[128];
+                const auto result = std::to_chars(std::begin(buffer), std::end(buffer), value,
+                                                  std::chars_format::general);
+                return std::string(buffer, result.ptr);
+            }
+            else
+                return std::to_string(value);
+        },
+        scalar);
+}
+
+/** @internal @brief Describes a scalar value and its kind without losing small numeric values. */
+inline std::string scalar_description(const Scalar& scalar)
+{
+    return scalar_to_string(scalar) + " (" +
+           std::string{single_kind_to_str(raw_single_to_kind(scalar))} + ")";
+}
+
+/** @internal @brief Summarizes an actual value without printing an entire array or table. */
+inline std::string value_description(const Value& value)
+{
+    if (value.holds<Scalar>())
+        return scalar_description(value.get<Scalar>());
+    if (value.holds<ArrayValue>())
+    {
+        const auto size = value.get<ArrayValue>().size();
+        return "an array of " + std::to_string(size) + (size == 1 ? " element" : " elements");
+    }
+    const auto size = value.get<TableValue>().size();
+    return "a table with " + std::to_string(size) + (size == 1 ? " entry" : " entries");
+}
+
+/** @internal @brief Describes the expected value at one level in ordinary language. */
+inline std::string parameter_type_name(const Type& type)
+{
+    if (type.holds<SingleType>())
+    {
+        const auto& kind = type.get<SingleType>().kind;
+        return (std::holds_alternative<IntKind>(kind) ? "an " : "a ") +
+               std::string{single_kind_to_str(kind)};
+    }
+    if (!type.holds<ArrayType>())
+        return "a table";
+    const auto& array = type.get<ArrayType>();
+    std::string result = "an array of ";
+    if (array.exact_elements)
+        result += std::to_string(*array.exact_elements) + " ";
+    if (array.element_type->holds<SingleType>())
+        result += single_kind_to_str(array.element_type->get<SingleType>().kind);
+    else
+        result += array.element_type->holds<ArrayType>() ? "array" : "table";
+    if (array.exact_elements != 1)
+        result += "s";
+    return result;
+}
+
+/** @internal @brief Formats a type mismatch shared by validation and conversion. */
+inline std::string type_mismatch(std::string_view path, std::string_view expected,
+                                 const Value& value)
+{
+    return value_location(path) + ": expected " + std::string{expected} + ", got " +
+           value_description(value) + ".";
+}
+
+/** @internal @brief Formats exact or inclusive array length requirements with the actual size. */
+inline std::string array_length_error(std::string_view path, std::size_t expected,
+                                      std::size_t actual, std::string_view qualifier = "")
+{
+    return value_location(path) + ": expected " + std::string{qualifier} +
+           std::to_string(expected) + (expected == 1 ? " element, got " : " elements, got ") +
+           std::to_string(actual) + ".";
+}
+
+/** @internal @brief Adds declared shape context without inventing a shape for ragged input. */
+inline std::string expected_shape(const std::vector<std::optional<std::size_t>>& dimensions)
+{
+    std::string result = "\n  Expected shape: [";
+    bool dynamic = false;
+    for (std::size_t axis = 0; axis < dimensions.size(); ++axis)
+    {
+        if (axis)
+            result += ", ";
+        if (dimensions[axis])
+            result += std::to_string(*dimensions[axis]);
+        else
+        {
+            result += "*";
+            dynamic = true;
+        }
+    }
+    return result + "]" + (dynamic ? " (* means any length)." : ".");
+}
+
+/** @internal @brief Extracts the contiguous array dimensions from a field's type for an error. */
+inline std::string expected_shape(const Type& type)
+{
+    std::vector<std::optional<std::size_t>> dimensions;
+    const Type* current = &type;
+    while (current->holds<ArrayType>())
+    {
+        const auto& array = current->get<ArrayType>();
+        dimensions.push_back(array.exact_elements);
+        current = array.element_type.get();
+    }
+    return expected_shape(dimensions);
+}
+
+/**
+ * @internal
+ * @brief Remembers the first extent and its location at each rectangular array depth.
+ * Schema validation and Tensor conversion share these checks. A non-rectangular
+ * array resets deeper observations for each child, allowing independent ragged
+ * subtrees while fully rectangular tensors share dimensions across all planes.
+ */
+struct ArrayShape
+{
+    struct Dimension
+    {
+        std::size_t size;
+        std::string path;
+    };
+    std::vector<Dimension> dimensions;
+
+    /** @brief Records an axis or reports the first array whose extent it must match. */
+    void observe(std::size_t depth, std::size_t size, std::string_view path)
+    {
+        if (depth == dimensions.size())
+            dimensions.push_back({size, std::string{path}});
+        else if (dimensions[depth].size != size)
+            throw ValueError(
+                value_location(path) + ": expected " + std::to_string(dimensions[depth].size) +
+                (dimensions[depth].size == 1 ? " element to match " : " elements to match ") +
+                value_location(dimensions[depth].path) + ", got " + std::to_string(size) +
+                ".\n  Arrays along this dimension must have "
+                "the same length.");
+    }
+
+    /** @brief Ends shared extent checks below a dimension whose children may differ. */
+    void reset_children(std::size_t depth)
+    {
+        if (dimensions.size() > depth + 1)
+            dimensions.resize(depth + 1);
+    }
+};
+
+/** @internal @brief Returns keys in stable order for schema checks and diagnostics. */
+inline std::vector<std::string> sorted_names(
+    const std::unordered_map<std::string, std::shared_ptr<Schema>>& values)
+{
+    std::vector<std::string> names;
+    names.reserve(values.size());
+    for (const auto& [name, value] : values) names.push_back(name);
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+/** @internal @brief Extends a table path without adding a dot before a root key. */
+inline std::string child_parameter_path(std::string_view parent, std::string_view child)
+{
+    // Dots and indices are structural; quote literal keys that would be ambiguous.
+    const bool simple = !child.empty() && std::all_of(child.begin(), child.end(),
+                                                      [](unsigned char ch)
+                                                      {
+                                                          return (ch >= 'a' && ch <= 'z') ||
+                                                                 (ch >= 'A' && ch <= 'Z') ||
+                                                                 (ch >= '0' && ch <= '9') ||
+                                                                 ch == '_' || ch == '-';
+                                                      });
+    if (!simple)
+        return std::string{parent} + "[" + quoted_text(child, child.size()) + "]";
+    if (parent.empty())
+        return std::string{child};
+    return std::string{parent} + "." + std::string{child};
+}
+}  // namespace tiny_schema::detail
 
 namespace tiny_schema
 {
@@ -1351,8 +1669,8 @@ T read_scalar(const Scalar& value, std::string_view name)
         const double source = read_scalar<double>(value, name);
         if (source < std::numeric_limits<T>::lowest() || source > std::numeric_limits<T>::max())
         {
-            throw Error("Value for '" + std::string{name} +
-                        "' is outside the range of the requested floating-point type.");
+            throw ValueError(value_location(name) + ": " + scalar_to_string(value) +
+                             " is outside the range of the requested floating-point type.");
         }
         return static_cast<T>(source);
     }
@@ -1362,8 +1680,8 @@ T read_scalar(const Scalar& value, std::string_view name)
         const auto source = read_scalar<std::int64_t>(value, name);
         if (!std::in_range<T>(source))
         {
-            throw Error("Value for '" + std::string{name} +
-                        "' is outside the range of the requested integral type.");
+            throw ValueError(value_location(name) + ": " + scalar_to_string(value) +
+                             " is outside the range of the requested integer type.");
         }
         return static_cast<T>(source);
     }
@@ -1376,7 +1694,9 @@ T read_scalar(const Scalar& value, std::string_view name)
         return std::get<T>(value);
     }
 
-    throw Error("Tried to use '" + std::string{name} + "' as an incompatible scalar type.");
+    throw ValueError(value_location(name) + ": expected " +
+                     parameter_type_name(Type::single(KindOf_t<T>{})) + ", got " +
+                     scalar_description(value) + ".");
 }
 
 }  // namespace detail
@@ -1482,68 +1802,6 @@ class Tensor
 /** @file
  * @brief Scalar and array constraint checks used by the single value-normalization traversal.
  */
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Moritz Sallermann
-
-
-/** @file
- * @brief Deterministic labels and paths for schema and value diagnostics.
- */
-
-namespace tiny_schema::detail
-{
-/** @internal @brief Sorts and joins labels for deterministic diagnostics. */
-inline std::string as_comma_separated_list(std::vector<std::string> values)
-{
-    std::sort(values.begin(), values.end());
-    std::string res;
-
-    for (std::size_t i = 0; i < values.size(); ++i)
-    {
-        if (i != 0)
-            res += ", ";
-        res += values[i];
-    }
-
-    return res;
-}
-
-/** @internal @brief Formats a scalar for error messages, quoting strings. */
-inline std::string scalar_to_string(const Scalar& scalar)
-{
-    return std::visit(
-        [](const auto& value) -> std::string
-        {
-            using T = std::decay_t<decltype(value)>;
-            if constexpr (std::is_same_v<T, std::string>)
-                return "'" + value + "'";
-            else if constexpr (std::is_same_v<T, bool>)
-                return value ? "true" : "false";
-            else
-                return std::to_string(value);
-        },
-        scalar);
-}
-
-/** @internal @brief Returns keys in stable order for schema checks and diagnostics. */
-inline std::vector<std::string> sorted_names(
-    const std::unordered_map<std::string, std::shared_ptr<Schema>>& values)
-{
-    std::vector<std::string> names;
-    names.reserve(values.size());
-    for (const auto& [name, value] : values) names.push_back(name);
-    std::sort(names.begin(), names.end());
-    return names;
-}
-
-/** @internal @brief Extends a table path without adding a dot before a root key. */
-inline std::string child_parameter_path(std::string_view parent, std::string_view child)
-{
-    if (parent.empty())
-        return std::string{child};
-    return std::string{parent} + "." + std::string{child};
-}
-}  // namespace tiny_schema::detail
 
 namespace tiny_schema::detail
 {
@@ -1564,11 +1822,14 @@ struct FieldConstraints
  * @brief Checks shape and constraints while producing owned, normalized values.
  * Defined after Schema. Normalize=false checks default shapes and scalar
  * constraints without allocating output values or running table validators.
+ * Failed input branches return placeholders; the shared report prevents those
+ * partial values from reaching table validators or escaping Config construction.
  */
 template <bool Normalize = true>
 inline std::conditional_t<Normalize, Value, void> normalize_value(
-    const Value& value, const Type& type, std::string_view path, const Field* field = nullptr,
-    const FieldConstraints* inherited = nullptr);
+    const Value& value, const Type& type, std::string_view path, ValidationErrors& errors,
+    const Field* field = nullptr, const FieldConstraints* inherited = nullptr,
+    ArrayShape* shape = nullptr, std::size_t depth = 0);
 
 /** @internal @brief Checks one scalar's declared kind and rejects non-finite floating values. */
 inline void validate_scalar(const SingleParameterKind& expected, const Scalar& scalar,
@@ -1576,9 +1837,9 @@ inline void validate_scalar(const SingleParameterKind& expected, const Scalar& s
 {
     const auto actual = raw_single_to_kind(scalar);
     if (!is_same_kind(expected, actual))
-        throw Error("Validation error for '" + std::string{path} + "': expected " +
-                    std::string{single_kind_to_str(expected)} + ", got " +
-                    std::string{single_kind_to_str(actual)});
+        throw ValueError(value_location(path) + ": expected " +
+                         parameter_type_name(Type::single(expected)) + ", got " +
+                         scalar_description(scalar) + ".");
     if (const auto* x = std::get_if<double>(&scalar))
     {
         static_assert(std::numeric_limits<double>::is_iec559 &&
@@ -1586,14 +1847,15 @@ inline void validate_scalar(const SingleParameterKind& expected, const Scalar& s
         // Bit inspection remains reliable when callers compile with -ffast-math.
         if ((std::bit_cast<std::uint64_t>(*x) & UINT64_C(0x7ff0000000000000)) ==
             UINT64_C(0x7ff0000000000000))
-            throw Error("Validation error for '" + std::string{path} +
-                        "': floating-point value must be finite");
+            throw ValueError(value_location(path) +
+                             ": expected a finite floating-point number, got " +
+                             scalar_to_string(scalar) + ".");
     }
 }
 
 /** @internal @brief Applies one field's allowed values and numeric bounds to one scalar leaf. */
 inline void validate_scalar_constraints(const Field& field, const Scalar& scalar,
-                                        std::string_view path)
+                                        std::string_view path, ValidationErrors& errors)
 {
     if (field.m_allowed_values &&
         std::find(field.m_allowed_values->begin(), field.m_allowed_values->end(), scalar) ==
@@ -1602,9 +1864,9 @@ inline void validate_scalar_constraints(const Field& field, const Scalar& scalar
         std::vector<std::string> allowed;
         for (const auto& entry : *field.m_allowed_values)
             allowed.push_back(scalar_to_string(entry));
-        throw Error("Validation error for '" + std::string{path} + "': expected one of [" +
-                    as_comma_separated_list(std::move(allowed)) + "], got " +
-                    scalar_to_string(scalar));
+        errors.add(value_location(path) + ": expected one of [" +
+                   as_comma_separated_list(std::move(allowed)) + "], got " +
+                   scalar_to_string(scalar) + ".");
     }
     if (!field.m_min && !field.m_max)
         return;
@@ -1618,39 +1880,36 @@ inline void validate_scalar_constraints(const Field& field, const Scalar& scalar
                 {
                     const auto bound = read_scalar<T>(*field.m_min, path);
                     if (field.m_min_exclusive ? x <= bound : x < bound)
-                        throw Error("Validation error for '" + std::string{path} +
-                                    (field.m_min_exclusive ? "': must be greater than "
-                                                           : "': below minimum value of ") +
-                                    std::to_string(bound));
+                        errors.add(value_location(path) + ": expected a value " +
+                                   (field.m_min_exclusive ? "> " : ">= ") +
+                                   scalar_to_string(*field.m_min) + ", got " +
+                                   scalar_to_string(scalar) + ".");
                 }
                 if (field.m_max)
                 {
                     const auto bound = read_scalar<T>(*field.m_max, path);
                     if (field.m_max_exclusive ? x >= bound : x > bound)
-                        throw Error("Validation error for '" + std::string{path} +
-                                    (field.m_max_exclusive ? "': must be less than "
-                                                           : "': above maximum value of ") +
-                                    std::to_string(bound));
+                        errors.add(value_location(path) + ": expected a value " +
+                                   (field.m_max_exclusive ? "< " : "<= ") +
+                                   scalar_to_string(*field.m_max) + ", got " +
+                                   scalar_to_string(scalar) + ".");
                 }
             }
             else
-                throw Error("Validation error for '" + std::string{path} +
-                            "': bounds require numeric parameters");
+                errors.add(value_location(path) + ": numeric bounds require a number, got " +
+                           scalar_description(scalar) + ".");
         },
         scalar);
 }
 
 /** @internal @brief Checks the declaring field's length limits without revisiting its elements. */
-inline void validate_array_length(const Field& field, std::size_t size, std::string_view path)
+inline void validate_array_length(const Field& field, std::size_t size, std::string_view path,
+                                  ValidationErrors& errors)
 {
     if (field.m_min_elements && size < static_cast<std::size_t>(*field.m_min_elements))
-        throw Error("Validation error for '" + std::string{path} +
-                    "': less than minimum number of elements, which is " +
-                    std::to_string(*field.m_min_elements));
+        errors.add(array_length_error(path, *field.m_min_elements, size, "at least "));
     if (field.m_max_elements && size > static_cast<std::size_t>(*field.m_max_elements))
-        throw Error("Validation error for '" + std::string{path} +
-                    "': more than maximum number of elements, which is " +
-                    std::to_string(*field.m_max_elements));
+        errors.add(array_length_error(path, *field.m_max_elements, size, "at most "));
 }
 }  // namespace tiny_schema::detail
 // SPDX-License-Identifier: MIT
@@ -1704,9 +1963,11 @@ struct Schema
      * @param validator Copyable callable accepting const Config&. Return normally
      *                  to accept; throw an exception to reject. Stored by value.
      * @return This schema, for chaining.
-     * @throws Error If validator is empty. During Config normalization, thrown
-     *               exceptions are nested inside Error with the table's path.
+     * @throws Error If validator is empty. During Config normalization, callback
+     *               failures join the validation report with their table path and causes.
      * Callbacks see defaults and validated children and run in registration order.
+     * A table with invalid fields or children skips its callbacks. Otherwise all
+     * callbacks run, including those after a failing callback on the same table.
      * They must not retain Config references and must tolerate separate validation
      * operations, such as a later binding conversion, invoking them again.
      * @code
@@ -1965,8 +2226,9 @@ inline void validate_field_definition(const Field& field, std::string_view path,
 
     if (field.m_default_value.has_value())
     {
+        ValidationErrors errors{false};
         normalize_value<false>(*field.m_default_value, field.m_type, field_path + " (default)",
-                               &field);
+                               errors, &field);
     }
 }
 
@@ -2370,11 +2632,11 @@ namespace tiny_schema::detail
 {
 // Defined after Config so callbacks can use its typed accessors.
 inline TableValue run_schema_validators(TableValue values, const Schema& schema,
-                                        std::string_view path);
+                                        std::string_view path, ValidationErrors& errors);
 
 /** @internal @brief Normalizes each table entry once, then runs this table's validators. */
 inline TableValue normalize_table_against_schema(const TableValue& raw_values, const Schema& schema,
-                                                 std::string_view path);
+                                                 std::string_view path, ValidationErrors& errors);
 
 /** @internal @brief Checks a discriminator and returns the selected schema without copying it. */
 inline const Schema& select_tagged_schema(const TableValue& table, const TaggedTableType& tagged,
@@ -2383,35 +2645,73 @@ inline const Schema& select_tagged_schema(const TableValue& table, const TaggedT
     const auto it = table.find(tagged.discriminator);
     if (it == table.end() || !it->second.holds<Scalar>() ||
         !std::holds_alternative<std::string>(it->second.get<Scalar>()))
-        throw Error("Tagged table '" + std::string{path} + "' needs a string discriminator '" +
-                    tagged.discriminator + "'");
+        throw ValueError("Tagged table '" + std::string{path} + "' needs a string discriminator '" +
+                         tagged.discriminator + "'");
     const auto& tag = std::get<std::string>(it->second.get<Scalar>());
     const auto alternative = tagged.alternatives.find(tag);
     if (alternative == tagged.alternatives.end())
-        throw Error("Unknown tag '" + tag + "' for tagged table '" + std::string{path} +
-                    "'. Available tags: [" +
-                    as_comma_separated_list(sorted_names(tagged.alternatives)) + "]");
+        throw ValueError("Unknown tag '" + tag + "' for tagged table '" + std::string{path} +
+                         "'. Available tags: [" +
+                         as_comma_separated_list(sorted_names(tagged.alternatives)) + "]");
     return *alternative->second;
 }
 
 template <bool Normalize>
-inline std::conditional_t<Normalize, Value, void> normalize_value(const Value& value,
-                                                                  const Type& type,
-                                                                  std::string_view path,
-                                                                  const Field* field,
-                                                                  const FieldConstraints* inherited)
+inline std::conditional_t<Normalize, Value, void> normalize_value(
+    const Value& value, const Type& type, std::string_view path, ValidationErrors& errors,
+    const Field* field, const FieldConstraints* inherited, ArrayShape* shape, std::size_t depth)
 {
+    if (!shape && type.holds<ArrayType>())
+    {
+        // One observation set per array field, shared through its recursive walk.
+        // Only this boundary appends shape context, so errors remain concise.
+        ArrayShape observed;
+        const auto first_error = errors.messages.size();
+        try
+        {
+            if constexpr (Normalize)
+            {
+                auto result =
+                    normalize_value(value, type, path, errors, field, inherited, &observed, 0);
+                if (errors.messages.size() != first_error && scalar_leaf_kind(type))
+                {
+                    const auto context = expected_shape(type);
+                    for (auto i = first_error; i < errors.messages.size(); ++i)
+                        errors.messages[i] += context;
+                }
+                return result;
+            }
+            else
+                return normalize_value<false>(value, type, path, errors, field, inherited,
+                                              &observed, 0);
+        }
+        catch (const ValueError& error)
+        {
+            if (scalar_leaf_kind(type))
+                throw ValueError(format_error(error) + expected_shape(type));
+            throw;
+        }
+    }
     if (type.holds<SingleType>())
     {
-        if (!value.holds<Scalar>())
-            throw Error("Validation error for '" + std::string{path} + "': expected single, got " +
-                        raw_value_type_name(value));
+        if (!errors.check(
+                [&]
+                {
+                    if (!value.holds<Scalar>())
+                        throw ValueError(type_mismatch(path, parameter_type_name(type), value));
+                    validate_scalar(type.get<SingleType>().kind, value.get<Scalar>(), path);
+                }))
+        {
+            if constexpr (Normalize)
+                return Value{};
+            else
+                return;
+        }
         const auto& scalar = value.get<Scalar>();
-        validate_scalar(type.get<SingleType>().kind, scalar, path);
         if (field)
-            validate_scalar_constraints(*field, scalar, path);
+            validate_scalar_constraints(*field, scalar, path, errors);
         for (auto constraints = inherited; constraints; constraints = constraints->parent)
-            validate_scalar_constraints(*constraints->field, scalar, path);
+            validate_scalar_constraints(*constraints->field, scalar, path, errors);
         if constexpr (Normalize)
             return value;
         else
@@ -2420,41 +2720,43 @@ inline std::conditional_t<Normalize, Value, void> normalize_value(const Value& v
     if (type.holds<ArrayType>())
     {
         if (!value.holds<ArrayValue>())
-            throw Error("Validation error for '" + std::string{path} + "': expected array, got " +
-                        raw_value_type_name(value));
+        {
+            errors.add(type_mismatch(path, parameter_type_name(type), value));
+            if constexpr (Normalize)
+                return Value{};
+            else
+                return;
+        }
         const auto& array = value.get<ArrayValue>();
         const auto& declaration = type.get<ArrayType>();
         if (declaration.exact_elements && array.size() != *declaration.exact_elements)
-            throw Error("Validation error for '" + std::string{path} + "': expected " +
-                        std::to_string(*declaration.exact_elements) + " elements, got " +
-                        std::to_string(array.size()));
+            errors.add(array_length_error(path, *declaration.exact_elements, array.size()));
         if (field)
-            validate_array_length(*field, array.size(), path);
+            validate_array_length(*field, array.size(), path, errors);
+        // Explicit lengths take precedence over a length inferred from another row.
+        // Record the declared extent even for a short row, avoiding misleading
+        // inferred-length errors on later rows while still checking all elements.
+        errors.check(
+            [&]
+            { shape->observe(depth, declaration.exact_elements.value_or(array.size()), path); });
         const FieldConstraints constraints{field, inherited};
         const auto* element_field = field ? field->m_array_element_field.get() : nullptr;
-        std::optional<std::size_t> width;
         ArrayValue result;
         if constexpr (Normalize)
             result.reserve(array.size());
         for (std::size_t index = 0; index < array.size(); ++index)
         {
-            if (declaration.rectangular && declaration.element_type->holds<ArrayType>() &&
-                array[index].holds<ArrayValue>())
-            {
-                const auto size = array[index].get<ArrayValue>().size();
-                if (width && *width != size)
-                    throw Error("Validation error for '" + std::string{path} +
-                                "': nested arrays are not rectangular");
-                width = size;
-            }
+            if (!declaration.rectangular)
+                shape->reset_children(depth);
             const auto element_path = std::string{path} + "[" + std::to_string(index) + "]";
             if constexpr (Normalize)
-                result.push_back(normalize_value(array[index], *declaration.element_type,
-                                                 element_path, element_field,
-                                                 field ? &constraints : inherited));
+                result.push_back(normalize_value(
+                    array[index], *declaration.element_type, element_path, errors, element_field,
+                    field ? &constraints : inherited, shape, depth + 1));
             else
                 normalize_value<false>(array[index], *declaration.element_type, element_path,
-                                       element_field, field ? &constraints : inherited);
+                                       errors, element_field, field ? &constraints : inherited,
+                                       shape, depth + 1);
         }
         if constexpr (Normalize)
             return Value{std::move(result)};
@@ -2462,25 +2764,49 @@ inline std::conditional_t<Normalize, Value, void> normalize_value(const Value& v
             return;
     }
     if (!value.holds<TableValue>())
-        throw Error("Validation error for '" + std::string{path} + "': expected table, got " +
-                    raw_value_type_name(value));
+    {
+        errors.add(type_mismatch(path, "a table", value));
+        if constexpr (Normalize)
+            return Value{};
+        else
+            return;
+    }
     const auto& table = value.get<TableValue>();
-    const auto& schema = type.holds<TaggedTableType>()
-                             ? select_tagged_schema(table, type.get<TaggedTableType>(), path)
-                             : *type.get<TableType>().schema;
+    const Schema* schema = nullptr;
+    if (!errors.check(
+            [&]
+            {
+                schema = type.holds<TaggedTableType>()
+                             ? &select_tagged_schema(table, type.get<TaggedTableType>(), path)
+                             : type.get<TableType>().schema.get();
+            }))
+    {
+        if constexpr (Normalize)
+            return Value{};
+        else
+            return;
+    }
     // Table children start their own field constraints; array bounds never cross into tables.
     if constexpr (Normalize)
-        return Value{normalize_table_against_schema(table, schema, path)};
+        return Value{normalize_table_against_schema(table, *schema, path, errors)};
 }
 
 inline TableValue normalize_table_against_schema(const TableValue& raw_values, const Schema& schema,
-                                                 std::string_view path)
+                                                 std::string_view path, ValidationErrors& errors)
 {
+    // This table may still be valid when an earlier sibling failed. Only its own
+    // subtree's errors prevent callbacks from observing a partial configuration.
+    const auto first_error = errors.messages.size();
     if (schema.tagged)
     {
-        auto values = normalize_table_against_schema(
-            raw_values, select_tagged_schema(raw_values, *schema.tagged, path), path);
-        return run_schema_validators(std::move(values), schema, path);
+        const Schema* selected = nullptr;
+        if (!errors.check([&]
+                          { selected = &select_tagged_schema(raw_values, *schema.tagged, path); }))
+            return {};
+        auto values = normalize_table_against_schema(raw_values, *selected, path, errors);
+        if (errors.messages.size() != first_error)
+            return values;
+        return run_schema_validators(std::move(values), schema, path, errors);
     }
 
     TableValue values_out{};
@@ -2499,18 +2825,14 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
         else if (desc.m_optional)
             continue;
         else
-            throw Error("Missing required parameter '" + field_path + "' of type `" +
-                        parameter_type_name(desc.m_type) + "`");
+        {
+            errors.add(field_path + ": missing required value; expected " +
+                       parameter_type_name(desc.m_type) + ".");
+            continue;
+        }
 
-        try
-        {
-            values_out.emplace(desc.m_name,
-                               normalize_value(*value, desc.m_type, field_path, &desc));
-        }
-        catch (...)
-        {
-            std::throw_with_nested(Error("Error while parsing parameter '" + field_path + "'"));
-        }
+        values_out.emplace(desc.m_name,
+                           normalize_value(*value, desc.m_type, field_path, errors, &desc));
     }
 
     // Declared entries are already normalized. Sort only the remaining entries,
@@ -2530,21 +2852,23 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
             std::vector<std::string> known_names;
             known_names.reserve(schema.fields.size());
             for (const auto& field : schema.fields) known_names.push_back(field.m_name);
-            throw Error("Unknown parameter '" + child_parameter_path(path, name) +
-                        "'. Known parameters are: [" +
-                        as_comma_separated_list(std::move(known_names)) + "]");
+            errors.add("Unknown parameter '" + child_parameter_path(path, name) +
+                       "'. Known parameters are: [" +
+                       as_comma_separated_list(std::move(known_names)) + "]");
+            continue;
         }
 
         if (schema.extra_entry_field.has_value())
         {
             const auto entry_path = child_parameter_path(path, name);
-            values_out.emplace(name, normalize_value(value, schema.extra_entry_field->m_type,
-                                                     entry_path, &*schema.extra_entry_field));
+            values_out.emplace(
+                name, normalize_value(value, schema.extra_entry_field->m_type, entry_path, errors,
+                                      &*schema.extra_entry_field));
         }
         else if (schema.extra_entry_type.has_value())
         {
             values_out.emplace(name, normalize_value(value, schema.extra_entry_type.value(),
-                                                     child_parameter_path(path, name)));
+                                                     child_parameter_path(path, name), errors));
         }
         else
         {
@@ -2552,7 +2876,9 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
         }
     }
 
-    return run_schema_validators(std::move(values_out), schema, path);
+    if (errors.messages.size() != first_error)
+        return values_out;
+    return run_schema_validators(std::move(values_out), schema, path, errors);
 }
 
 /** @internal @brief Checks the schema definition and reports full diagnostic chains at the Config
@@ -2563,13 +2889,20 @@ inline TableValue normalize_config_values(const TableValue& raw_values, const Sc
     try
     {
         schema.validate();
-        return normalize_table_against_schema(raw_values, schema, path);
+        ValidationErrors errors;
+        auto values = normalize_table_against_schema(raw_values, schema, path, errors);
+        errors.throw_if_any();
+        return values;
+    }
+    catch (const ValueError&)
+    {
+        throw;
     }
     catch (const std::exception& error)
     {
         // Config is the validation boundary. Store the complete nested report in the
         // exception message so callers can log error.what() without extra boilerplate.
-        throw Error(format_error(error));
+        throw ValueError(format_error(error));
     }
 }
 
@@ -2645,8 +2978,9 @@ class ValueView
      *
      * Defaults return owned values; custom converters must document any borrowing.
      * No schema is inferred or applied by the view itself.
-     * @throws Error Wraps converter exceptions with this path; format_error()
-     *               includes the original nested cause.
+     * @throws Error For conversion failure. Library diagnostics already carry the
+     *               failing path; user exceptions are wrapped once with this path.
+     *               format_error() includes the original nested cause.
      * @code
      * auto count = config["count"].as<int>();
      * auto child = config["child"].as<Child>(child_binding);
@@ -2665,9 +2999,14 @@ class ValueView
             else
                 return converter<T>{}.read(*this, conversion);
         }
+        catch (const detail::ValueError&)
+        {
+            throw;
+        }
         catch (...)
         {
-            std::throw_with_nested(Error("Error converting value '" + path_ + "'"));
+            std::throw_with_nested(
+                detail::ValueError(detail::value_location(path_) + ": conversion failed."));
         }
     }
 
@@ -2866,7 +3205,7 @@ class TableView
         const auto it = values_->find(std::string{key});
         auto path = detail::child_parameter_path(path_, key);
         if (it == values_->end())
-            throw Error("Missing table entry '" + path + "'");
+            throw detail::ValueError(path + ": missing table entry.");
         return ValueView(it->second, std::move(path));
     }
     /**
@@ -2959,14 +3298,14 @@ class TableView
 inline ArrayView ValueView::as_array() const
 {
     if (!value_->holds<ArrayValue>())
-        throw Error("Expected an array at '" + path_ + "'");
+        throw detail::ValueError(detail::type_mismatch(path_, "an array", *value_));
     return ArrayView(value_->get<ArrayValue>(), path_);
 }
 
 inline TableView ValueView::as_table() const
 {
     if (!value_->holds<TableValue>())
-        throw Error("Expected a table at '" + path_ + "'");
+        throw detail::ValueError(detail::type_mismatch(path_, "a table", *value_));
     return TableView(value_->get<TableValue>(), path_);
 }
 
@@ -3128,8 +3467,13 @@ struct Config
      * Checks the schema definition, fills defaults, validates nested tables, then
      * runs cross-field validators on normalized values. Missing required entries
      * and undeclared keys in a closed schema are rejected.
-     * @throws Error On an invalid schema or input. Validator failures are nested
-     *               inside Error; use format_error() to include their causes.
+     * Independent input failures are collected in declaration/index order, with
+     * map and extra keys sorted. Invalid branches skip dependent checks; validators
+     * run only on tables whose fields and children passed validation. Every validator
+     * on such a table runs even if an earlier callback rejects it.
+     * @throws Error With the complete validation report in what(), including validator
+     *               cause messages. Invalid schema declarations fail immediately.
+     *               No partially validated Config is returned.
      * @code
      * Config config(make_table({{"steps", 10}}),
      *               Schema{Field::Int("steps").min(0)}, "simulation");
@@ -3167,7 +3511,7 @@ struct Config
      */
     ValueView operator[](std::string_view name) const&
     {
-        return ValueView(at(name), std::string{name});
+        return ValueView(at(name), detail::child_parameter_path("", name));
     }
     ValueView operator[](std::string_view) const&& = delete;
 
@@ -3194,7 +3538,8 @@ struct Config
     template <typename T, typename Converter = converter<T>>
     T get(std::string_view name, const Converter& conversion = {}) const
     {
-        return ValueView(at(name), std::string{name}).template as<T>(conversion);
+        return ValueView(at(name), detail::child_parameter_path("", name))
+            .template as<T>(conversion);
     }
 
     /**
@@ -3210,7 +3555,8 @@ struct Config
         const auto it = values_.find(std::string{name});
         if (it == values_.end())
         {
-            throw Error("Missing validated parameter '" + std::string{name} + "'");
+            throw detail::ValueError(detail::child_parameter_path("", name) +
+                                     ": missing configuration entry.");
         }
         return it->second;
     }
@@ -3286,13 +3632,14 @@ struct Config
     friend class TaggedBinding;
 
     friend TableValue detail::run_schema_validators(TableValue values, const Schema& schema,
-                                                    std::string_view path);
+                                                    std::string_view path,
+                                                    detail::ValidationErrors& errors);
 };
 
-/** @internal @brief Runs table callbacks once after field normalization, preserving nested causes.
+/** @internal @brief Runs every callback on a valid table, collecting each complete cause chain.
  */
 inline TableValue detail::run_schema_validators(TableValue values, const Schema& schema,
-                                                std::string_view path)
+                                                std::string_view path, ValidationErrors& errors)
 {
     if (schema.validators.empty())
         return values;
@@ -3301,16 +3648,19 @@ inline TableValue detail::run_schema_validators(TableValue values, const Schema&
     Config config(std::move(values));
     for (const auto& validator : schema.validators)
     {
-        try
-        {
-            validator(config);
-        }
-        catch (...)
-        {
-            std::throw_with_nested(
-                Error("Error while validating table '" +
-                      (path.empty() ? std::string{"<root>"} : std::string{path}) + "'"));
-        }
+        errors.check(
+            [&]
+            {
+                try
+                {
+                    validator(config);
+                }
+                catch (...)
+                {
+                    std::throw_with_nested(
+                        ValueError("Error while validating table '" + value_location(path) + "'"));
+                }
+            });
     }
 
     return std::move(config.values_);
@@ -3385,7 +3735,9 @@ struct converter<T>
     T read(ValueView view) const
     {
         if (!view.value().holds<Scalar>())
-            throw Error("Expected a scalar at '" + std::string{view.path()} + "'");
+            throw detail::ValueError(detail::type_mismatch(
+                view.path(), detail::parameter_type_name(Type::single(detail::KindOf_t<T>{})),
+                view.value()));
         return detail::read_scalar<T>(view.value().get<Scalar>(), view.path());
     }
     /**
@@ -3501,7 +3853,7 @@ struct converter<Scalar>
     Scalar read(ValueView view) const
     {
         if (!view.value().holds<Scalar>())
-            throw Error("Expected a scalar at '" + std::string{view.path()} + "'");
+            throw detail::ValueError(detail::type_mismatch(view.path(), "a scalar", view.value()));
         return view.value().get<Scalar>();
     }
     /**
@@ -3565,14 +3917,26 @@ struct converter<T>
      * @brief Delegates table conversion to the domain type's static factory.
      * @param view Borrowed table to copy into the Config passed to T::from_config().
      * @return T as returned by the domain factory.
-     * @throws Error If view is not a table. Factory exceptions propagate unchanged.
+     * @throws Error If view is not a table or the factory fails. Factory exceptions
+     *               are nested with the input location, even when the factory uses
+     *               its own Config and therefore reports relative field paths.
      * Does not call T::schema(). The factory controls validation and must not retain
      * references to the temporary Config passed to it.
      */
     T read(ValueView view) const
         requires detail::ConstructibleFromConfig<T>
     {
-        return T::from_config(converter<Config>{}.read(view));
+        const auto config = converter<Config>{}.read(view);
+        try
+        {
+            return T::from_config(config);
+        }
+        catch (...)
+        {
+            // This is an application construction boundary, not container traversal.
+            std::throw_with_nested(
+                detail::ValueError(detail::value_location(view.path()) + ": construction failed."));
+        }
     }
     /**
      * @brief Delegates serialization to the domain object's to_config() method.
@@ -3608,7 +3972,7 @@ struct converter<Tensor<T, Rank>>
     Tensor<T, Rank> read(ValueView view) const
         requires(std::is_arithmetic_v<T> || std::same_as<T, std::string>)
     {
-        std::array<std::optional<std::size_t>, Rank> dimensions{};
+        detail::ArrayShape observed;
         std::vector<T> data;
         // Each depth shares one extent across all rows; leaves use scalar converters.
         auto visit = [&](ValueView current, std::size_t depth, auto&& self) -> void
@@ -3618,18 +3982,33 @@ struct converter<Tensor<T, Rank>>
                 data.push_back(current.template as<T>());
                 return;
             }
+            if (!current.value().holds<ArrayValue>())
+            {
+                // Describe the remaining array levels only on the failure path.
+                Type expected = Type::single(detail::KindOf_t<T>{});
+                for (std::size_t axis = depth; axis < Rank; ++axis)
+                    expected = Type::array(std::move(expected));
+                throw detail::ValueError(detail::type_mismatch(
+                    current.path(), detail::parameter_type_name(expected), current.value()));
+            }
             const auto entries = current.as_array();
-            if (!dimensions[depth].has_value())
-                dimensions[depth] = entries.size();
-            else if (*dimensions[depth] != entries.size())
-                throw Error("Tensor dimension " + std::to_string(depth) + " at '" +
-                            std::string{current.path()} + "' is not rectangular");
+            observed.observe(depth, entries.size(), current.path());
             for (auto entry : entries) self(entry, depth + 1, self);
         };
-        visit(view, 0, visit);
+        try
+        {
+            visit(view, 0, visit);
+        }
+        catch (const detail::ValueError& error)
+        {
+            throw detail::ValueError(
+                format_error(error) +
+                detail::expected_shape(std::vector<std::optional<std::size_t>>(Rank)));
+        }
         typename Tensor<T, Rank>::shape_type shape{};
         for (std::size_t dimension = 0; dimension < Rank; ++dimension)
-            shape[dimension] = dimensions[dimension].value_or(0);
+            shape[dimension] =
+                dimension < observed.dimensions.size() ? observed.dimensions[dimension].size : 0;
         return Tensor<T, Rank>{shape, std::move(data)};
     }
 
@@ -3718,7 +4097,7 @@ struct converter<std::array<T, N>>
     {
         const auto array = view.as_array();
         if (array.size() != N)
-            throw Error("Wrong array length at '" + std::string{view.path()} + "'");
+            throw detail::ValueError(detail::array_length_error(view.path(), N, array.size()));
         return [&]<std::size_t... I>(std::index_sequence<I...>)
         {
             return container_type{array[I].template as<T>(conversion)...};
@@ -4120,6 +4499,8 @@ class RecordBinding
      *
      * The callback receives normalized values after defaults and nested validation.
      * It runs when the schema is used, including from_config() and to_config().
+     * Callbacks run only after this table's fields and children pass validation;
+     * failures from all callbacks on that table are collected in one Error report.
      * Throw to reject a config; schema validation preserves the cause inside Error.
      * Callbacks are owned, must be copyable, and must tolerate repeated validation.
      * @throws Error If the callback is empty.
@@ -4140,8 +4521,9 @@ class RecordBinding
      * @brief Implements the converter read operation for this record.
      * @param view Borrowed table to normalize; its path prefixes diagnostics.
      * @return An owning T constructed from values validated by this binding.
-     * @throws Error For a non-table, invalid data, or unavailable automatic
-     *               construction. User construction/accessor exceptions may propagate.
+     * @throws Error For a non-table, invalid data, or construction failure.
+     *               Construction/accessor exceptions are nested with the record
+     *               location; format_error() includes their original cause.
      * The view is used only during the call. Custom constructors must not retain
      * references to their temporary Config. Config::get<T>(name, binding) and
      * nested binding fields call this operation; direct Config input uses from_config().
@@ -4150,7 +4532,16 @@ class RecordBinding
     {
         view.as_table();
         const Config validated(view.value().get<TableValue>(), schema_, std::string{view.path()});
-        return construct_normalized(validated);
+        try
+        {
+            return construct_normalized(validated);
+        }
+        catch (...)
+        {
+            // Construction reads relative Config paths; retain the enclosing record location.
+            std::throw_with_nested(
+                detail::ValueError(detail::value_location(view.path()) + ": construction failed."));
+        }
     }
 
     /**
@@ -4363,8 +4754,11 @@ class TaggedBinding
      * @return This binding, for chaining; callbacks run in the order added.
      *
      * Runs after the selected case's schema validators during loading, saving,
-     * and direct use of schema(). Callbacks are owned and must be copyable and
-     * safe to run repeatedly. Throw to reject a config through the Error mechanism.
+     * and direct use of schema(). Callbacks run only if the selected payload
+     * passed validation. Failures from all
+     * callbacks on this tagged binding are collected in one Error report.
+     * Callbacks are owned, must be copyable, and must be safe to run repeatedly.
+     * Throw to reject a config through the Error mechanism.
      * @throws Error If the callback is empty.
      */
     TaggedBinding& add_validator(std::function<void(const Config&)> validator)
@@ -4414,15 +4808,24 @@ class TaggedBinding
      * @param view Borrowed table with discriminator and payload; path is used in errors.
      * @return A unique_ptr<Base> owning the selected concrete object.
      * @throws Error For a non-table, missing/unknown tag, invalid payload, or no cases.
-     * Case construction exceptions may propagate. Used by
+     * Case construction exceptions are nested with the input location. Used by
      * config.get<std::unique_ptr<Base>>(name, binding); the view is not retained.
      */
     std::unique_ptr<Base> read(ValueView view) const
     {
         require_cases();
         view.as_table();
-        return construct_normalized(
-            Config(view.value().get<TableValue>(), schema_, std::string{view.path()}));
+        Config validated(view.value().get<TableValue>(), schema_, std::string{view.path()});
+        try
+        {
+            return construct_normalized(std::move(validated));
+        }
+        catch (...)
+        {
+            // Case construction uses a payload Config whose field paths are relative.
+            std::throw_with_nested(
+                detail::ValueError(detail::value_location(view.path()) + ": construction failed."));
+        }
     }
 
     /**
@@ -4646,9 +5049,9 @@ T load(std::string_view filename, const Schema& schema, const Conversion& conver
 {
     try
     {
-        Config config(from_file(filename), schema, std::string{filename});
+        Config config(from_file(filename), schema);
         const Value value{std::move(config).values()};
-        return ValueView(value, std::string{filename}).template as<T>(conversion);
+        return ValueView(value).template as<T>(conversion);
     }
     catch (...)
     {
@@ -4688,7 +5091,7 @@ auto load_binding(std::string_view filename, const Binding& binding)
     try
     {
         const Value value{from_file(filename)};
-        return binding.read(ValueView(value, std::string{filename}));
+        return binding.read(ValueView(value));
     }
     catch (...)
     {

@@ -7,6 +7,7 @@
  * @brief Owning tensors and scalar range checks shared by validation and converters.
  */
 #include "field.hpp"
+#include "diagnostics.hpp"
 
 namespace tiny_schema
 {
@@ -27,8 +28,8 @@ T read_scalar(const Scalar& value, std::string_view name)
         const double source = read_scalar<double>(value, name);
         if (source < std::numeric_limits<T>::lowest() || source > std::numeric_limits<T>::max())
         {
-            throw Error("Value for '" + std::string{name} +
-                        "' is outside the range of the requested floating-point type.");
+            throw ValueError(value_location(name) + ": " + scalar_to_string(value) +
+                             " is outside the range of the requested floating-point type.");
         }
         return static_cast<T>(source);
     }
@@ -38,8 +39,8 @@ T read_scalar(const Scalar& value, std::string_view name)
         const auto source = read_scalar<std::int64_t>(value, name);
         if (!std::in_range<T>(source))
         {
-            throw Error("Value for '" + std::string{name} +
-                        "' is outside the range of the requested integral type.");
+            throw ValueError(value_location(name) + ": " + scalar_to_string(value) +
+                             " is outside the range of the requested integer type.");
         }
         return static_cast<T>(source);
     }
@@ -52,7 +53,9 @@ T read_scalar(const Scalar& value, std::string_view name)
         return std::get<T>(value);
     }
 
-    throw Error("Tried to use '" + std::string{name} + "' as an incompatible scalar type.");
+    throw ValueError(value_location(name) + ": expected " +
+                     parameter_type_name(Type::single(KindOf_t<T>{})) + ", got " +
+                     scalar_description(value) + ".");
 }
 
 }  // namespace detail
