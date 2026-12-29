@@ -1244,7 +1244,7 @@ ctest --test-dir build --output-on-failure
 ./build/tiny_schema_simulation examples/simulation.toml effective.toml
 ```
 
-All three build options default to `OFF`. Tests reuse or fetch doctest v2.4.11
+Build options default to `OFF`. Tests reuse or fetch doctest v2.4.11
 and cover validation, signed 64-bit boundaries, typed loading and writing,
 nested round trips, the simulation example, file I/O failures, and use from
 multiple translation units. `TINY_SCHEMA_BUILD_SINGLE_HEADER_TEST` compiles
@@ -1261,3 +1261,56 @@ cmake -S . -B build -DTINY_SCHEMA_BUILD_TESTS=ON \
 The doctest path is only needed when building tests without an installed doctest
 package or target. Both paths should point to dependency source roots containing
 their `CMakeLists.txt` files.
+
+### Randomized and fuzz tests
+
+The normal test suite replays `tests/fuzz_corpus` and runs 3,000 reproducible
+generated cases. A failure reports the fixed random seed and trial number; rerunning
+the test reproduces it. These tests run on GCC, Clang, and MSVC without a fuzzing
+runtime.
+
+The properties check:
+
+- Integer tensor acceptance, shape, row-major contents, and round trips for ranks 1–4,
+  including empty axes, fixed/dynamic extents, wrong types, and ragged input.
+  A separate breadth-first reference checks complete tensor levels independently
+  of the library's validation and conversion helpers.
+- Default insertion and normalization idempotence for nested tables, arrays,
+  maps, and tagged schemas; input values must remain unchanged.
+- Identical results and diagnostics after changing table insertion order.
+- Complete, ordered error aggregation and the execution/skipping of validators.
+
+The generator mixes known-valid inputs, mutations of valid inputs, and arbitrary
+value trees. Arbitrary subtrees are bounded to 128 nodes and five container levels;
+generated tensors have ranks 1–4 and extents from zero to three. Coverage targets the format-independent
+validation/conversion API. This adds evidence of correctness within those bounds.
+
+For coverage-guided fuzzing, use Unix Clang with its libFuzzer and compiler-rt
+runtimes installed (on Ubuntu: `clang` and `libclang-rt-dev`):
+
+```sh
+cmake -S . -B build-fuzz -DCMAKE_CXX_COMPILER=clang++ \
+  -DTINY_SCHEMA_BUILD_FUZZER=ON
+cmake --build build-fuzz --parallel 2
+ctest --test-dir build-fuzz --output-on-failure
+./build-fuzz/tiny_schema_fuzz_validation build-fuzz/fuzz_corpus \
+  -max_total_time=60 -max_len=512 -timeout=5 -artifact_prefix=build-fuzz/
+```
+
+The target runs the same properties with AddressSanitizer and UndefinedBehaviorSanitizer;
+sanitizer failures stop execution. CMake copies the seed corpus into the build
+directory, where libFuzzer saves inputs that exercise new paths. CTest runs a
+bounded 1,000-run smoke test. CI additionally runs a 30-second fuzzing session and
+uploads failing inputs as `fuzz-reproducers` artifacts. The fuzz target does not
+require doctest and its compiler flags do not affect applications linking the library.
+
+On a crash or property failure, replay the saved input directly:
+
+```sh
+./build-fuzz/tiny_schema_fuzz_validation build-fuzz/crash-INPUT_ID
+```
+
+The bytes encode generator choices, not TOML. After fixing a failure, add its
+reproducer to `tests/fuzz_corpus` so the normal test suite also checks it. See the
+[LLVM libFuzzer documentation](https://llvm.org/docs/LibFuzzer.html) for corpus
+management and crash minimization.

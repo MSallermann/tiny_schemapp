@@ -59,6 +59,7 @@ if(TINY_SCHEMA_BUILD_TESTS)
         tests/test_main.cpp
         tests/test_schema.cpp
         tests/test_diagnostics.cpp
+        tests/test_properties.cpp
         tests/test_conversion_callbacks.cpp
         tests/test_bindings.cpp
         tests/test_converters.cpp
@@ -73,4 +74,25 @@ if(TINY_SCHEMA_BUILD_TESTS)
     )
     target_link_libraries(tiny_schema_tests PRIVATE tiny_schema::tiny_schema doctest::doctest)
     add_test(NAME tiny_schema COMMAND tiny_schema_tests)
+endif()
+
+option(TINY_SCHEMA_BUILD_FUZZER "Build the Clang/libFuzzer validation target with sanitizers" OFF)
+if(TINY_SCHEMA_BUILD_FUZZER)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR MSVC OR NOT UNIX)
+        message(FATAL_ERROR "TINY_SCHEMA_BUILD_FUZZER requires Unix Clang with libFuzzer and compiler-rt")
+    endif()
+    add_executable(tiny_schema_fuzz_validation tests/fuzz_validation.cpp)
+    target_link_libraries(tiny_schema_fuzz_validation PRIVATE tiny_schema::tiny_schema)
+    target_compile_options(tiny_schema_fuzz_validation PRIVATE
+        -g -O1 -fno-omit-frame-pointer
+        -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all)
+    target_link_options(tiny_schema_fuzz_validation PRIVATE
+        -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all)
+    # libFuzzer grows its first corpus directory. Keep generated inputs in the build tree.
+    file(COPY tests/fuzz_corpus DESTINATION "${CMAKE_CURRENT_BINARY_DIR}")
+    enable_testing()
+    add_test(NAME tiny_schema_fuzz_smoke COMMAND tiny_schema_fuzz_validation
+        -runs=1000 -seed=1 -max_len=512 -timeout=5
+        "${CMAKE_CURRENT_BINARY_DIR}/fuzz_corpus")
+    set_tests_properties(tiny_schema_fuzz_smoke PROPERTIES TIMEOUT 90)
 endif()
