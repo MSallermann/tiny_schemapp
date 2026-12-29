@@ -59,6 +59,7 @@ if(TINY_SCHEMA_BUILD_TESTS)
         tests/test_main.cpp
         tests/test_schema.cpp
         tests/test_factories.cpp
+        tests/test_bindings.cpp
         tests/test_bounds.cpp
         tests/test_toml.cpp
         tests/test_writing.cpp

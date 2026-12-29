@@ -145,6 +145,103 @@ tiny_schema::toml::write_file(settings, "effective.toml");
 The writer calls `to_config()`. `make_table` handles ordinary C++ values and
 recurses through containers and other objects with `to_config()`.
 
+## Explicit bindings
+
+Bindings keep field declarations and serialization together without registration,
+macros, or reflection. Getters can be lambdas or member pointers; their results use
+the same `to_value` conversions as `make_table`.
+
+```cpp
+struct Point { int x, y; };
+
+auto point_binding = tiny_schema::bind<Point>()
+    .field(Field::Int("x").min(0), &Point::x)
+    .field(Field::Int("y").min(0), &Point::y);
+
+Schema schema = point_binding.schema();
+Config config = point_binding.to_config(Point{1, 2});
+Point point = point_binding.from_config(config);
+```
+
+Writable member bindings infer loading as well as serialization. Loading
+creates `T{}` and assigns each member from its named config field, independent of
+field declaration order. The C++ member type supplies the conversion type.
+Supported types include scalars, `std::vector`, `std::array`, `Tensor`, string-keyed
+`std::map` / `std::unordered_map`, and table values (`Config` or `TableValue`).
+Containers can be nested and contain domain types. Missing optional fields retain
+their default-initialized values. See the [field-shape examples](docs/reference.md#arrays-tensors-maps-and-tables).
+
+For properties or private storage, provide a getter and setter:
+
+```cpp
+auto binding = tiny_schema::bind<Settings>()
+    .field(Field::Int("count").min(1), &Settings::count, &Settings::set_count)
+    .field(Field::String("label"),
+           [](const Settings& s) { return s.label(); },
+           [](Settings& s, std::string label) { s.set_label(std::move(label)); });
+```
+
+The getter's return type determines the value conversion. Setters receive the
+object and the converted value, or can be member functions taking the value.
+Loading validates the config before calling setters. As with member pointers,
+automatic loading requires a default-constructible object.
+
+For types without a default constructor, getter-only fields, or other member
+types, supply `.construct([](const Config& config) { return T{/* ... */}; })`.
+This callback replaces automatic assignment. Member declarations describe object
+storage; they cannot identify the arguments of an arbitrary constructor.
+
+Array members can be bound by index without getter lambdas:
+
+```cpp
+// Requires a default-constructible ThreeAtomFrame for automatic loading.
+auto binding = tiny_schema::bind<ThreeAtomFrame>()
+    .field(Field::Int("i").min(0), &ThreeAtomFrame::atoms, 0)
+    .field(Field::Int("j").min(0), &ThreeAtomFrame::atoms, 1)
+    .field(Field::Int("k").min(0), &ThreeAtomFrame::atoms, 2);
+```
+
+Indexed access checks bounds when loading and serializing. Both conversion directions
+validate against the binding's schema. Bindings own copies of their callbacks,
+which must be copyable.
+
+Domain-valued fields can use the type's existing `from_config()` / `to_config()`
+methods. Alternatively, pass a child binding explicitly to keep the domain type
+independent of tiny_schema:
+
+```cpp
+struct Particle { Point position; };
+auto particle_binding = tiny_schema::bind<Particle>()
+    .field(Field::Table("position", point_binding.schema()),
+           &Particle::position, point_binding);
+```
+
+For a property, use `.field(declaration, getter, setter, child_binding)`.
+See [bindings and domain types](docs/reference.md#bindings-and-domain-types) for
+complete examples, construction requirements, and conversion behavior.
+
+For a polymorphic base with a virtual destructor and a `kind()` method returning
+a string or string view, combine concrete record bindings:
+
+```cpp
+auto frames = tiny_schema::tagged<MoleculeFrame>("kind")
+    .add_case("three_atom", three_atom_binding())
+    .add_case("water_frame", water_frame_binding());
+
+Config config(raw_values, frames.schema());
+std::unique_ptr<MoleculeFrame> frame = frames.from_config(config);
+Config saved = frames.to_config(*frame);
+```
+
+Concrete bindings describe only their payload. The tagged binding generates
+`Schema::Tagged`, strips the discriminator before constructing the payload, and
+adds it when serializing. Serialization selects a case using `kind()` and checks
+the concrete type with `dynamic_cast` (RTTI must be enabled). Unknown tags and
+type mismatches throw `tiny_schema::Error`.
+
+Existing `schema()`, `from_config()`, and `to_config()` methods can delegate to
+these binding methods; the existing loading and writing APIs remain unchanged.
+
 ## Nested settings
 
 Each example below shows an independent schema and matching TOML. Read the

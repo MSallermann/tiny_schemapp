@@ -16,6 +16,7 @@ Unless shown otherwise, C++ snippets use `<tiny_schema++/tiny_schema.hpp>` and
 - [Cross-field validation](#cross-field-validation)
 - [Reading validated values](#reading-validated-values)
 - [Domain types](#domain-types)
+- [Bindings and domain types](#bindings-and-domain-types)
 - [Constructing values](#constructing-values)
 - [TOML I/O](#toml-io)
 - [Errors](#errors)
@@ -582,6 +583,207 @@ Writing an object requires only `Config to_config() const`. The explicit mapping
 in that method decides which members are persisted; returning a `Config` applies
 the schema supplied by the method. Check your mappings with a load/save/load test,
 as the [simulation example](../examples/simulation_settings.hpp) does.
+
+## Bindings and domain types
+
+`bind<T>()` defines a local record mapping with `schema()`, `from_config(config)`,
+and `to_config(value)`. The schema is built from explicit `Field` declarations.
+Bindings own their callbacks and child bindings; no global registration is used.
+
+The supported field forms are:
+
+| Declaration | Loading behavior |
+| --- | --- |
+| `.field(field, &T::member)` | Assigns a writable scalar, container, tensor, table, or domain member from its named config value. |
+| `.field(field, &T::array_member, index)` | Assigns the indexed element, with bounds checking. |
+| `.field(field, getter, setter)` | Infers the conversion type from the getter and invokes the setter. |
+| `.field(field, &T::member, child_binding)` | Converts a domain value, or container of domain values, through the explicit record binding, then assigns the member. |
+| `.field(field, getter, setter, child_binding)` | Converts domain values through the explicit record binding, then invokes the setter with the complete field value. |
+| `.field(field, getter)` | Serializes using the getter; a getter returning only a value requires custom construction for loading. |
+
+Without a custom constructor, loading validates the entire config, creates `T{}`,
+and assigns the named fields. The mapping does not depend on declaration order.
+The parent must be default-constructible and all fields must support assignment.
+Missing optional fields retain their C++ defaults. Setters may be member functions
+taking a value, or callables taking `(T&, value)`; no setter return value is used.
+Callbacks must be copyable.
+
+### Arrays, tensors, maps, and tables
+
+The C++ member or getter type determines the conversion. `Field` still defines
+the schema explicitly; a C++ container does not infer a field's constraints.
+Both direct member pointers and getter/setter pairs support these shapes:
+
+| C++ field type | Schema declaration | Conversion |
+| --- | --- | --- |
+| `std::vector<int>` | `Field::Int("items").array()` | Dynamic array; empty arrays are supported. |
+| `std::array<int, 3>` | `Field::Int("axes").array(3)` | Fixed array; loading checks the C++ extent even if the schema omits it. |
+| `std::vector<std::array<int, 2>>` | `Field::Int("pairs").array(2).array()` | Recursive conversion of nested containers. |
+| `Tensor<double, 2>` | `Field::Float("matrix").tensor({Extent::Dynamic, 2})` | Owning row-major tensor using the existing tensor reader. |
+| `std::map<std::string, double>` | `Field::Map("weights", Field::Float(no_name).min(0.0))` | String-keyed map; `std::unordered_map` is also supported. |
+| `TableValue` or `Config` | `Field::Table("options", options_schema)` | A normalized table, including defaults supplied by its schema. |
+| Domain type or container of domain types | `Field::Table(...)`, `.array()`, or `Field::Map(...)` | Existing domain conversion methods or an explicit child binding. |
+
+For example:
+
+```cpp
+struct Data
+{
+    std::vector<int> items;
+    std::array<int, 3> axes{};
+    Tensor<double, 2> matrix{{0, 0}, {}};
+    std::map<std::string, double> weights;
+    TableValue options;
+};
+
+auto data = bind<Data>()
+    .field(Field::Int("items").min(0).array(), &Data::items)
+    .field(Field::Int("axes").array(3), &Data::axes)
+    .field(Field::Float("matrix").tensor({Extent::Dynamic, 2}), &Data::matrix)
+    .field(Field::Map("weights", Field::Float(no_name).min(0.0)), &Data::weights)
+    .field(Field::Table("options", {Field::Bool("enabled").default_value(true)}),
+           &Data::options);
+
+Data input{{1, 2}, {0, 1, 2}, Tensor<double, 2>{{1, 2}, {3.0, 4.0}},
+           {{"first", 0.5}}, make_table({})};
+Config saved = data.to_config(input);
+Data restored = data.from_config(saved);
+// restored.options contains enabled = true.
+```
+
+Arrays and maps can nest in either direction. A setter receives the complete
+converted container rather than individual elements. Deserialization builds owning
+containers; it does not load into `std::span` or other non-owning views. Custom
+container allocator/comparator/hash state is not persisted; the destination
+container uses its default-constructed state.
+
+Tensor elements can be numeric, boolean, or string scalars. Conversion checks rank and rectangularity; declared extents and field
+constraints are also enforced. As with `Config::get_tensor`, dimensions that cannot
+be observed after an empty dimension are returned as zero. The containing C++ type
+must initialize any `Tensor` or `Config` members itself to be default-constructible,
+as shown above for `matrix`, or provide a custom construction callback.
+
+Conversion errors such as a fixed-array length mismatch or scalar range overflow
+throw `tiny_schema::Error`. Table schemas are applied before assignment, so nested
+defaults and validation also work for arrays and maps of tables.
+
+### Using existing domain conversion methods
+
+The `Entry` type in the previous section already defines `from_config()` and
+`to_config()`. It can be a member or property in another binding:
+
+```cpp
+struct Settings
+{
+    Entry entry{1};
+};
+
+auto settings = bind<Settings>()
+    .field(Field::Table("entry", Entry::schema()), &Settings::entry);
+
+Config saved = settings.to_config(Settings{Entry{7}});
+Settings restored = settings.from_config(saved);
+```
+
+The member's C++ type selects `Config::get_single<Entry>()` when loading and
+`to_value(entry)` when saving. An explicit getter/setter pair uses the same
+conversion path. Declare the child's schema in `Field::Table`: the library does
+not look up `Entry::schema()` implicitly. The child need not have a default
+constructor if the parent initializes it itself.
+
+### Domain classes without schema methods
+
+Pass a child record binding explicitly when a type has no tiny_schema methods.
+The class can have private data and require constructor arguments:
+
+```cpp
+class Position
+{
+   public:
+    Position(double x, double y) : x_(x), y_(y) {}
+    double x() const { return x_; }
+    double y() const { return y_; }
+
+   private:
+    double x_, y_;
+};
+
+auto position = bind<Position>()
+    .field(Field::Float("x").min(0.0), &Position::x)
+    .field(Field::Float("y").min(0.0), &Position::y)
+    .construct([](const Config& config) {
+        return Position{config.get_single<double>("x"), config.get_single<double>("y")};
+    });
+
+struct Particle
+{
+    Position origin{0.0, 0.0};
+};
+
+auto particle = bind<Particle>()
+    .field(Field::Table("origin", position.schema()), &Particle::origin, position);
+
+Config saved = particle.to_config(Particle{Position{2.0, 3.0}});
+Particle restored = particle.from_config(saved);
+```
+
+`Position` has no conversion methods and is not default-constructible; its explicit
+construction callback handles loading. The `Particle` binding owns its child
+binding, so the original `position` binding can go out of scope. Both loading and
+saving validate the nested schema and reject negative coordinates in this example.
+
+For private properties, supply a getter, setter, and child binding instead:
+
+```cpp
+// Given const Position& Body::position() const and void Body::set_position(Position):
+auto body = bind<Body>()
+    .field(Field::Table("position", position.schema()),
+           &Body::position, &Body::set_position, position);
+```
+
+The same child binding can convert arrays and maps of the domain type, including
+mixed nesting. Each domain object uses its own binding's constructor, so the
+element type need not be default-constructible:
+
+```cpp
+struct Scene
+{
+    std::vector<Position> points;
+    std::map<std::string, Position> landmarks;
+};
+
+auto scene = bind<Scene>()
+    .field(Field::Table("points", position.schema()).array(), &Scene::points, position)
+    .field(Field::Map("landmarks", position.schema()), &Scene::landmarks, position);
+```
+
+For types with existing `from_config()` / `to_config()` methods, omit the child
+binding: automatic conversion recursively calls those methods at the domain leaves.
+
+### Custom construction and migration
+
+Domain values need not be represented as tables. A getter/setter pair can project
+a unit or identifier wrapper to a scalar, with the conversion written explicitly:
+
+```cpp
+// Measurement::distance is a Distance wrapper with value() and Distance(double).
+auto measurement = bind<Measurement>()
+    .field(Field::Float("distance").min(0.0),
+           [](const Measurement& m) { return m.distance.value(); },
+           [](Measurement& m, double value) { m.distance = Distance{value}; });
+```
+
+`.construct(callback)` replaces automatic field assignment. It receives a validated
+`Config` and must return `T`. Use it for immutable or non-default-constructible
+parents and for conversions not covered by automatic member assignment. Ordinary
+getters can serialize all values supported by `to_value`, including containers.
+The owning container types listed above support automatic loading. Other storage
+representations can use custom construction with `get_array`, `get_map`, or the
+appropriate config API.
+
+Existing `T::schema()`, `T::from_config()`, and `T::to_config()` methods can delegate
+to a binding. Existing TOML loaders, writers, and `Config` factory overloads remain
+available; bindings do not register types or alter those interfaces.
 
 ## Compile-time helpers
 

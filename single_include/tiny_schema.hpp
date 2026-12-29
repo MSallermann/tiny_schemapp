@@ -2666,6 +2666,457 @@ inline Value to_value(const Config& value)
 // Copyright (c) 2026 Moritz Sallermann
 
 
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Moritz Sallermann
+
+
+
+namespace tiny_schema::detail
+{
+enum class BindingShape
+{
+    leaf,
+    vector,
+    array,
+    map,
+    tensor
+};
+
+template <typename T>
+struct BindingContainer
+{
+    static constexpr auto shape = BindingShape::leaf;
+};
+
+template <typename T, typename Allocator>
+struct BindingContainer<std::vector<T, Allocator>>
+{
+    static constexpr auto shape = BindingShape::vector;
+    using element = T;
+};
+
+template <typename T, std::size_t N>
+struct BindingContainer<std::array<T, N>>
+{
+    static constexpr auto shape = BindingShape::array;
+    static constexpr auto size = N;
+    using element = T;
+};
+
+template <typename T, typename Compare, typename Allocator>
+struct BindingContainer<std::map<std::string, T, Compare, Allocator>>
+{
+    static constexpr auto shape = BindingShape::map;
+    using element = T;
+};
+
+template <typename T, typename Hash, typename Equal, typename Allocator>
+struct BindingContainer<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
+{
+    static constexpr auto shape = BindingShape::map;
+    using element = T;
+};
+
+template <typename T, std::size_t Rank>
+struct BindingContainer<Tensor<T, Rank>>
+{
+    static constexpr auto shape = BindingShape::tensor;
+    static constexpr auto rank = Rank;
+    using element = T;
+};
+
+inline Config binding_table(const Value& value, std::string_view path)
+{
+    if (!value.holds<TableValue>())
+        throw Error("Expected binding field '" + std::string{path} + "' to be a table");
+    // The parent binding has already validated and normalized this subtree. Preserve its
+    // fields without implicitly applying a domain type's static schema a second time.
+    Schema open;
+    open.allow_extra_entries = true;
+    return Config(value.get<TableValue>(), open, std::string{path});
+}
+
+struct NativeBindingValues
+{
+    template <typename T>
+    static constexpr bool readable =
+        std::is_arithmetic_v<T> || std::same_as<T, std::string> || ConstructibleFromConfig<T> ||
+        std::same_as<T, Config> || std::same_as<T, Value> || std::same_as<T, Scalar>;
+
+    template <typename T>
+    T read(const Value& value, std::string_view path) const
+    {
+        if constexpr (std::same_as<T, Config>)
+            return binding_table(value, path);
+        else if constexpr (ConstructibleFromConfig<T>)
+            return T::from_config(binding_table(value, path));
+        else if constexpr (std::same_as<T, Value>)
+            return value;
+        else if constexpr (std::same_as<T, Scalar>)
+        {
+            if (!value.holds<Scalar>())
+                throw Error("Expected binding field '" + std::string{path} + "' to be scalar");
+            return value.get<Scalar>();
+        }
+        else
+            return tiny_schema::get_single<T>(value, path);
+    }
+};
+
+template <typename Binding>
+struct ChildBindingValues
+{
+    Binding binding;
+
+    template <typename T>
+    static constexpr bool readable = std::same_as<T, typename Binding::value_type>;
+
+    template <typename T>
+    T read(const Value& value, std::string_view path) const
+    {
+        return binding.from_config(binding_table(value, path));
+    }
+};
+
+template <typename T, typename Leaf = NativeBindingValues>
+inline constexpr bool binding_readable = []
+{
+    using Container = BindingContainer<T>;
+    if constexpr (Container::shape == BindingShape::leaf)
+        return Leaf::template readable<T>;
+    else if constexpr (Container::shape == BindingShape::tensor)
+        return std::same_as<Leaf, NativeBindingValues> &&
+               (std::is_arithmetic_v<typename Container::element> ||
+                std::same_as<typename Container::element, std::string>);
+    else
+        return binding_readable<typename Container::element, Leaf>;
+}();
+
+template <typename T, typename Leaf = NativeBindingValues>
+T read_binding_value(const Value& value, std::string_view path, const Leaf& leaf = {})
+{
+    static_assert(binding_readable<T, Leaf>, "Unsupported binding value conversion");
+    using Container = BindingContainer<T>;
+    if constexpr (Container::shape == BindingShape::vector ||
+                  Container::shape == BindingShape::array)
+    {
+        if (!value.holds<ArrayValue>())
+            throw Error("Expected binding field '" + std::string{path} + "' to be an array");
+        const auto& array = value.get<ArrayValue>();
+        auto read = [&](std::size_t index)
+        {
+            return read_binding_value<typename Container::element>(
+                array[index], std::string{path} + "[" + std::to_string(index) + "]", leaf);
+        };
+        if constexpr (Container::shape == BindingShape::vector)
+        {
+            T result;
+            result.reserve(array.size());
+            for (std::size_t i = 0; i < array.size(); ++i) result.push_back(read(i));
+            return result;
+        }
+        else
+        {
+            if (array.size() != Container::size)
+                throw Error("Binding field '" + std::string{path} + "' has the wrong array length");
+            return [&]<std::size_t... I>(std::index_sequence<I...>)
+            { return T{read(I)...}; }(std::make_index_sequence<Container::size>{});
+        }
+    }
+    else if constexpr (Container::shape == BindingShape::map)
+    {
+        if (!value.holds<TableValue>())
+            throw Error("Expected binding field '" + std::string{path} + "' to be a table");
+        T result;
+        for (const auto& [key, element] : value.get<TableValue>())
+            result.emplace(key, read_binding_value<typename Container::element>(
+                                    element, child_parameter_path(path, key), leaf));
+        return result;
+    }
+    else if constexpr (Container::shape == BindingShape::tensor)
+        return tiny_schema::get_tensor<typename Container::element, Container::rank>(value, path);
+    else
+        return leaf.template read<T>(value, path);
+}
+
+// Native values use to_value directly. Only explicit child bindings need a recursive writer
+// to convert domain objects without requiring methods on those objects.
+template <typename T, typename Binding>
+Value write_bound_value(const T& value, const Binding& binding)
+{
+    using Container = BindingContainer<T>;
+    if constexpr (Container::shape == BindingShape::vector ||
+                  Container::shape == BindingShape::array)
+    {
+        ArrayValue result;
+        result.reserve(value.size());
+        for (const auto& element : value) result.push_back(write_bound_value(element, binding));
+        return Value{std::move(result)};
+    }
+    else if constexpr (Container::shape == BindingShape::map)
+    {
+        TableValue result;
+        for (const auto& [key, element] : value)
+            result.emplace(key, write_bound_value(element, binding));
+        return Value{std::move(result)};
+    }
+    else
+        return to_value(binding.to_config(value));
+}
+}  // namespace tiny_schema::detail
+#include <iterator>
+
+namespace tiny_schema
+{
+// Explicit, local mappings. Callbacks are owned by the binding and must be copyable.
+template <typename T>
+class RecordBinding
+{
+   public:
+    using value_type = T;
+
+    template <typename Getter>
+    RecordBinding& field(Field declaration, Getter getter)
+    {
+        auto candidate = schema_;
+        candidate.fields.push_back(declaration);
+        candidate.validate();
+        Access access;
+        access.get = [getter](const T& value) { return to_value(std::invoke(getter, value)); };
+        using Reference = std::invoke_result_t<Getter&, T&>;
+        using Member = std::remove_cvref_t<Reference>;
+        if constexpr (std::is_lvalue_reference_v<Reference> &&
+                      std::is_assignable_v<Reference, Member> && detail::binding_readable<Member>)
+        {
+            access.set = [getter, name = declaration.m_name](T& value, const Config& config)
+            {
+                if (config.contains(name))
+                    std::invoke(getter, value) =
+                        detail::read_binding_value<Member>(config.at(name), name);
+            };
+        }
+        accessors_.push_back(std::move(access));
+        schema_ = std::move(candidate);
+        return *this;
+    }
+
+    template <typename Getter, typename Setter>
+        requires std::invocable<Setter&, T&,
+                                std::remove_cvref_t<std::invoke_result_t<Getter&, const T&>>>
+    RecordBinding& field(Field declaration, Getter getter, Setter setter)
+    {
+        using Member = std::remove_cvref_t<std::invoke_result_t<Getter&, const T&>>;
+        std::function<void(T&, const Config&)> assign =
+            [setter = std::move(setter), name = declaration.m_name](T& value,
+                                                                    const Config& config) mutable
+        {
+            if (config.contains(name))
+                std::invoke(setter, value,
+                            detail::read_binding_value<Member>(config.at(name), name));
+        };
+        field(std::move(declaration), std::move(getter));
+        accessors_.back().set = std::move(assign);
+        return *this;
+    }
+
+    // Supply a local child binding when the domain type has no conversion methods.
+    template <typename U, typename Getter, typename Setter>
+        requires std::invocable<Setter&, T&,
+                                std::remove_cvref_t<std::invoke_result_t<Getter&, const T&>>>
+    RecordBinding& field(Field declaration, Getter getter, Setter setter, RecordBinding<U> binding)
+    {
+        using Member = std::remove_cvref_t<std::invoke_result_t<Getter&, const T&>>;
+        using Leaf = detail::ChildBindingValues<RecordBinding<U>>;
+        static_assert(detail::binding_readable<Member, Leaf>,
+                      "The child binding must match the field's domain element type");
+        std::function<void(T&, const Config&)> assign =
+            [binding, setter = std::move(setter), name = declaration.m_name](
+                T& value, const Config& config) mutable
+        {
+            if (config.contains(name))
+                std::invoke(
+                    setter, value,
+                    detail::read_binding_value<Member>(config.at(name), name, Leaf{binding}));
+        };
+        field(std::move(declaration), [binding, getter = std::move(getter)](const T& value)
+              { return detail::write_bound_value(std::invoke(getter, value), binding); });
+        accessors_.back().set = std::move(assign);
+        return *this;
+    }
+
+    template <typename Member, typename Owner, typename U>
+        requires std::is_assignable_v<Member&, Member>
+    RecordBinding& field(Field declaration, Member Owner::* member, RecordBinding<U> binding)
+    {
+        return field(
+            std::move(declaration), member, [member](T& value, Member child)
+            { value.*member = std::move(child); }, std::move(binding));
+    }
+
+    template <typename Member, typename Owner>
+    RecordBinding& field(Field declaration, Member Owner::* member, std::size_t index)
+    {
+        return field(std::move(declaration),
+                     [member, index](auto& value) -> decltype(auto)
+                     {
+                         auto& elements = value.*member;
+                         if (index >= std::size(elements))
+                             throw Error("Binding field index is outside the member's bounds");
+                         return elements[index];
+                     });
+    }
+
+    RecordBinding& construct(std::function<T(const Config&)> constructor)
+    {
+        if (!constructor)
+            throw Error("A binding constructor cannot be empty");
+        constructor_ = std::move(constructor);
+        return *this;
+    }
+
+    Schema schema() const
+    {
+        return schema_;
+    }
+
+    T from_config(const Config& config) const
+    {
+        const Config validated(config.values(), schema_);
+        if (constructor_)
+            return constructor_(validated);
+        if constexpr (std::default_initializable<T>)
+        {
+            for (const auto& access : accessors_)
+                if (!access.set)
+                    throw Error(
+                        "A record binding with fields that cannot be assigned automatically "
+                        "needs a construct callback");
+            T value{};
+            for (const auto& access : accessors_) access.set(value, validated);
+            return value;
+        }
+        else
+        {
+            throw Error(
+                "A record binding without a default constructor needs a construct callback");
+        }
+    }
+
+    Config to_config(const T& value) const
+    {
+        auto payload = make_table({});
+        for (std::size_t i = 0; i < accessors_.size(); ++i)
+            payload.emplace(schema_.fields[i].m_name, accessors_[i].get(value));
+        return Config(payload, schema_);
+    }
+
+   private:
+    struct Access
+    {
+        std::function<Value(const T&)> get;
+        std::function<void(T&, const Config&)> set;
+    };
+    Schema schema_;
+    std::vector<Access> accessors_;
+    std::function<T(const Config&)> constructor_;
+};
+
+template <typename T>
+RecordBinding<T> bind()
+{
+    return {};
+}
+
+template <typename Base>
+class TaggedBinding
+{
+    static_assert(std::has_virtual_destructor_v<Base>,
+                  "A tagged binding base must have a virtual destructor");
+
+   public:
+    explicit TaggedBinding(std::string discriminator) : discriminator_(std::move(discriminator))
+    {
+        if (discriminator_.empty())
+            throw Error("A tagged table discriminator cannot be empty");
+    }
+
+    template <std::derived_from<Base> T>
+    TaggedBinding& add_case(std::string tag, RecordBinding<T> binding)
+    {
+        // Reuse the schema's checks for duplicate tags and discriminator ownership.
+        auto candidate =
+            cases_.empty() ? Schema::Tagged(discriminator_, {{tag, binding.schema()}}) : schema();
+        if (!cases_.empty())
+            candidate.add_case(tag, binding.schema());
+        candidate.validate();
+        cases_.emplace(
+            std::move(tag),
+            Case{binding.schema(), [binding](const Config& config) -> std::unique_ptr<Base>
+                 { return std::make_unique<T>(binding.from_config(config)); },
+                 [binding](const Base& value)
+                 {
+                     const auto* concrete = dynamic_cast<const T*>(&value);
+                     if (!concrete)
+                         throw Error("Tagged binding kind does not match the concrete type");
+                     return binding.to_config(*concrete);
+                 }});
+        return *this;
+    }
+
+    Schema schema() const
+    {
+        std::unordered_map<std::string, Schema> alternatives;
+        for (const auto& [tag, entry] : cases_) alternatives.emplace(tag, entry.payload);
+        return Schema::Tagged(discriminator_, alternatives);
+    }
+
+    std::unique_ptr<Base> from_config(const Config& config) const
+    {
+        const auto tag = config.get_single<std::string>(discriminator_);
+        const auto& entry = find_case(tag);
+        auto payload = config.values();
+        payload.erase(discriminator_);
+        return entry.construct(Config(payload, entry.payload));
+    }
+
+    Config to_config(const Base& value) const
+    {
+        const std::string tag{value.kind()};
+        auto payload = find_case(tag).serialize(value).values();
+        payload.emplace(discriminator_, to_value(tag));
+        return Config(payload, schema());
+    }
+
+   private:
+    struct Case
+    {
+        Schema payload;
+        std::function<std::unique_ptr<Base>(const Config&)> construct;
+        std::function<Config(const Base&)> serialize;
+    };
+
+    const Case& find_case(const std::string& tag) const
+    {
+        const auto it = cases_.find(tag);
+        if (it == cases_.end())
+            throw Error("Unknown tag '" + tag + "' for discriminator '" + discriminator_ + "'");
+        return it->second;
+    }
+
+    std::string discriminator_;
+    std::unordered_map<std::string, Case> cases_;
+};
+
+template <typename Base>
+TaggedBinding<Base> tagged(std::string discriminator)
+{
+    return TaggedBinding<Base>(std::move(discriminator));
+}
+}  // namespace tiny_schema
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Moritz Sallermann
+
+
 #include <fstream>
 #include <sstream>
 

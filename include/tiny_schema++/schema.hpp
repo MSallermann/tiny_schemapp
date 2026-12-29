@@ -13,3 +13,4 @@
 #include "impl/conversion.hpp"
 #include "impl/normalization.hpp"
 #include "impl/config.hpp"
+#include "impl/binding.hpp"
