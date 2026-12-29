@@ -1,11 +1,12 @@
 # tiny_schema++
 
 A small C++20 header-only library for configuring numerical codes and saving
-their effective settings. Describe a schema, load TOML, validate inputs and apply
-defaults, then write the configuration used by your program back to TOML.
+their effective settings. Bind named fields to your C++ types, load TOML with
+validation and defaults, then save the settings used by your program.
 
-Use the validated values directly or convert them into your own C++ settings
-types. Schemas support nested tables, arrays, maps, tensors, and cross-field checks.
+Bindings define the schema and conversion together, without macros, reflection,
+or registration. They support nested tables, arrays, maps, tensors, and cross-field
+checks, and require no changes to your settings types.
 
 [API reference](docs/reference.md) · [Complete simulation example](examples/simulation.cpp)
 
@@ -37,10 +38,242 @@ an available toml++ target or package, otherwise downloads it. See
 
 There is also a generated single header version of the library, including the TOML parsing and serialization, under `single_include/tiny_schema.hpp`.
 
-### An example schema
+### Bind your settings
 
-For a numerical code, the schema can describe the whole input contract in one
-place:
+Compose bindings for ordinary C++ types. Here a simulation has nested output
+settings, a 3×3 box matrix, and named moves. Each binding defines both the input
+contract and conversion to and from the corresponding object.
+
+```cpp
+#include <tiny_schema++/tiny_schema.hpp>
+#include <array>
+#include <cstdint>
+#include <iostream>
+#include <map>
+#include <string>
+
+using namespace tiny_schema;
+
+struct Output { std::string file; std::int64_t every; };
+struct Move { std::string kind; double amplitude; };
+struct Settings
+{
+    std::int64_t steps;
+    double temperature;
+    std::array<std::array<double, 3>, 3> box;
+    Output output;
+    std::map<std::string, Move> moves;
+};
+
+int main()
+{
+    auto output = bind<Output>()
+        .field(Field::String("file").default_value("trajectory.xyz"), &Output::file)
+        .field(Field::Int("every").min(1).default_value(100), &Output::every);
+
+    auto move = bind<Move>()
+        .field(Field::String("kind").allowed_values({"translate", "rotate"}), &Move::kind)
+        .field(Field::Float("amplitude").greater_than(0.0), &Move::amplitude);
+
+    auto settings_binding = bind<Settings>()
+        .field(Field::Int("steps").min(1), &Settings::steps)
+        .field(Field::Float("temperature").greater_than(0.0).default_value(300.0),
+               &Settings::temperature)
+        .field(Field::Float("box").tensor({3, 3}), &Settings::box)
+        .field(Field::Table("output", output.schema()), &Settings::output, output)
+        .field(Field::Map("moves", move.schema()), &Settings::moves, move)
+        .add_validator([](const Config& config) {
+            if (config.get<Config>("output").get<std::int64_t>("every") >
+                config.get<std::int64_t>("steps"))
+                throw Error("output.every must not exceed steps");
+        });
+
+    try
+    {
+        auto settings = tiny_schema::toml::load<Settings>(
+            "input.toml", settings_binding.schema(), settings_binding);
+
+        // Ordinary C++ objects, ready for the simulation.
+        settings.moves.at("gentle").amplitude *= 0.5;
+        tiny_schema::toml::write_file(settings, "effective.toml", settings_binding);
+    }
+    catch (const Error& error)
+    {
+        std::cerr << format_error(error) << '\n';
+        return 1;
+    }
+}
+```
+
+With this `input.toml`:
+
+```toml
+steps = 1000
+box = [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 15.0]]
+
+[output]
+every = 50
+
+[moves.gentle]
+kind = "translate"
+amplitude = 0.1
+
+[moves.reorient]
+kind = "rotate"
+amplitude = 0.2
+```
+
+The `move` binding converts every entry in the map; `output` handles the nested
+object. The matrix must be exactly 3×3, move kinds are restricted, and amplitudes
+must be positive. The validator checks the output interval against the step count.
+Loading supplies the omitted temperature and output filename. Saving validates the
+modified objects and writes all fields, including defaults.
+
+The structs need no library-specific methods. Field names map directly to members,
+independently of declaration order. The same binding provides `schema()`,
+`from_config(config)`, and `to_config(value)` for use without TOML.
+
+### Other object layouts
+
+Member bindings construct `T{}` and assign the declared members. Missing optional
+fields retain their initial values. For other object layouts, bindings support:
+
+- **Properties:** `.field(declaration, getter, setter)` reads and writes through
+  member functions or lambdas.
+- **Indexed members:** `.field(declaration, &Frame::atoms, index)` binds one array
+  element, checking its bounds.
+- **Custom construction:** `.construct(factory)` receives a validated `Config`
+  and replaces automatic member assignment.
+
+Fields use the same converters as `Config::get<T>()` and value builders. See
+[bindings and domain types](docs/reference.md#bindings-and-domain-types) for
+complete examples and [field shapes](docs/reference.md#arrays-tensors-maps-and-tables)
+for container conversion.
+
+The following examples use the same header and `using namespace tiny_schema;`.
+
+## Polymorphic bindings
+
+A tagged binding selects a concrete type from a discriminator such as `kind`.
+This standalone example defines two move types with different payloads and
+round-trips both through a base-class pointer:
+
+```cpp
+#include <tiny_schema++/tiny_schema.hpp>
+#include <cassert>
+#include <memory>
+#include <string_view>
+
+using namespace tiny_schema;
+
+struct Move
+{
+    virtual ~Move() = default;
+    virtual std::string_view kind() const = 0;
+};
+
+struct Translation : Move
+{
+    double distance;
+    std::string_view kind() const override { return "translate"; }
+};
+
+struct Rotation : Move
+{
+    double angle;
+    std::string_view kind() const override { return "rotate"; }
+};
+
+int main()
+{
+    auto translation = bind<Translation>()
+        .field(Field::Float("distance").greater_than(0.0), &Translation::distance);
+    auto rotation = bind<Rotation>()
+        .field(Field::Float("angle").greater_than(0.0).max(180.0), &Rotation::angle);
+
+    auto moves = tagged<Move>("kind")
+        .add_case("translate", translation)
+        .add_case("rotate", rotation);
+
+    // Each tag selects its own payload schema and concrete C++ type.
+    for (const auto& raw : {
+             make_table({{"kind", "translate"}, {"distance", 0.1}}),
+             make_table({{"kind", "rotate"}, {"angle", 30.0}})})
+    {
+        Config config(raw, moves.schema());
+        std::unique_ptr<Move> move = moves.from_config(config);
+
+        Config saved = moves.to_config(*move);
+        assert(saved.get<std::string>("kind") == move->kind());
+        auto restored = moves.from_config(saved);
+        assert(restored->kind() == move->kind());
+    }
+}
+```
+
+The corresponding TOML payloads are `kind = "translate"` with `distance = 0.1`,
+or `kind = "rotate"` with `angle = 30.0`. Each case validates its own fields.
+
+Concrete bindings describe only their payload. The tagged binding generates
+`Schema::Tagged`, strips the discriminator before constructing the payload, and
+adds it when serializing. Serialization selects a case using `kind()` and checks
+the concrete type with `dynamic_cast` (RTTI must be enabled). Unknown tags and
+type mismatches throw `tiny_schema::Error`.
+
+Types can also provide `schema()`, `from_config()`, and `to_config()` methods
+that delegate to a binding. The default domain converter uses those methods;
+see [domain types](docs/reference.md#domain-types).
+
+## Choose your own storage
+
+`config.get<T>(name)` reads into the type your application uses. Standard
+containers are defaults, not required storage types. To adapt a domain type
+without modifying it, specialize `tiny_schema::converter<T>` with two operations:
+
+```cpp
+template <>
+struct tiny_schema::converter<AtomList>
+{
+    AtomList read(tiny_schema::ValueView view) const
+    {
+        AtomList atoms;
+        for (auto item : view.as_array()) atoms.append(item.as<int>());
+        return atoms;
+    }
+
+    tiny_schema::Value write(const AtomList& atoms) const
+    {
+        return tiny_schema::make_array(atoms.size(),
+            [&](std::size_t i) { return atoms.at(i); });
+    }
+};
+
+auto atoms = config.get<AtomList>("atoms");
+```
+
+Here `AtomList` is an application type with `append`, `size`, and `at`; it needs
+no tiny_schema methods or standard container storage. The same converter works
+in `.field(Field::Int("atoms").array(), &Frame::atoms)` and `make_table`.
+
+For a local representation, pass a converter explicitly:
+`config.get<Output>("output", output)` or
+`.field(declaration, &Settings::output, output)`. A record binding is
+itself a converter; `make_converter<T>(read, write)` also creates one from lambdas.
+Converters compose through nested arrays and maps.
+
+For direct access, `config["atoms"].as_array()` and
+`config["options"].as_table()` provide checked, iterable views. Views borrow the
+config, which must outlive them. See [converters and views](docs/reference.md#reading-validated-values)
+for the complete contract and examples.
+
+Use `get<T>()` to select the destination type and `get<T>(name, conversion)`
+to supply a local converter.
+
+## Use schemas directly
+
+Use `Schema` and `Config` directly when you want validated values without
+constructing a settings object. The same field declarations describe the input
+contract:
 
 ```cpp
 Schema schema{
@@ -104,204 +337,10 @@ optional `initial_state_file` is simply absent. The tensor accessor provides
 shape-aware indexing; structured arrays and maps can be read into domain types
 with `get<YourType>()`.
 
-## Use your own settings type
-
-Keep configuration handling at the boundary of your numerical code. A settings
-type can provide three explicit methods: `schema()` describes its fields,
-`from_config()` reads validated values, and `to_config()` validates values for saving.
-
-Using the same headers and namespace as above:
-
-```cpp
-struct Settings
-{
-    std::int64_t steps;
-    double temperature;
-
-    static Schema schema()
-    {
-        return {
-            Field::Int("steps").min(1),
-            Field::Float("temperature").greater_than(0.0).default_value(300.0)};
-    }
-
-    static Settings from_config(const Config& config)
-    {
-        return {config.get<std::int64_t>("steps"),
-                config.get<double>("temperature")};
-    }
-
-    Config to_config() const
-    {
-        return {make_table({{"steps", steps}, {"temperature", temperature}}), schema()};
-    }
-};
-```
-
-Then the application code becomes:
-
-```cpp
-const auto settings = tiny_schema::toml::load<Settings>("input.toml");
-// Pass settings to your numerical code.
-tiny_schema::toml::write_file(settings, "effective.toml");
-```
-
-`tiny_schema::toml::load<T>` applies `T::schema()` before reading through `converter<T>`.
-Pass an explicit schema and converter to load types without these member functions.
-The writer calls `to_config()`. `make_table` handles ordinary C++ values and
-recurses through containers and other objects with `to_config()`.
-
-## Explicit bindings
-
-Bindings keep field declarations and serialization together without registration,
-macros, or reflection. Getters can be lambdas or member pointers. Bindings,
-`Config::get<T>()`, and value builders share one converter interface.
-
-```cpp
-struct Point { int x, y; };
-
-auto point_binding = tiny_schema::bind<Point>()
-    .field(Field::Int("x").min(0), &Point::x)
-    .field(Field::Int("y").min(0), &Point::y);
-
-Schema schema = point_binding.schema();
-Config config = point_binding.to_config(Point{1, 2});
-Point point = point_binding.from_config(config);
-```
-
-Writable member bindings infer loading as well as serialization. Loading
-creates `T{}` and assigns each member from its named config field, independent of
-field declaration order. The C++ member type supplies the conversion type.
-Supported types include scalars, `std::vector`, `std::array`, `Tensor`, string-keyed
-`std::map` / `std::unordered_map`, and table values (`Config` or `TableValue`).
-Containers can be nested and contain domain types. Missing optional fields retain
-their default-initialized values. See the [field-shape examples](docs/reference.md#arrays-tensors-maps-and-tables).
-
-For properties or private storage, provide a getter and setter:
-
-```cpp
-auto binding = tiny_schema::bind<Settings>()
-    .field(Field::Int("count").min(1), &Settings::count, &Settings::set_count)
-    .field(Field::String("label"),
-           [](const Settings& s) { return s.label(); },
-           [](Settings& s, std::string label) { s.set_label(std::move(label)); });
-```
-
-The getter's return type determines the value conversion. Setters receive the
-object and the converted value, or can be member functions taking the value.
-Loading validates the config before calling setters. As with member pointers,
-automatic loading requires a default-constructible object.
-
-Both record and tagged bindings support `.add_validator(callback)` for cross-field
-checks. The callback receives `const Config&` with normalized values, and runs on
-loading, saving, and direct use of the binding's schema. See
-[binding validators](docs/reference.md#binding-validators) for an example.
-
-For types without a default constructor, getter-only fields, or other member
-types, supply `.construct([](const Config& config) { return T{/* ... */}; })`.
-This callback replaces automatic assignment. Member declarations describe object
-storage; they cannot identify the arguments of an arbitrary constructor.
-
-Array members can be bound by index without getter lambdas:
-
-```cpp
-// Requires a default-constructible ThreeAtomFrame for automatic loading.
-auto binding = tiny_schema::bind<ThreeAtomFrame>()
-    .field(Field::Int("i").min(0), &ThreeAtomFrame::atoms, 0)
-    .field(Field::Int("j").min(0), &ThreeAtomFrame::atoms, 1)
-    .field(Field::Int("k").min(0), &ThreeAtomFrame::atoms, 2);
-```
-
-Indexed access checks bounds when loading and serializing. Both conversion directions
-validate against the binding's schema. Bindings own copies of their callbacks,
-which must be copyable.
-
-Domain-valued fields can use the type's `from_config()` / `to_config()`
-methods. Alternatively, pass a child binding explicitly to keep the domain type
-independent of tiny_schema:
-
-```cpp
-struct Particle { Point position; };
-auto particle_binding = tiny_schema::bind<Particle>()
-    .field(Field::Table("position", point_binding.schema()),
-           &Particle::position, point_binding);
-```
-
-For a property, use `.field(declaration, getter, setter, child_binding)`.
-See [bindings and domain types](docs/reference.md#bindings-and-domain-types) for
-complete examples, construction requirements, and conversion behavior.
-
-For a polymorphic base with a virtual destructor and a `kind()` method returning
-a string or string view, combine concrete record bindings:
-
-```cpp
-auto frames = tiny_schema::tagged<MoleculeFrame>("kind")
-    .add_case("three_atom", three_atom_binding())
-    .add_case("water_frame", water_frame_binding());
-
-Config config(raw_values, frames.schema());
-std::unique_ptr<MoleculeFrame> frame = frames.from_config(config);
-Config saved = frames.to_config(*frame);
-```
-
-Concrete bindings describe only their payload. The tagged binding generates
-`Schema::Tagged`, strips the discriminator before constructing the payload, and
-adds it when serializing. Serialization selects a case using `kind()` and checks
-the concrete type with `dynamic_cast` (RTTI must be enabled). Unknown tags and
-type mismatches throw `tiny_schema::Error`.
-
-`schema()`, `from_config()`, and `to_config()` methods can delegate to a binding
-to share its field declarations and conversions with the typed TOML loader and writer.
-
-## Choose your own storage
-
-`config.get<T>(name)` reads into the type your application uses. Standard
-containers are defaults, not required storage types. To adapt a domain type
-without modifying it, specialize `tiny_schema::converter<T>` with two operations:
-
-```cpp
-template <>
-struct tiny_schema::converter<AtomList>
-{
-    AtomList read(tiny_schema::ValueView view) const
-    {
-        AtomList atoms;
-        for (auto item : view.as_array()) atoms.append(item.as<int>());
-        return atoms;
-    }
-
-    tiny_schema::Value write(const AtomList& atoms) const
-    {
-        return tiny_schema::make_array(atoms.size(),
-            [&](std::size_t i) { return atoms.at(i); });
-    }
-};
-
-auto atoms = config.get<AtomList>("atoms");
-```
-
-Here `AtomList` is an application type with `append`, `size`, and `at`; it needs
-no tiny_schema methods or standard container storage. The same converter works
-in `.field(Field::Int("atoms").array(), &Frame::atoms)` and `make_table`.
-
-For a local representation, pass a converter explicitly:
-`config.get<Point>("position", point_binding)` or
-`.field(declaration, &Particle::position, point_binding)`. A record binding is
-itself a converter; `make_converter<T>(read, write)` also creates one from lambdas.
-Converters compose through nested arrays and maps.
-
-For direct access, `config["atoms"].as_array()` and
-`config["options"].as_table()` provide checked, iterable views. Views borrow the
-config, which must outlive them. See [converters and views](docs/reference.md#reading-validated-values)
-for the complete contract and examples.
-
-Use `get<T>()` to select the destination type and `get<T>(name, conversion)`
-to supply a local converter.
-
 ## Nested settings
 
 Each example below shows an independent schema and matching TOML. Read the
-values from a `Config` constructed with that schema, just as in the quick start.
+values from a `Config` constructed with that schema, as shown above.
 
 ### Tables: a fixed group of fields
 
@@ -349,7 +388,7 @@ weights = { translate = 0.75, rotate = 0.25 }
 ```
 
 Read it with `config.get<std::unordered_map<std::string, double>>("weights")`, which returns a
-`std::unordered_map<std::string, double>`. The `nullptr` field describes each
+`std::unordered_map<std::string, double>`. The `no_name` field describes each
 value; it does not introduce another TOML key.
 
 ### Nested arrays and tensors
