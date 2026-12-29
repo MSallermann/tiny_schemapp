@@ -36,9 +36,12 @@ inline const Schema& select_tagged_schema(const TableValue& table, const TaggedT
     return *alternative->second;
 }
 
-inline Value normalize_value(const Value& value, const Type& type, std::string_view path,
-                             const Field* field, const FieldConstraints* inherited,
-                             bool apply_table_schemas)
+template <bool Normalize>
+inline std::conditional_t<Normalize, Value, void> normalize_value(const Value& value,
+                                                                  const Type& type,
+                                                                  std::string_view path,
+                                                                  const Field* field,
+                                                                  const FieldConstraints* inherited)
 {
     if (type.holds<SingleType>())
     {
@@ -51,7 +54,10 @@ inline Value normalize_value(const Value& value, const Type& type, std::string_v
             validate_scalar_constraints(*field, scalar, path);
         for (auto constraints = inherited; constraints; constraints = constraints->parent)
             validate_scalar_constraints(*constraints->field, scalar, path);
-        return value;
+        if constexpr (Normalize)
+            return value;
+        else
+            return;
     }
     if (type.holds<ArrayType>())
     {
@@ -70,7 +76,8 @@ inline Value normalize_value(const Value& value, const Type& type, std::string_v
         const auto* element_field = field ? field->m_array_element_field.get() : nullptr;
         std::optional<std::size_t> width;
         ArrayValue result;
-        result.reserve(array.size());
+        if constexpr (Normalize)
+            result.reserve(array.size());
         for (std::size_t index = 0; index < array.size(); ++index)
         {
             if (declaration.rectangular && declaration.element_type->holds<ArrayType>() &&
@@ -82,12 +89,19 @@ inline Value normalize_value(const Value& value, const Type& type, std::string_v
                                 "': nested arrays are not rectangular");
                 width = size;
             }
-            result.push_back(normalize_value(array[index], *declaration.element_type,
-                                             std::string{path} + "[" + std::to_string(index) + "]",
-                                             element_field, field ? &constraints : inherited,
-                                             apply_table_schemas));
+            const auto element_path = std::string{path} + "[" + std::to_string(index) + "]";
+            if constexpr (Normalize)
+                result.push_back(normalize_value(array[index], *declaration.element_type,
+                                                 element_path, element_field,
+                                                 field ? &constraints : inherited));
+            else
+                normalize_value<false>(array[index], *declaration.element_type, element_path,
+                                       element_field, field ? &constraints : inherited);
         }
-        return Value{std::move(result)};
+        if constexpr (Normalize)
+            return Value{std::move(result)};
+        else
+            return;
     }
     if (!value.holds<TableValue>())
         throw Error("Validation error for '" + std::string{path} + "': expected table, got " +
@@ -96,10 +110,9 @@ inline Value normalize_value(const Value& value, const Type& type, std::string_v
     const auto& schema = type.holds<TaggedTableType>()
                              ? select_tagged_schema(table, type.get<TaggedTableType>(), path)
                              : *type.get<TableType>().schema;
-    if (!apply_table_schemas)
-        return value;
     // Table children start their own field constraints; array bounds never cross into tables.
-    return Value{normalize_table_against_schema(table, schema, path)};
+    if constexpr (Normalize)
+        return Value{normalize_table_against_schema(table, schema, path)};
 }
 
 inline TableValue normalize_table_against_schema(const TableValue& raw_values, const Schema& schema,
@@ -113,9 +126,7 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
     }
 
     TableValue values_out{};
-    std::unordered_set<std::string> known_names;
-
-    for (const auto& desc : schema.fields) known_names.insert(desc.m_name);
+    values_out.reserve(raw_values.size() + schema.fields.size());
 
     for (const auto& desc : schema.fields)
     {
@@ -144,25 +155,26 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
         }
     }
 
-    std::vector<std::string> raw_names;
-    raw_names.reserve(raw_values.size());
-    for (const auto& [name, value] : raw_values) raw_names.push_back(name);
-    std::sort(raw_names.begin(), raw_names.end());
+    // Declared entries are already normalized. Sort only the remaining entries,
+    // borrowing their keys and values so callback/error ordering stays deterministic.
+    std::vector<const TableValue::value_type*> extra_entries;
+    for (const auto& entry : raw_values)
+        if (!values_out.contains(entry.first))
+            extra_entries.push_back(&entry);
+    std::sort(extra_entries.begin(), extra_entries.end(),
+              [](const auto* a, const auto* b) { return a->first < b->first; });
 
-    for (const auto& name : raw_names)
+    for (const auto* entry : extra_entries)
     {
-        if (known_names.contains(name))
-        {
-            continue;
-        }
-
-        const auto& value = raw_values.at(name);
-
+        const auto& [name, value] = *entry;
         if (!schema.allow_extra_entries)
         {
+            std::vector<std::string> known_names;
+            known_names.reserve(schema.fields.size());
+            for (const auto& field : schema.fields) known_names.push_back(field.m_name);
             throw Error("Unknown parameter '" + child_parameter_path(path, name) +
                         "'. Known parameters are: [" +
-                        as_comma_separated_list(sorted_names(known_names)) + "]");
+                        as_comma_separated_list(std::move(known_names)) + "]");
         }
 
         if (schema.extra_entry_field.has_value())

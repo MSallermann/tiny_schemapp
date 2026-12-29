@@ -243,8 +243,8 @@ inline void validate_field_definition(const Field& field, std::string_view path,
 
     if (field.m_default_value.has_value())
     {
-        detail::normalize_value(*field.m_default_value, field.m_type, field_path + " (default)",
-                                &field, nullptr, false);
+        normalize_value<false>(*field.m_default_value, field.m_type, field_path + " (default)",
+                               &field);
     }
 }
 
@@ -252,6 +252,7 @@ inline void validate_field_definition(const Field& field, std::string_view path,
 inline void validate_schema_definition(const Schema& schema, std::string_view path)
 {
     std::unordered_set<std::string> names;
+    names.reserve(schema.fields.size());
 
     for (const auto& validator : schema.validators)
     {

@@ -1053,14 +1053,6 @@ inline std::string scalar_to_string(const Scalar& scalar)
 }
 
 /** @internal @brief Returns keys in stable order for schema checks and diagnostics. */
-inline std::vector<std::string> sorted_names(const std::unordered_set<std::string>& names)
-{
-    std::vector<std::string> result{names.begin(), names.end()};
-    std::sort(result.begin(), result.end());
-    return result;
-}
-
-/** @internal @brief Returns keys in stable order for schema checks and diagnostics. */
 inline std::vector<std::string> sorted_names(
     const std::unordered_map<std::string, std::shared_ptr<Schema>>& values)
 {
@@ -1097,13 +1089,13 @@ struct FieldConstraints
 /**
  * @internal
  * @brief Checks shape and constraints while producing owned, normalized values.
- * Defined after Schema. Schema-definition checks set apply_table_schemas=false:
- * they check default shapes and scalar constraints without running table validators.
+ * Defined after Schema. Normalize=false checks default shapes and scalar
+ * constraints without allocating output values or running table validators.
  */
-inline Value normalize_value(const Value& value, const Type& type, std::string_view path,
-                             const Field* field = nullptr,
-                             const FieldConstraints* inherited = nullptr,
-                             bool apply_table_schemas = true);
+template <bool Normalize = true>
+inline std::conditional_t<Normalize, Value, void> normalize_value(
+    const Value& value, const Type& type, std::string_view path, const Field* field = nullptr,
+    const FieldConstraints* inherited = nullptr);
 
 /** @internal @brief Checks one scalar's declared kind and rejects non-finite floating values. */
 inline void validate_scalar(const SingleParameterKind& expected, const Scalar& scalar,
@@ -1431,8 +1423,8 @@ inline void validate_field_definition(const Field& field, std::string_view path,
 
     if (field.m_default_value.has_value())
     {
-        detail::normalize_value(*field.m_default_value, field.m_type, field_path + " (default)",
-                                &field, nullptr, false);
+        normalize_value<false>(*field.m_default_value, field.m_type, field_path + " (default)",
+                               &field);
     }
 }
 
@@ -1440,6 +1432,7 @@ inline void validate_field_definition(const Field& field, std::string_view path,
 inline void validate_schema_definition(const Schema& schema, std::string_view path)
 {
     std::unordered_set<std::string> names;
+    names.reserve(schema.fields.size());
 
     for (const auto& validator : schema.validators)
     {
@@ -1768,9 +1761,12 @@ inline const Schema& select_tagged_schema(const TableValue& table, const TaggedT
     return *alternative->second;
 }
 
-inline Value normalize_value(const Value& value, const Type& type, std::string_view path,
-                             const Field* field, const FieldConstraints* inherited,
-                             bool apply_table_schemas)
+template <bool Normalize>
+inline std::conditional_t<Normalize, Value, void> normalize_value(const Value& value,
+                                                                  const Type& type,
+                                                                  std::string_view path,
+                                                                  const Field* field,
+                                                                  const FieldConstraints* inherited)
 {
     if (type.holds<SingleType>())
     {
@@ -1783,7 +1779,10 @@ inline Value normalize_value(const Value& value, const Type& type, std::string_v
             validate_scalar_constraints(*field, scalar, path);
         for (auto constraints = inherited; constraints; constraints = constraints->parent)
             validate_scalar_constraints(*constraints->field, scalar, path);
-        return value;
+        if constexpr (Normalize)
+            return value;
+        else
+            return;
     }
     if (type.holds<ArrayType>())
     {
@@ -1802,7 +1801,8 @@ inline Value normalize_value(const Value& value, const Type& type, std::string_v
         const auto* element_field = field ? field->m_array_element_field.get() : nullptr;
         std::optional<std::size_t> width;
         ArrayValue result;
-        result.reserve(array.size());
+        if constexpr (Normalize)
+            result.reserve(array.size());
         for (std::size_t index = 0; index < array.size(); ++index)
         {
             if (declaration.rectangular && declaration.element_type->holds<ArrayType>() &&
@@ -1814,12 +1814,19 @@ inline Value normalize_value(const Value& value, const Type& type, std::string_v
                                 "': nested arrays are not rectangular");
                 width = size;
             }
-            result.push_back(normalize_value(array[index], *declaration.element_type,
-                                             std::string{path} + "[" + std::to_string(index) + "]",
-                                             element_field, field ? &constraints : inherited,
-                                             apply_table_schemas));
+            const auto element_path = std::string{path} + "[" + std::to_string(index) + "]";
+            if constexpr (Normalize)
+                result.push_back(normalize_value(array[index], *declaration.element_type,
+                                                 element_path, element_field,
+                                                 field ? &constraints : inherited));
+            else
+                normalize_value<false>(array[index], *declaration.element_type, element_path,
+                                       element_field, field ? &constraints : inherited);
         }
-        return Value{std::move(result)};
+        if constexpr (Normalize)
+            return Value{std::move(result)};
+        else
+            return;
     }
     if (!value.holds<TableValue>())
         throw Error("Validation error for '" + std::string{path} + "': expected table, got " +
@@ -1828,10 +1835,9 @@ inline Value normalize_value(const Value& value, const Type& type, std::string_v
     const auto& schema = type.holds<TaggedTableType>()
                              ? select_tagged_schema(table, type.get<TaggedTableType>(), path)
                              : *type.get<TableType>().schema;
-    if (!apply_table_schemas)
-        return value;
     // Table children start their own field constraints; array bounds never cross into tables.
-    return Value{normalize_table_against_schema(table, schema, path)};
+    if constexpr (Normalize)
+        return Value{normalize_table_against_schema(table, schema, path)};
 }
 
 inline TableValue normalize_table_against_schema(const TableValue& raw_values, const Schema& schema,
@@ -1845,9 +1851,7 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
     }
 
     TableValue values_out{};
-    std::unordered_set<std::string> known_names;
-
-    for (const auto& desc : schema.fields) known_names.insert(desc.m_name);
+    values_out.reserve(raw_values.size() + schema.fields.size());
 
     for (const auto& desc : schema.fields)
     {
@@ -1876,25 +1880,26 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
         }
     }
 
-    std::vector<std::string> raw_names;
-    raw_names.reserve(raw_values.size());
-    for (const auto& [name, value] : raw_values) raw_names.push_back(name);
-    std::sort(raw_names.begin(), raw_names.end());
+    // Declared entries are already normalized. Sort only the remaining entries,
+    // borrowing their keys and values so callback/error ordering stays deterministic.
+    std::vector<const TableValue::value_type*> extra_entries;
+    for (const auto& entry : raw_values)
+        if (!values_out.contains(entry.first))
+            extra_entries.push_back(&entry);
+    std::sort(extra_entries.begin(), extra_entries.end(),
+              [](const auto* a, const auto* b) { return a->first < b->first; });
 
-    for (const auto& name : raw_names)
+    for (const auto* entry : extra_entries)
     {
-        if (known_names.contains(name))
-        {
-            continue;
-        }
-
-        const auto& value = raw_values.at(name);
-
+        const auto& [name, value] = *entry;
         if (!schema.allow_extra_entries)
         {
+            std::vector<std::string> known_names;
+            known_names.reserve(schema.fields.size());
+            for (const auto& field : schema.fields) known_names.push_back(field.m_name);
             throw Error("Unknown parameter '" + child_parameter_path(path, name) +
                         "'. Known parameters are: [" +
-                        as_comma_separated_list(sorted_names(known_names)) + "]");
+                        as_comma_separated_list(std::move(known_names)) + "]");
         }
 
         if (schema.extra_entry_field.has_value())
@@ -2077,7 +2082,9 @@ class ArrayView
         iterator() = default;
         ValueView operator*() const
         {
-            return ArrayView(*values_, path_).at(index_);
+            if (index_ >= values_->size())
+                throw Error("Array index out of bounds at '" + path_ + "'");
+            return ValueView((*values_)[index_], path_ + "[" + std::to_string(index_) + "]");
         }
         iterator& operator++()
         {
@@ -2150,10 +2157,10 @@ class TableView
     ValueView at(std::string_view key) const
     {
         const auto it = values_->find(std::string{key});
-        const auto path = detail::child_parameter_path(path_, key);
+        auto path = detail::child_parameter_path(path_, key);
         if (it == values_->end())
             throw Error("Missing table entry '" + path + "'");
-        return ValueView(it->second, path);
+        return ValueView(it->second, std::move(path));
     }
     /// @brief Checked lookup, equivalent to at(key); never inserts a missing key.
     ValueView operator[](std::string_view key) const
@@ -2412,9 +2419,16 @@ struct Config
         return with_values(make_table(additions), destination_schema);
     }
 
-    const TableValue& values() const
+    /// @brief Borrows the stored table from a live configuration.
+    const TableValue& values() const&
     {
         return values_;
+    }
+
+    /// @brief Transfers the stored table when consuming an owning configuration.
+    TableValue values() &&
+    {
+        return std::move(values_);
     }
 
    private:
@@ -2426,6 +2440,7 @@ struct Config
     friend struct converter<Config>;
     // Tagged bindings strip the discriminator from a payload they have already validated.
     template <typename Base>
+        requires std::has_virtual_destructor_v<Base>
     friend class TaggedBinding;
 
     friend TableValue detail::run_schema_validators(TableValue values, const Schema& schema,
@@ -2644,7 +2659,7 @@ struct converter<T>
     Value write(const T& value) const
         requires detail::ConvertibleToConfig<T>
     {
-        return to_value(value.to_config());
+        return Value{value.to_config().values()};
     }
 };
 
@@ -2776,6 +2791,7 @@ struct converter<std::map<std::string, T, Compare, Allocator>>
     Value write(const container_type& value, const Conversion& conversion = {}) const
     {
         TableValue result;
+        result.reserve(value.size());
         for (const auto& [key, element] : value) result.emplace(key, to_value(element, conversion));
         return Value{std::move(result)};
     }
@@ -2792,8 +2808,10 @@ struct converter<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
         requires detail::ReadableAs<T, Conversion>
     container_type read(ValueView view, const Conversion& conversion = {}) const
     {
+        const auto table = view.as_table();
         container_type result;
-        for (auto entry : view.as_table())
+        result.reserve(table.size());
+        for (auto entry : table)
             result.emplace(std::string{entry.key}, entry.value.template as<T>(conversion));
         return result;
     }
@@ -2803,6 +2821,7 @@ struct converter<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
     Value write(const container_type& value, const Conversion& conversion = {}) const
     {
         TableValue result;
+        result.reserve(value.size());
         for (const auto& [key, element] : value) result.emplace(key, to_value(element, conversion));
         return Value{std::move(result)};
     }
@@ -2961,16 +2980,18 @@ class RecordBinding
         return *this;
     }
 
-    /// @brief Converter entry point: reads a table and delegates to from_config().
+    /// @brief Normalizes the borrowed table directly, then constructs the record.
     T read(ValueView view) const
     {
-        return from_config(converter<Config>{}.read(view));
+        view.as_table();
+        const Config validated(view.value().get<TableValue>(), schema_, std::string{view.path()});
+        return construct_normalized(validated);
     }
 
     /// @brief Converter entry point: returns the validated payload as an owned Value.
     Value write(const T& value) const
     {
-        return to_value(to_config(value));
+        return Value{to_config(value).values()};
     }
 
     /// @brief Returns a copy of the payload schema built from the field declarations.
@@ -3030,6 +3051,7 @@ class RecordBinding
     TableValue serialize_fields(const T& value) const
     {
         TableValue payload;
+        payload.reserve(accessors_.size());
         for (std::size_t i = 0; i < accessors_.size(); ++i)
             payload.emplace(schema_.fields[i].m_name, accessors_[i].get(value));
         return payload;
@@ -3053,6 +3075,7 @@ class RecordBinding
     }
 
     template <typename Base>
+        requires std::has_virtual_destructor_v<Base>
     friend class TaggedBinding;
 
     Schema schema_;
@@ -3083,17 +3106,16 @@ RecordBinding<T> bind()
  * read()/write() implement the converter contract for std::unique_ptr<Base>.
  */
 template <typename Base>
+    requires std::has_virtual_destructor_v<Base>
 class TaggedBinding
 {
-    static_assert(std::has_virtual_destructor_v<Base>,
-                  "A tagged binding base must have a virtual destructor");
-
    public:
     /// @brief Chooses the discriminator field; an empty name throws Error.
     explicit TaggedBinding(std::string discriminator) : discriminator_(std::move(discriminator))
     {
         if (discriminator_.empty())
             throw Error("A tagged table discriminator cannot be empty");
+        schema_.tagged = TaggedTableType{discriminator_, {}};
     }
 
     /**
@@ -3105,14 +3127,12 @@ class TaggedBinding
     TaggedBinding& add_case(std::string tag, RecordBinding<T> binding)
     {
         // Reuse the schema's checks for duplicate tags and discriminator ownership.
-        auto candidate =
-            cases_.empty() ? Schema::Tagged(discriminator_, {{tag, binding.schema()}}) : schema();
-        if (!cases_.empty())
-            candidate.add_case(tag, binding.schema());
+        auto candidate = schema_;
+        candidate.add_case(tag, binding.schema());
         candidate.validate();
         cases_.emplace(
             std::move(tag),
-            Case{binding.schema(), [binding](const Config& config) -> std::unique_ptr<Base>
+            Case{[binding](const Config& config) -> std::unique_ptr<Base>
                  { return std::make_unique<T>(binding.construct_normalized(config)); },
                  [binding](const Base& value)
                  {
@@ -3121,6 +3141,7 @@ class TaggedBinding
                          throw Error("Tagged binding kind does not match the concrete type");
                      return binding.serialize_fields(*concrete);
                  }});
+        schema_ = std::move(candidate);
         return *this;
     }
 
@@ -3134,19 +3155,19 @@ class TaggedBinding
      */
     TaggedBinding& add_validator(std::function<void(const Config&)> validator)
     {
-        if (!validator)
-            throw Error("A schema validator cannot be empty");
-        validators_.push_back(std::move(validator));
+        schema_.add_validator(std::move(validator));
         return *this;
     }
 
     /// @brief Returns a Schema::Tagged describing the discriminator and all cases.
     Schema schema() const
     {
-        std::unordered_map<std::string, Schema> alternatives;
-        for (const auto& [tag, entry] : cases_) alternatives.emplace(tag, entry.payload);
-        auto result = Schema::Tagged(discriminator_, alternatives);
-        result.validators = validators_;
+        require_cases();
+        auto result = schema_;
+        // Alternatives are mutable public schemas. Export independent case records
+        // so editing their fields does not change this binding's assembled schema.
+        for (auto& [tag, alternative] : result.tagged->alternatives)
+            alternative = std::make_shared<Schema>(*alternative);
         return result;
     }
 
@@ -3159,18 +3180,17 @@ class TaggedBinding
      */
     std::unique_ptr<Base> from_config(const Config& config) const
     {
-        const Config validated(config.values(), schema());
-        const auto tag = validated.get<std::string>(discriminator_);
-        const auto& entry = find_case(tag);
-        auto payload = validated.values();
-        payload.erase(discriminator_);
-        return entry.construct(Config(std::move(payload)));
+        require_cases();
+        return construct_normalized(Config(config.values(), schema_));
     }
 
     /// @brief Converter entry point for an owning polymorphic value from a table.
     std::unique_ptr<Base> read(ValueView view) const
     {
-        return from_config(converter<Config>{}.read(view));
+        require_cases();
+        view.as_table();
+        return construct_normalized(
+            Config(view.value().get<TableValue>(), schema_, std::string{view.path()}));
     }
 
     /// @brief Serializes an owned polymorphic value; a null pointer throws Error.
@@ -3178,7 +3198,7 @@ class TaggedBinding
     {
         if (!value)
             throw Error("Cannot serialize a null tagged value");
-        return to_value(to_config(*value));
+        return Value{to_config(*value).values()};
     }
 
     /**
@@ -3190,14 +3210,31 @@ class TaggedBinding
         const std::string tag{value.kind()};
         auto payload = find_case(tag).serialize(value);
         payload.emplace(discriminator_, to_value(tag));
-        return Config(payload, schema());
+        return Config(payload, schema_);
     }
 
    private:
-    /** @internal @brief Couples a payload schema to construction and unvalidated field output. */
+    /** @internal @brief Removes the discriminator from an owned normalized table without copying.
+     */
+    std::unique_ptr<Base> construct_normalized(Config validated) const
+    {
+        const auto tag = validated.get<std::string>(discriminator_);
+        const auto& entry = find_case(tag);
+        auto payload = std::move(validated).values();
+        payload.erase(discriminator_);
+        return entry.construct(Config(std::move(payload)));
+    }
+
+    /** @internal @brief Rejects an incomplete tagged binding before schema use. */
+    void require_cases() const
+    {
+        if (cases_.empty())
+            throw Error("A tagged table needs at least one alternative");
+    }
+
+    /** @internal @brief Couples construction to unvalidated field output for one case. */
     struct Case
     {
-        Schema payload;
         std::function<std::unique_ptr<Base>(const Config&)> construct;
         std::function<TableValue(const Base&)> serialize;
     };
@@ -3213,7 +3250,7 @@ class TaggedBinding
 
     std::string discriminator_;
     std::unordered_map<std::string, Case> cases_;
-    std::vector<std::function<void(const Config&)>> validators_;
+    Schema schema_;
 };
 
 /// @brief Starts a tagged binding; add concrete payloads with add_case().
@@ -3290,6 +3327,7 @@ inline Value node_to_raw_value(const ::toml::node& node, const std::string& key)
 inline TableValue to_raw_parameters(const ::toml::table& tbl)
 {
     TableValue values{};
+    values.reserve(tbl.size());
 
     for (const auto& [name, node] : tbl)
     {
@@ -3324,8 +3362,8 @@ T load(std::string_view filename, const Schema& schema, const Conversion& conver
 {
     try
     {
-        const Config config(from_file(filename), schema, std::string{filename});
-        const Value value{config.values()};
+        Config config(from_file(filename), schema, std::string{filename});
+        const Value value{std::move(config).values()};
         return ValueView(value, std::string{filename}).template as<T>(conversion);
     }
     catch (...)
@@ -3345,6 +3383,44 @@ T load(std::string_view filename)
     return load<T>(filename, T::schema());
 }
 
+namespace detail
+{
+/**
+ * @internal
+ * @brief Parses directly into a binding, which owns both validation and construction.
+ * This path has no independent caller-supplied schema to apply before conversion.
+ */
+template <typename Binding>
+auto load_binding(std::string_view filename, const Binding& binding)
+{
+    try
+    {
+        const Value value{from_file(filename)};
+        return binding.read(ValueView(value, std::string{filename}));
+    }
+    catch (...)
+    {
+        std::throw_with_nested(
+            Error("Error when loading configuration from " + std::string{filename}));
+    }
+}
+}  // namespace detail
+
+/** @brief Loads a record using the binding's schema and conversion in one operation. */
+template <typename T>
+T load(std::string_view filename, const RecordBinding<T>& binding)
+{
+    return detail::load_binding(filename, binding);
+}
+
+/** @brief Loads an owned polymorphic value using the tagged binding's schema. */
+template <typename Base>
+    requires std::has_virtual_destructor_v<Base>
+std::unique_ptr<Base> load(std::string_view filename, const TaggedBinding<Base>& binding)
+{
+    return detail::load_binding(filename, binding);
+}
+
 // Convert values to an independent TOML tree. Tables also represent named maps.
 inline ::toml::table to_table(const TableValue& values);
 
@@ -3354,6 +3430,7 @@ namespace detail
 inline ::toml::array raw_array_to_table(const ArrayValue& values)
 {
     ::toml::array result;
+    result.reserve(values.size());
     for (const auto& value : values)
     {
         if (value.holds<TableValue>())

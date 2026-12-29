@@ -152,16 +152,18 @@ class RecordBinding
         return *this;
     }
 
-    /// @brief Converter entry point: reads a table and delegates to from_config().
+    /// @brief Normalizes the borrowed table directly, then constructs the record.
     T read(ValueView view) const
     {
-        return from_config(converter<Config>{}.read(view));
+        view.as_table();
+        const Config validated(view.value().get<TableValue>(), schema_, std::string{view.path()});
+        return construct_normalized(validated);
     }
 
     /// @brief Converter entry point: returns the validated payload as an owned Value.
     Value write(const T& value) const
     {
-        return to_value(to_config(value));
+        return Value{to_config(value).values()};
     }
 
     /// @brief Returns a copy of the payload schema built from the field declarations.
@@ -221,6 +223,7 @@ class RecordBinding
     TableValue serialize_fields(const T& value) const
     {
         TableValue payload;
+        payload.reserve(accessors_.size());
         for (std::size_t i = 0; i < accessors_.size(); ++i)
             payload.emplace(schema_.fields[i].m_name, accessors_[i].get(value));
         return payload;
@@ -244,6 +247,7 @@ class RecordBinding
     }
 
     template <typename Base>
+        requires std::has_virtual_destructor_v<Base>
     friend class TaggedBinding;
 
     Schema schema_;
@@ -274,17 +278,16 @@ RecordBinding<T> bind()
  * read()/write() implement the converter contract for std::unique_ptr<Base>.
  */
 template <typename Base>
+    requires std::has_virtual_destructor_v<Base>
 class TaggedBinding
 {
-    static_assert(std::has_virtual_destructor_v<Base>,
-                  "A tagged binding base must have a virtual destructor");
-
    public:
     /// @brief Chooses the discriminator field; an empty name throws Error.
     explicit TaggedBinding(std::string discriminator) : discriminator_(std::move(discriminator))
     {
         if (discriminator_.empty())
             throw Error("A tagged table discriminator cannot be empty");
+        schema_.tagged = TaggedTableType{discriminator_, {}};
     }
 
     /**
@@ -296,14 +299,12 @@ class TaggedBinding
     TaggedBinding& add_case(std::string tag, RecordBinding<T> binding)
     {
         // Reuse the schema's checks for duplicate tags and discriminator ownership.
-        auto candidate =
-            cases_.empty() ? Schema::Tagged(discriminator_, {{tag, binding.schema()}}) : schema();
-        if (!cases_.empty())
-            candidate.add_case(tag, binding.schema());
+        auto candidate = schema_;
+        candidate.add_case(tag, binding.schema());
         candidate.validate();
         cases_.emplace(
             std::move(tag),
-            Case{binding.schema(), [binding](const Config& config) -> std::unique_ptr<Base>
+            Case{[binding](const Config& config) -> std::unique_ptr<Base>
                  { return std::make_unique<T>(binding.construct_normalized(config)); },
                  [binding](const Base& value)
                  {
@@ -312,6 +313,7 @@ class TaggedBinding
                          throw Error("Tagged binding kind does not match the concrete type");
                      return binding.serialize_fields(*concrete);
                  }});
+        schema_ = std::move(candidate);
         return *this;
     }
 
@@ -325,19 +327,19 @@ class TaggedBinding
      */
     TaggedBinding& add_validator(std::function<void(const Config&)> validator)
     {
-        if (!validator)
-            throw Error("A schema validator cannot be empty");
-        validators_.push_back(std::move(validator));
+        schema_.add_validator(std::move(validator));
         return *this;
     }
 
     /// @brief Returns a Schema::Tagged describing the discriminator and all cases.
     Schema schema() const
     {
-        std::unordered_map<std::string, Schema> alternatives;
-        for (const auto& [tag, entry] : cases_) alternatives.emplace(tag, entry.payload);
-        auto result = Schema::Tagged(discriminator_, alternatives);
-        result.validators = validators_;
+        require_cases();
+        auto result = schema_;
+        // Alternatives are mutable public schemas. Export independent case records
+        // so editing their fields does not change this binding's assembled schema.
+        for (auto& [tag, alternative] : result.tagged->alternatives)
+            alternative = std::make_shared<Schema>(*alternative);
         return result;
     }
 
@@ -350,18 +352,17 @@ class TaggedBinding
      */
     std::unique_ptr<Base> from_config(const Config& config) const
     {
-        const Config validated(config.values(), schema());
-        const auto tag = validated.get<std::string>(discriminator_);
-        const auto& entry = find_case(tag);
-        auto payload = validated.values();
-        payload.erase(discriminator_);
-        return entry.construct(Config(std::move(payload)));
+        require_cases();
+        return construct_normalized(Config(config.values(), schema_));
     }
 
     /// @brief Converter entry point for an owning polymorphic value from a table.
     std::unique_ptr<Base> read(ValueView view) const
     {
-        return from_config(converter<Config>{}.read(view));
+        require_cases();
+        view.as_table();
+        return construct_normalized(
+            Config(view.value().get<TableValue>(), schema_, std::string{view.path()}));
     }
 
     /// @brief Serializes an owned polymorphic value; a null pointer throws Error.
@@ -369,7 +370,7 @@ class TaggedBinding
     {
         if (!value)
             throw Error("Cannot serialize a null tagged value");
-        return to_value(to_config(*value));
+        return Value{to_config(*value).values()};
     }
 
     /**
@@ -381,14 +382,31 @@ class TaggedBinding
         const std::string tag{value.kind()};
         auto payload = find_case(tag).serialize(value);
         payload.emplace(discriminator_, to_value(tag));
-        return Config(payload, schema());
+        return Config(payload, schema_);
     }
 
    private:
-    /** @internal @brief Couples a payload schema to construction and unvalidated field output. */
+    /** @internal @brief Removes the discriminator from an owned normalized table without copying.
+     */
+    std::unique_ptr<Base> construct_normalized(Config validated) const
+    {
+        const auto tag = validated.get<std::string>(discriminator_);
+        const auto& entry = find_case(tag);
+        auto payload = std::move(validated).values();
+        payload.erase(discriminator_);
+        return entry.construct(Config(std::move(payload)));
+    }
+
+    /** @internal @brief Rejects an incomplete tagged binding before schema use. */
+    void require_cases() const
+    {
+        if (cases_.empty())
+            throw Error("A tagged table needs at least one alternative");
+    }
+
+    /** @internal @brief Couples construction to unvalidated field output for one case. */
     struct Case
     {
-        Schema payload;
         std::function<std::unique_ptr<Base>(const Config&)> construct;
         std::function<TableValue(const Base&)> serialize;
     };
@@ -404,7 +422,7 @@ class TaggedBinding
 
     std::string discriminator_;
     std::unordered_map<std::string, Case> cases_;
-    std::vector<std::function<void(const Config&)>> validators_;
+    Schema schema_;
 };
 
 /// @brief Starts a tagged binding; add concrete payloads with add_case().

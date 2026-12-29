@@ -67,6 +67,7 @@ inline Value node_to_raw_value(const ::toml::node& node, const std::string& key)
 inline TableValue to_raw_parameters(const ::toml::table& tbl)
 {
     TableValue values{};
+    values.reserve(tbl.size());
 
     for (const auto& [name, node] : tbl)
     {
@@ -101,8 +102,8 @@ T load(std::string_view filename, const Schema& schema, const Conversion& conver
 {
     try
     {
-        const Config config(from_file(filename), schema, std::string{filename});
-        const Value value{config.values()};
+        Config config(from_file(filename), schema, std::string{filename});
+        const Value value{std::move(config).values()};
         return ValueView(value, std::string{filename}).template as<T>(conversion);
     }
     catch (...)
@@ -122,6 +123,44 @@ T load(std::string_view filename)
     return load<T>(filename, T::schema());
 }
 
+namespace detail
+{
+/**
+ * @internal
+ * @brief Parses directly into a binding, which owns both validation and construction.
+ * This path has no independent caller-supplied schema to apply before conversion.
+ */
+template <typename Binding>
+auto load_binding(std::string_view filename, const Binding& binding)
+{
+    try
+    {
+        const Value value{from_file(filename)};
+        return binding.read(ValueView(value, std::string{filename}));
+    }
+    catch (...)
+    {
+        std::throw_with_nested(
+            Error("Error when loading configuration from " + std::string{filename}));
+    }
+}
+}  // namespace detail
+
+/** @brief Loads a record using the binding's schema and conversion in one operation. */
+template <typename T>
+T load(std::string_view filename, const RecordBinding<T>& binding)
+{
+    return detail::load_binding(filename, binding);
+}
+
+/** @brief Loads an owned polymorphic value using the tagged binding's schema. */
+template <typename Base>
+    requires std::has_virtual_destructor_v<Base>
+std::unique_ptr<Base> load(std::string_view filename, const TaggedBinding<Base>& binding)
+{
+    return detail::load_binding(filename, binding);
+}
+
 // Convert values to an independent TOML tree. Tables also represent named maps.
 inline ::toml::table to_table(const TableValue& values);
 
@@ -131,6 +170,7 @@ namespace detail
 inline ::toml::array raw_array_to_table(const ArrayValue& values)
 {
     ::toml::array result;
+    result.reserve(values.size());
     for (const auto& value : values)
     {
         if (value.holds<TableValue>())

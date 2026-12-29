@@ -44,14 +44,6 @@ inline std::string scalar_to_string(const Scalar& scalar)
 }
 
 /** @internal @brief Returns keys in stable order for schema checks and diagnostics. */
-inline std::vector<std::string> sorted_names(const std::unordered_set<std::string>& names)
-{
-    std::vector<std::string> result{names.begin(), names.end()};
-    std::sort(result.begin(), result.end());
-    return result;
-}
-
-/** @internal @brief Returns keys in stable order for schema checks and diagnostics. */
 inline std::vector<std::string> sorted_names(
     const std::unordered_map<std::string, std::shared_ptr<Schema>>& values)
 {

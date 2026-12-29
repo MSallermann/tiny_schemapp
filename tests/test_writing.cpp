@@ -636,3 +636,85 @@ TEST_CASE("TOML helpers accept local converters for unmodified application types
     CHECK_THROWS_AS(schema_toml::write_file(42, filename), Error);
     CHECK(schema_toml::load<Entry>(filename, conversion.schema(), conversion).value == 9);
 }
+
+TEST_CASE("TOML binding loads validate once and retain independent explicit schemas")
+{
+    struct Entry
+    {
+        int value;
+    };
+    int validations = 0;
+    int constructions = 0;
+    auto binding = bind<Entry>()
+                       .field(Field::Int("value").min(1).default_value(7), &Entry::value)
+                       .add_validator([&](const Config&) { ++validations; })
+                       .construct(
+                           [&](const Config& config)
+                           {
+                               ++constructions;
+                               return Entry{config.get<int>("value")};
+                           });
+    TemporaryDirectory directory;
+    const auto filename = (directory.path / "binding.toml").string();
+    schema_toml::write_file(make_table({}), filename);
+    CHECK(schema_toml::load(filename, binding).value == 7);
+    CHECK(validations == 1);
+    CHECK(constructions == 1);
+
+    schema_toml::write_file(make_table({{"value", 9}}), filename);
+    const Schema stricter{Field::Int("value").max(8)};
+    CHECK_THROWS_AS(schema_toml::load<Entry>(filename, stricter, binding), Error);
+    CHECK(constructions == 1);
+    schema_toml::write_file(make_table({{"value", 0}}), filename);
+    const Schema looser{Field::Int("value")};
+    CHECK_THROWS_AS(schema_toml::load<Entry>(filename, looser, binding), Error);
+    CHECK_THROWS_AS(schema_toml::load(filename, binding), Error);
+    CHECK(constructions == 1);
+    try
+    {
+        (void)schema_toml::load(filename, binding);
+        FAIL("Invalid binding input must fail");
+    }
+    catch (const Error& error)
+    {
+        CHECK(format_error(error).find(filename) != std::string::npos);
+        CHECK(format_error(error).find("value") != std::string::npos);
+    }
+}
+
+TEST_CASE("TOML tagged binding loads validate the selected case once")
+{
+    struct Base
+    {
+        virtual ~Base() = default;
+        virtual std::string_view kind() const = 0;
+    };
+    struct Item : Base
+    {
+        int value;
+        std::string_view kind() const override
+        {
+            return "item";
+        }
+    };
+    int payload_checks = 0;
+    int tagged_checks = 0;
+    auto payload = bind<Item>()
+                       .field(Field::Int("value").default_value(3), &Item::value)
+                       .add_validator([&](const Config&) { ++payload_checks; });
+    auto binding = tagged<Base>("kind")
+                       .add_case("item", payload)
+                       .add_validator([&](const Config&) { ++tagged_checks; });
+    TemporaryDirectory directory;
+    const auto filename = (directory.path / "tagged.toml").string();
+    schema_toml::write_file(make_table({{"kind", "item"}}), filename);
+    const auto result = schema_toml::load(filename, binding);
+    REQUIRE(dynamic_cast<Item*>(result.get()));
+    CHECK(static_cast<Item&>(*result).value == 3);
+    CHECK(payload_checks == 1);
+    CHECK(tagged_checks == 1);
+    schema_toml::write_file(make_table({{"kind", "unknown"}}), filename);
+    CHECK_THROWS_AS(schema_toml::load(filename, binding), Error);
+    CHECK(payload_checks == 1);
+    CHECK(tagged_checks == 1);
+}

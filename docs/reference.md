@@ -575,6 +575,9 @@ The original config and additions remain unchanged. Empty additions still valida
 against the destination schema. Existing values, including defaults from the source
 config, remain present and must be accepted by that schema.
 
+Consuming a configuration with `std::move(config).values()` transfers its owned
+`TableValue`. Calling `values()` on a live lvalue borrows the table instead.
+
 ## Domain types
 
 External converters and bindings keep application types independent of this library
@@ -707,6 +710,9 @@ Bindings own their validators, which must be copyable. A tagged binding runs the
 selected payload validators once, followed by its tagged validators, per read or
 write. Separate operations, including config construction and later extraction,
 can each validate values; validators should not depend on prior calls.
+`toml::load(filename, binding)` applies the binding directly, without a separate
+Config validation before conversion. A child binding still enforces its own
+schema independently of the containing field's schema.
 
 ### Arrays, tensors, maps, and tables
 
@@ -1019,8 +1025,15 @@ types and parser remain in the global `::toml` namespace.
 | --- | --- |
 | `tiny_schema::toml::from_file(filename)` | Parse a file into a `TableValue`, without schema validation. |
 | `tiny_schema::toml::to_raw_parameters(table)` | Convert a `toml::table` to a `TableValue`. |
+| `tiny_schema::toml::load(filename, binding)` | Parse and validate through a record or tagged binding; infer the result type. |
 | `tiny_schema::toml::load<T>(filename)` | Parse, validate using `T::schema()`, and read through `converter<T>`. |
 | `tiny_schema::toml::load<T>(filename, schema, conversion)` | Parse, validate with an explicit schema, and use a local converter. |
+
+Use `load(filename, binding)` when a binding supplies the complete input contract.
+Its root validators run once during loading. The overload accepting an explicit
+schema and converter enforces both contracts independently; they may differ.
+Nested child bindings likewise check their own schemas, which can differ from
+the enclosing field declarations.
 
 For TOML already in memory:
 

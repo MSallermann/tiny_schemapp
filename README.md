@@ -90,8 +90,7 @@ int main()
 
     try
     {
-        auto settings = tiny_schema::toml::load<Settings>(
-            "input.toml", settings_binding.schema(), settings_binding);
+        auto settings = tiny_schema::toml::load("input.toml", settings_binding);
 
         // Ordinary C++ objects, ready for the simulation.
         settings.moves.at("gentle").amplitude *= 0.5;

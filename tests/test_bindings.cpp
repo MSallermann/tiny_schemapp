@@ -655,3 +655,68 @@ TEST_CASE("bindings recursively convert domain arrays and maps with methods or c
     invalid.groups.at("a")[0] = Position{-1.0, 8.0};
     CHECK_THROWS_AS(binding.to_config(invalid), Error);
 }
+
+TEST_CASE("tagged bindings retain case schemas without exposing their field declarations")
+{
+    auto binding = frame_binding();
+    auto exported = binding.schema();
+    exported.tagged->alternatives.at("water_frame")->fields.clear();
+    exported.tagged->alternatives.erase("three_atom");
+    const auto saved = binding.to_config(WaterFrame{4});
+    CHECK(saved.get<int>("oxygen") == 4);
+    CHECK_THROWS_AS(binding.to_config(WaterFrame{-1}), Error);
+    CHECK(binding.schema().tagged->alternatives.size() == 2);
+    CHECK(binding.to_config(ThreeAtomFrame{1, 2, 3}).get<int>("k") == 3);
+
+    struct CountCopies
+    {
+        int* copies;
+        explicit CountCopies(int& count) : copies(&count) {}
+        CountCopies(const CountCopies& other) : copies(other.copies)
+        {
+            ++*copies;
+        }
+        void operator()(const Config&) const {}
+    };
+    int validator_copies = 0;
+    binding.add_validator(CountCopies{validator_copies});
+    validator_copies = 0;
+    CHECK(binding.to_config(WaterFrame{2}).get<int>("oxygen") == 2);
+    CHECK(validator_copies == 0);
+
+    int checks = 0;
+    binding.add_validator([&](const Config&) { ++checks; });
+    const Value raw{make_table({{"kind", "water_frame"}, {"oxygen", 2}})};
+    const auto frame = binding.read(ValueView(raw));
+    CHECK(checks == 1);
+    CHECK(ValueView(raw).as_table()["kind"].as<std::string>() == "water_frame");
+    const auto encoded = binding.write(frame);
+    CHECK(checks == 2);
+    CHECK(ValueView(encoded).as_table()["oxygen"].as<int>() == 2);
+    CHECK_THROWS_AS(binding.add_case("water_frame", three_atom_binding()), Error);
+    CHECK(binding.to_config(WaterFrame{2}).get<int>("oxygen") == 2);
+}
+
+TEST_CASE("nested binding conversion enforces both field and converter constraints")
+{
+    struct Child
+    {
+        int value;
+    };
+    struct Parent
+    {
+        Child child;
+    };
+    const auto child = bind<Child>().field(Field::Int("value").min(2), &Child::value);
+    const auto parent = bind<Parent>().field(
+        Field::Table("child", Schema{Field::Int("value").max(8)}), &Parent::child, child);
+    for (int bad : {1, 9})
+    {
+        const Value raw{make_table({{"child", make_table({{"value", bad}})}})};
+        CHECK_THROWS_AS(parent.read(ValueView(raw)), Error);
+        CHECK_THROWS_AS(parent.write(Parent{Child{bad}}), Error);
+    }
+    const Value raw{make_table({{"child", make_table({{"value", 4}})}})};
+    CHECK(parent.read(ValueView(raw)).child.value == 4);
+    CHECK(ValueView(raw).as_table()["child"].as_table()["value"].as<int>() == 4);
+}

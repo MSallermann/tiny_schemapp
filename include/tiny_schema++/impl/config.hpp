@@ -78,9 +78,16 @@ struct Config
         return with_values(make_table(additions), destination_schema);
     }
 
-    const TableValue& values() const
+    /// @brief Borrows the stored table from a live configuration.
+    const TableValue& values() const&
     {
         return values_;
+    }
+
+    /// @brief Transfers the stored table when consuming an owning configuration.
+    TableValue values() &&
+    {
+        return std::move(values_);
     }
 
    private:
@@ -92,6 +99,7 @@ struct Config
     friend struct converter<Config>;
     // Tagged bindings strip the discriminator from a payload they have already validated.
     template <typename Base>
+        requires std::has_virtual_destructor_v<Base>
     friend class TaggedBinding;
 
     friend TableValue detail::run_schema_validators(TableValue values, const Schema& schema,

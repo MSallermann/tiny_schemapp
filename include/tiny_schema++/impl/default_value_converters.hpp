@@ -185,7 +185,7 @@ struct converter<T>
     Value write(const T& value) const
         requires detail::ConvertibleToConfig<T>
     {
-        return to_value(value.to_config());
+        return Value{value.to_config().values()};
     }
 };
 
@@ -317,6 +317,7 @@ struct converter<std::map<std::string, T, Compare, Allocator>>
     Value write(const container_type& value, const Conversion& conversion = {}) const
     {
         TableValue result;
+        result.reserve(value.size());
         for (const auto& [key, element] : value) result.emplace(key, to_value(element, conversion));
         return Value{std::move(result)};
     }
@@ -333,8 +334,10 @@ struct converter<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
         requires detail::ReadableAs<T, Conversion>
     container_type read(ValueView view, const Conversion& conversion = {}) const
     {
+        const auto table = view.as_table();
         container_type result;
-        for (auto entry : view.as_table())
+        result.reserve(table.size());
+        for (auto entry : table)
             result.emplace(std::string{entry.key}, entry.value.template as<T>(conversion));
         return result;
     }
@@ -344,6 +347,7 @@ struct converter<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
     Value write(const container_type& value, const Conversion& conversion = {}) const
     {
         TableValue result;
+        result.reserve(value.size());
         for (const auto& [key, element] : value) result.emplace(key, to_value(element, conversion));
         return Value{std::move(result)};
     }

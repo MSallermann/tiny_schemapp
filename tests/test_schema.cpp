@@ -1131,3 +1131,35 @@ TEST_CASE("normalization preserves inherited scalar constraints and per-entry ar
     CHECK(config.get<std::vector<Config>>("children").size() == 2);
     CHECK(validations == 2);
 }
+
+TEST_CASE("normalization processes extra keys in stable order after declared fields")
+{
+    std::vector<int> visited;
+    Schema entry{Field::Int("id")};
+    entry.add_validator([&](const Config& value) { visited.push_back(value.get<int>("id")); });
+    Schema schema{Field::Int("optional").optional(), Field::Int("defaulted").default_value(7),
+                  Field::Table("declared", entry)};
+    schema.allow_extra_entries = true;
+    schema.extra_entry_type = Type::table(entry);
+    const auto raw = make_table({{"z", make_table({{"id", 3}})},
+                                 {"declared", make_table({{"id", 1}})},
+                                 {"a", make_table({{"id", 2}})}});
+    const Config config(raw, schema);
+    CHECK(visited == std::vector<int>{1, 2, 3});
+    CHECK(config.get<int>("defaulted") == 7);
+    CHECK_FALSE(config.contains("optional"));
+    CHECK_FALSE(raw.contains("defaulted"));
+    schema.allow_extra_entries = false;
+    schema.extra_entry_type.reset();
+    CHECK_THROWS_WITH_AS(Config(raw, schema), doctest::Contains("Unknown parameter 'a'"), Error);
+}
+
+TEST_CASE("consuming a config transfers its owned values")
+{
+    Config config(make_table({{"items", std::vector<int>{1, 2, 3}}}),
+                  Schema{Field::Int("items").array()});
+    const auto* storage = config.at("items").get<ArrayValue>().data();
+    const Value value{std::move(config).values()};
+    CHECK(value.get<TableValue>().at("items").get<ArrayValue>().data() == storage);
+    CHECK(ValueView(value).as_table()["items"].as<std::vector<int>>() == std::vector<int>{1, 2, 3});
+}

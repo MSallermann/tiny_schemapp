@@ -121,7 +121,9 @@ class ArrayView
         iterator() = default;
         ValueView operator*() const
         {
-            return ArrayView(*values_, path_).at(index_);
+            if (index_ >= values_->size())
+                throw Error("Array index out of bounds at '" + path_ + "'");
+            return ValueView((*values_)[index_], path_ + "[" + std::to_string(index_) + "]");
         }
         iterator& operator++()
         {
@@ -194,10 +196,10 @@ class TableView
     ValueView at(std::string_view key) const
     {
         const auto it = values_->find(std::string{key});
-        const auto path = detail::child_parameter_path(path_, key);
+        auto path = detail::child_parameter_path(path_, key);
         if (it == values_->end())
             throw Error("Missing table entry '" + path + "'");
-        return ValueView(it->second, path);
+        return ValueView(it->second, std::move(path));
     }
     /// @brief Checked lookup, equivalent to at(key); never inserts a missing key.
     ValueView operator[](std::string_view key) const

@@ -26,13 +26,13 @@ struct FieldConstraints
 /**
  * @internal
  * @brief Checks shape and constraints while producing owned, normalized values.
- * Defined after Schema. Schema-definition checks set apply_table_schemas=false:
- * they check default shapes and scalar constraints without running table validators.
+ * Defined after Schema. Normalize=false checks default shapes and scalar
+ * constraints without allocating output values or running table validators.
  */
-inline Value normalize_value(const Value& value, const Type& type, std::string_view path,
-                             const Field* field = nullptr,
-                             const FieldConstraints* inherited = nullptr,
-                             bool apply_table_schemas = true);
+template <bool Normalize = true>
+inline std::conditional_t<Normalize, Value, void> normalize_value(
+    const Value& value, const Type& type, std::string_view path, const Field* field = nullptr,
+    const FieldConstraints* inherited = nullptr);
 
 /** @internal @brief Checks one scalar's declared kind and rejects non-finite floating values. */
 inline void validate_scalar(const SingleParameterKind& expected, const Scalar& scalar,
