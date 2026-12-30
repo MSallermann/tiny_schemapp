@@ -68,19 +68,22 @@ inline Schema exported_schema_schema()
                {"TaggedTable", Schema{Field::Table("tagged", Schema::ref("tagged"))}}})}});
 }
 
-/**
- * @brief Copies declarations, constraints, and metadata into a versioned value table.
- * Does not validate the source or run/export runtime callbacks. References remain
- * symbolic. Call schema.validate() separately when exporting an unchecked declaration.
- */
-inline TableValue export_schema(const Schema& schema)
+namespace detail
 {
-    const auto export_tagged = [](const TaggedTableType& tagged)
+/** @internal @brief Exports a graph while rejecting cycles through concrete schema pointers. */
+inline TableValue export_schema_impl(const Schema& schema,
+                                     std::unordered_set<const Schema*>& active)
+{
+    if (!active.insert(&schema).second)
+        throw Error(
+            "Cannot export a cycle through concrete schema pointers; use Schema::self "
+            "or Schema::ref for recursive declarations");
+    const auto export_tagged = [&](const TaggedTableType& tagged)
     {
         TableValue alternatives;
         alternatives.reserve(tagged.alternatives.size());
         for (const auto& [tag, alternative] : tagged.alternatives)
-            alternatives.emplace(tag, export_schema(*alternative));
+            alternatives.emplace(tag, export_schema_impl(*alternative, active));
         TableValue result;
         result.reserve(2);
         result.emplace("discriminator", Scalar{tagged.discriminator});
@@ -134,7 +137,7 @@ inline TableValue export_schema(const Schema& schema)
                 else if constexpr (std::is_same_v<T, TableType>)
                 {
                     result.emplace("kind", Scalar{std::string{"Table"}});
-                    result.emplace("schema", export_schema(*descriptor.schema));
+                    result.emplace("schema", export_schema_impl(*descriptor.schema, active));
                 }
                 else if constexpr (std::is_same_v<T, RefType>)
                 {
@@ -212,10 +215,25 @@ inline TableValue export_schema(const Schema& schema)
         TableValue definitions;
         definitions.reserve(schema.definitions.size());
         for (const auto& [name, definition] : schema.definitions)
-            definitions.emplace(name, export_schema(*definition));
+            definitions.emplace(name, export_schema_impl(*definition, active));
         result.emplace("definitions", std::move(definitions));
     }
+    active.erase(&schema);
     return result;
+}
+}  // namespace detail
+
+/**
+ * @brief Copies declarations, constraints, and metadata into a versioned value table.
+ * Does not validate the source or run/export runtime callbacks. References remain
+ * symbolic. Call schema.validate() separately when exporting an unchecked declaration.
+ * @throws Error For cycles through concrete schema pointers. Express recursion with
+ * Schema::self or Schema::ref so its exported representation stays finite.
+ */
+inline TableValue export_schema(const Schema& schema)
+{
+    std::unordered_set<const Schema*> active;
+    return detail::export_schema_impl(schema, active);
 }
 
 }  // namespace tiny_schema

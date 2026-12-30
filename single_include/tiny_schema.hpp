@@ -184,6 +184,24 @@ namespace detail
 inline constexpr std::array<SingleParameterKind, 4> scalar_kinds{FloatKind{}, IntKind{}, BoolKind{},
                                                                  StringKind{}};
 
+/** @internal @brief Checks integral ranges, including character and extended integer types. */
+template <std::integral To, std::integral From>
+constexpr bool integral_in_range(From value)
+{
+    if constexpr (std::is_signed_v<From> && !std::is_signed_v<To>)
+        if (value < 0)
+            return false;
+    if constexpr (std::numeric_limits<From>::digits <= std::numeric_limits<To>::digits)
+        return true;
+    else
+    {
+        if constexpr (std::is_signed_v<From> && std::is_signed_v<To>)
+            if (value < static_cast<From>(std::numeric_limits<To>::lowest()))
+                return false;
+        return value <= static_cast<From>(std::numeric_limits<To>::max());
+    }
+}
+
 /** @internal @brief Maps scalar storage types to their schema kind tags. */
 template <typename T>
 struct KindOf;
@@ -506,7 +524,17 @@ struct Value
         return *this;
     }
     /// @brief Transfers storage; invalidates views into the destination's replaced storage.
-    Value& operator=(Value&&) noexcept = default;
+    Value& operator=(Value&& other) noexcept
+    {
+        if (this != &other)
+        {
+            // The source may be a descendant owned by this value. Take its storage
+            // before releasing the parent container that holds the source object.
+            auto storage = std::move(other.value_);
+            value_ = std::move(storage);
+        }
+        return *this;
+    }
 
     /** @brief Takes scalar storage by value. @param single Scalar to copy/move into this Value. */
     Value(Scalar single) : value_(std::move(single)) {}
@@ -1277,7 +1305,7 @@ struct Field
         }
         else
         {
-            if (!std::in_range<std::int64_t>(value))
+            if (!detail::integral_in_range<std::int64_t>(value))
                 throw Error(
                     "Integral value is outside tiny_schema's supported signed 64-bit range");
             return default_value(tiny_schema::Scalar{static_cast<std::int64_t>(value)});
@@ -1880,7 +1908,7 @@ T read_scalar(const Scalar& value, std::string_view name)
                        !std::is_same_v<T, bool>)
     {
         const auto source = read_scalar<std::int64_t>(value, name);
-        if (!std::in_range<T>(source))
+        if (!integral_in_range<T>(source))
         {
             throw ValueError(value_location(name) + ": " + scalar_to_string(value) +
                              " is outside the range of the requested integer type.");
@@ -1960,7 +1988,8 @@ class Tensor
      * @tparam Indices Integral argument types; exactly Rank arguments are required.
      * @param indices Zero-based coordinates, outermost dimension first.
      * @return The element by value, not a mutable reference.
-     * @throws Error For a negative coordinate or a coordinate outside its dimension.
+     * @throws Error For a negative coordinate, a coordinate outside its dimension, or a
+     *               flattened offset overflow.
      * @throws std::out_of_range If manually supplied storage is shorter than the computed offset.
      */
     template <typename... Indices>
@@ -1974,6 +2003,9 @@ class Tensor
         {
             if (coordinates[dimension] >= shape_[dimension])
                 throw Error("Tensor index is out of bounds");
+            if (offset > (std::numeric_limits<std::size_t>::max() - coordinates[dimension]) /
+                             shape_[dimension])
+                throw Error("Tensor index offset overflows size_t");
             offset = offset * shape_[dimension] + coordinates[dimension];
         }
         return values_.at(offset);
@@ -1989,6 +2021,8 @@ class Tensor
             if (index < 0)
                 throw Error("Tensor indices cannot be negative");
         }
+        if (!detail::integral_in_range<std::size_t>(index))
+            throw Error("Tensor index is out of bounds");
         return static_cast<std::size_t>(index);
     }
 
@@ -4383,19 +4417,22 @@ inline Schema exported_schema_schema()
                {"TaggedTable", Schema{Field::Table("tagged", Schema::ref("tagged"))}}})}});
 }
 
-/**
- * @brief Copies declarations, constraints, and metadata into a versioned value table.
- * Does not validate the source or run/export runtime callbacks. References remain
- * symbolic. Call schema.validate() separately when exporting an unchecked declaration.
- */
-inline TableValue export_schema(const Schema& schema)
+namespace detail
 {
-    const auto export_tagged = [](const TaggedTableType& tagged)
+/** @internal @brief Exports a graph while rejecting cycles through concrete schema pointers. */
+inline TableValue export_schema_impl(const Schema& schema,
+                                     std::unordered_set<const Schema*>& active)
+{
+    if (!active.insert(&schema).second)
+        throw Error(
+            "Cannot export a cycle through concrete schema pointers; use Schema::self "
+            "or Schema::ref for recursive declarations");
+    const auto export_tagged = [&](const TaggedTableType& tagged)
     {
         TableValue alternatives;
         alternatives.reserve(tagged.alternatives.size());
         for (const auto& [tag, alternative] : tagged.alternatives)
-            alternatives.emplace(tag, export_schema(*alternative));
+            alternatives.emplace(tag, export_schema_impl(*alternative, active));
         TableValue result;
         result.reserve(2);
         result.emplace("discriminator", Scalar{tagged.discriminator});
@@ -4449,7 +4486,7 @@ inline TableValue export_schema(const Schema& schema)
                 else if constexpr (std::is_same_v<T, TableType>)
                 {
                     result.emplace("kind", Scalar{std::string{"Table"}});
-                    result.emplace("schema", export_schema(*descriptor.schema));
+                    result.emplace("schema", export_schema_impl(*descriptor.schema, active));
                 }
                 else if constexpr (std::is_same_v<T, RefType>)
                 {
@@ -4527,10 +4564,25 @@ inline TableValue export_schema(const Schema& schema)
         TableValue definitions;
         definitions.reserve(schema.definitions.size());
         for (const auto& [name, definition] : schema.definitions)
-            definitions.emplace(name, export_schema(*definition));
+            definitions.emplace(name, export_schema_impl(*definition, active));
         result.emplace("definitions", std::move(definitions));
     }
+    active.erase(&schema);
     return result;
+}
+}  // namespace detail
+
+/**
+ * @brief Copies declarations, constraints, and metadata into a versioned value table.
+ * Does not validate the source or run/export runtime callbacks. References remain
+ * symbolic. Call schema.validate() separately when exporting an unchecked declaration.
+ * @throws Error For cycles through concrete schema pointers. Express recursion with
+ * Schema::self or Schema::ref so its exported representation stays finite.
+ */
+inline TableValue export_schema(const Schema& schema)
+{
+    std::unordered_set<const Schema*> active;
+    return detail::export_schema_impl(schema, active);
 }
 
 }  // namespace tiny_schema
@@ -4619,7 +4671,7 @@ struct converter<T>
     {
         if constexpr (std::is_integral_v<T> && !std::same_as<T, bool>)
         {
-            if (!std::in_range<std::int64_t>(value))
+            if (!detail::integral_in_range<std::int64_t>(value))
                 throw Error(
                     "Integral value is outside tiny_schema's supported signed 64-bit range");
             return Value{Scalar{static_cast<std::int64_t>(value)}};
@@ -5676,6 +5728,40 @@ class RecordBinding
         return {*this,
                 field != schema_.fields.end() && references_this_schema<Member>(field->m_type)};
     }
+
+    // Tagged schemas inject a discriminator into the payload and its self children.
+    // Restore the payload representation before any custom constructor/converter
+    // sees it, preserving discriminator-like user fields in unrelated schemas.
+    void remove_discriminator(TableValue& values, const std::string& discriminator) const
+    {
+        values.erase(discriminator);
+        for (auto& entry : values)
+        {
+            const auto& name = entry.first;
+            auto& value = entry.second;
+            const auto field =
+                std::find_if(schema_.fields.begin(), schema_.fields.end(),
+                             [&](const Field& field) { return field.m_name == name; });
+            const Type* type = field != schema_.fields.end() ? &field->m_type
+                               : schema_.extra_entry_field   ? &schema_.extra_entry_field->m_type
+                               : schema_.extra_entry_type    ? &*schema_.extra_entry_type
+                                                             : nullptr;
+            if (type)
+                remove_discriminator(value, *type, discriminator);
+        }
+    }
+
+    void remove_discriminator(Value& value, const Type& type,
+                              const std::string& discriminator) const
+    {
+        if (type.holds<ArrayType>())
+        {
+            for (auto& element : value.get<ArrayValue>())
+                remove_discriminator(element, *type.get<ArrayType>().element_type, discriminator);
+        }
+        else if (references_this_schema<T>(type))
+            remove_discriminator(value.get<TableValue>(), discriminator);
+    }
     /** @internal @brief Checks a candidate declaration before changing the binding. */
     RecordBinding& add_field(detail::BindingField declaration, Access access)
     {
@@ -5796,8 +5882,14 @@ class TaggedBinding
         candidate.validate();
         cases_.emplace(
             std::move(tag),
-            Case{[binding](const Config& config, const std::string& path) -> std::unique_ptr<Base>
-                 { return std::make_unique<T>(binding.construct_normalized(config, path)); },
+            Case{[binding, discriminator = discriminator_](
+                     Config config, const std::string& path) -> std::unique_ptr<Base>
+                 {
+                     auto payload = std::move(config).values();
+                     binding.remove_discriminator(payload, discriminator);
+                     return std::make_unique<T>(
+                         binding.construct_normalized(Config(std::move(payload)), path));
+                 },
                  [binding](const Base& value)
                  {
                      const auto* concrete = dynamic_cast<const T*>(&value);
@@ -5921,15 +6013,14 @@ class TaggedBinding
     }
 
    private:
-    /** @internal @brief Removes the discriminator from an owned normalized table without copying.
+    /** @internal @brief Dispatches an owned normalized table to its payload binding without
+     * copying.
      */
     std::unique_ptr<Base> construct_normalized(Config validated, const std::string& path = "") const
     {
         const auto tag = validated.get<std::string>(discriminator_);
         const auto& entry = find_case(tag);
-        auto payload = std::move(validated).values();
-        payload.erase(discriminator_);
-        return entry.construct(Config(std::move(payload)), path);
+        return entry.construct(std::move(validated), path);
     }
 
     /** @internal @brief Rejects an incomplete tagged binding before schema use. */
@@ -5942,7 +6033,7 @@ class TaggedBinding
     /** @internal @brief Couples construction to unvalidated field output for one case. */
     struct Case
     {
-        std::function<std::unique_ptr<Base>(const Config&, const std::string&)> construct;
+        std::function<std::unique_ptr<Base>(Config, const std::string&)> construct;
         std::function<TableValue(const Base&)> serialize;
     };
 

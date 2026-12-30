@@ -555,7 +555,7 @@ struct Field
         }
         else
         {
-            if (!std::in_range<std::int64_t>(value))
+            if (!detail::integral_in_range<std::int64_t>(value))
                 throw Error(
                     "Integral value is outside tiny_schema's supported signed 64-bit range");
             return default_value(tiny_schema::Scalar{static_cast<std::int64_t>(value)});

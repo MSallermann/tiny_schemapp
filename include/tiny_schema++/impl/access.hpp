@@ -37,7 +37,7 @@ T read_scalar(const Scalar& value, std::string_view name)
                        !std::is_same_v<T, bool>)
     {
         const auto source = read_scalar<std::int64_t>(value, name);
-        if (!std::in_range<T>(source))
+        if (!integral_in_range<T>(source))
         {
             throw ValueError(value_location(name) + ": " + scalar_to_string(value) +
                              " is outside the range of the requested integer type.");
@@ -117,7 +117,8 @@ class Tensor
      * @tparam Indices Integral argument types; exactly Rank arguments are required.
      * @param indices Zero-based coordinates, outermost dimension first.
      * @return The element by value, not a mutable reference.
-     * @throws Error For a negative coordinate or a coordinate outside its dimension.
+     * @throws Error For a negative coordinate, a coordinate outside its dimension, or a
+     *               flattened offset overflow.
      * @throws std::out_of_range If manually supplied storage is shorter than the computed offset.
      */
     template <typename... Indices>
@@ -131,6 +132,9 @@ class Tensor
         {
             if (coordinates[dimension] >= shape_[dimension])
                 throw Error("Tensor index is out of bounds");
+            if (offset > (std::numeric_limits<std::size_t>::max() - coordinates[dimension]) /
+                             shape_[dimension])
+                throw Error("Tensor index offset overflows size_t");
             offset = offset * shape_[dimension] + coordinates[dimension];
         }
         return values_.at(offset);
@@ -146,6 +150,8 @@ class Tensor
             if (index < 0)
                 throw Error("Tensor indices cannot be negative");
         }
+        if (!detail::integral_in_range<std::size_t>(index))
+            throw Error("Tensor index is out of bounds");
         return static_cast<std::size_t>(index);
     }
 

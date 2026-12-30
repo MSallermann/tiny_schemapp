@@ -160,6 +160,24 @@ namespace detail
 inline constexpr std::array<SingleParameterKind, 4> scalar_kinds{FloatKind{}, IntKind{}, BoolKind{},
                                                                  StringKind{}};
 
+/** @internal @brief Checks integral ranges, including character and extended integer types. */
+template <std::integral To, std::integral From>
+constexpr bool integral_in_range(From value)
+{
+    if constexpr (std::is_signed_v<From> && !std::is_signed_v<To>)
+        if (value < 0)
+            return false;
+    if constexpr (std::numeric_limits<From>::digits <= std::numeric_limits<To>::digits)
+        return true;
+    else
+    {
+        if constexpr (std::is_signed_v<From> && std::is_signed_v<To>)
+            if (value < static_cast<From>(std::numeric_limits<To>::lowest()))
+                return false;
+        return value <= static_cast<From>(std::numeric_limits<To>::max());
+    }
+}
+
 /** @internal @brief Maps scalar storage types to their schema kind tags. */
 template <typename T>
 struct KindOf;
@@ -482,7 +500,17 @@ struct Value
         return *this;
     }
     /// @brief Transfers storage; invalidates views into the destination's replaced storage.
-    Value& operator=(Value&&) noexcept = default;
+    Value& operator=(Value&& other) noexcept
+    {
+        if (this != &other)
+        {
+            // The source may be a descendant owned by this value. Take its storage
+            // before releasing the parent container that holds the source object.
+            auto storage = std::move(other.value_);
+            value_ = std::move(storage);
+        }
+        return *this;
+    }
 
     /** @brief Takes scalar storage by value. @param single Scalar to copy/move into this Value. */
     Value(Scalar single) : value_(std::move(single)) {}

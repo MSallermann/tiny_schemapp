@@ -591,6 +591,40 @@ class RecordBinding
         return {*this,
                 field != schema_.fields.end() && references_this_schema<Member>(field->m_type)};
     }
+
+    // Tagged schemas inject a discriminator into the payload and its self children.
+    // Restore the payload representation before any custom constructor/converter
+    // sees it, preserving discriminator-like user fields in unrelated schemas.
+    void remove_discriminator(TableValue& values, const std::string& discriminator) const
+    {
+        values.erase(discriminator);
+        for (auto& entry : values)
+        {
+            const auto& name = entry.first;
+            auto& value = entry.second;
+            const auto field =
+                std::find_if(schema_.fields.begin(), schema_.fields.end(),
+                             [&](const Field& field) { return field.m_name == name; });
+            const Type* type = field != schema_.fields.end() ? &field->m_type
+                               : schema_.extra_entry_field   ? &schema_.extra_entry_field->m_type
+                               : schema_.extra_entry_type    ? &*schema_.extra_entry_type
+                                                             : nullptr;
+            if (type)
+                remove_discriminator(value, *type, discriminator);
+        }
+    }
+
+    void remove_discriminator(Value& value, const Type& type,
+                              const std::string& discriminator) const
+    {
+        if (type.holds<ArrayType>())
+        {
+            for (auto& element : value.get<ArrayValue>())
+                remove_discriminator(element, *type.get<ArrayType>().element_type, discriminator);
+        }
+        else if (references_this_schema<T>(type))
+            remove_discriminator(value.get<TableValue>(), discriminator);
+    }
     /** @internal @brief Checks a candidate declaration before changing the binding. */
     RecordBinding& add_field(detail::BindingField declaration, Access access)
     {
@@ -711,8 +745,14 @@ class TaggedBinding
         candidate.validate();
         cases_.emplace(
             std::move(tag),
-            Case{[binding](const Config& config, const std::string& path) -> std::unique_ptr<Base>
-                 { return std::make_unique<T>(binding.construct_normalized(config, path)); },
+            Case{[binding, discriminator = discriminator_](
+                     Config config, const std::string& path) -> std::unique_ptr<Base>
+                 {
+                     auto payload = std::move(config).values();
+                     binding.remove_discriminator(payload, discriminator);
+                     return std::make_unique<T>(
+                         binding.construct_normalized(Config(std::move(payload)), path));
+                 },
                  [binding](const Base& value)
                  {
                      const auto* concrete = dynamic_cast<const T*>(&value);
@@ -836,15 +876,14 @@ class TaggedBinding
     }
 
    private:
-    /** @internal @brief Removes the discriminator from an owned normalized table without copying.
+    /** @internal @brief Dispatches an owned normalized table to its payload binding without
+     * copying.
      */
     std::unique_ptr<Base> construct_normalized(Config validated, const std::string& path = "") const
     {
         const auto tag = validated.get<std::string>(discriminator_);
         const auto& entry = find_case(tag);
-        auto payload = std::move(validated).values();
-        payload.erase(discriminator_);
-        return entry.construct(Config(std::move(payload)), path);
+        return entry.construct(std::move(validated), path);
     }
 
     /** @internal @brief Rejects an incomplete tagged binding before schema use. */
@@ -857,7 +896,7 @@ class TaggedBinding
     /** @internal @brief Couples construction to unvalidated field output for one case. */
     struct Case
     {
-        std::function<std::unique_ptr<Base>(const Config&, const std::string&)> construct;
+        std::function<std::unique_ptr<Base>(Config, const std::string&)> construct;
         std::function<TableValue(const Base&)> serialize;
     };
 

@@ -60,6 +60,7 @@ if(TINY_SCHEMA_BUILD_TESTS)
         tests/test_schema.cpp
         tests/test_schema_export.cpp
         tests/test_value_kinds.cpp
+        tests/test_value_safety.cpp
         tests/test_recursion.cpp
         tests/test_recursive_bindings.cpp
         tests/test_diagnostics.cpp

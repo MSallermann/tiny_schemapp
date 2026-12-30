@@ -71,3 +71,20 @@ TEST_CASE("Export validation describes structure rather than schema semantics")
     CHECK_THROWS_AS(invalid.validate(), Error);
     CHECK_NOTHROW(Config(export_schema(invalid), exported_schema_schema()));
 }
+
+TEST_CASE("Export rejects concrete pointer cycles but permits repeated shared children")
+{
+    auto node = std::make_shared<Schema>();
+    node->fields = {Field::Int("value"),
+                    Field("children", Type::array(Type::table(node))).default_empty()};
+    CHECK_NOTHROW(node->validate());
+    CHECK_NOTHROW(Config(make_table({{"value", 1}}), *node));
+    CHECK_THROWS_WITH_AS(export_schema(*node), doctest::Contains("concrete schema pointers"),
+                         Error);
+    // Break the intentionally constructed ownership cycle after testing it.
+    node->fields.clear();
+
+    auto child = std::make_shared<Schema>(Schema{Field::Int("value")});
+    const Schema shared{Field("left", Type::table(child)), Field("right", Type::table(child))};
+    CHECK_NOTHROW(Config(export_schema(shared), exported_schema_schema()));
+}

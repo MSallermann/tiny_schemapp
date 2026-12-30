@@ -19,6 +19,43 @@ auto tree_binding()
         .field(Field::Array("children", Schema::self).default_empty(), &TreeNode::children);
 }
 
+struct TaggedTreeBase
+{
+    virtual ~TaggedTreeBase() = default;
+    virtual std::string kind() const = 0;
+};
+
+struct TaggedTreeNode : TaggedTreeBase
+{
+    int value = 0;
+    std::vector<TaggedTreeNode> children;
+
+    std::string kind() const override
+    {
+        return "node";
+    }
+};
+
+const RecordBinding<TaggedTreeNode>& tagged_tree_binding();
+
+const RecordBinding<TaggedTreeNode>& tagged_tree_binding()
+{
+    static const auto binding = bind<TaggedTreeNode>()
+                                    .field(Field::Int("value"), &TaggedTreeNode::value)
+                                    .field(Field::Array("children", Schema::self).default_empty(),
+                                           &TaggedTreeNode::children)
+                                    .construct(
+                                        [](const Config& config)
+                                        {
+                                            TaggedTreeNode node;
+                                            node.value = config.get<int>("value");
+                                            node.children = config.get<std::vector<TaggedTreeNode>>(
+                                                "children", tagged_tree_binding());
+                                            return node;
+                                        });
+    return binding;
+}
+
 struct Leaf;
 struct Branch
 {
@@ -95,6 +132,28 @@ TEST_CASE("recursive bindings infer their own conversion without registration")
             .field(Field::Int("value"), &TreeNode::value)
             .field(Field::Array("children", Schema::self).min_elements(1), &TreeNode::children),
         Error);
+}
+
+TEST_CASE("tagged recursive custom constructors receive payloads without discriminators")
+{
+    const auto binding = tagged<TaggedTreeBase>("kind").add_case("node", tagged_tree_binding());
+    TaggedTreeNode root;
+    root.value = 1;
+    TaggedTreeNode child;
+    child.value = 2;
+    root.children.push_back(std::move(child));
+
+    const auto saved = binding.to_config(root);
+    REQUIRE(saved.get<std::string>("kind") == "node");
+    REQUIRE(ValueView(saved.get<ArrayValue>("children").front().get<TableValue>().at("kind"))
+                .as<std::string>() == "node");
+
+    const auto restored = binding.from_config(saved);
+    const auto* node = dynamic_cast<const TaggedTreeNode*>(restored.get());
+    REQUIRE(node != nullptr);
+    REQUIRE(node->children.size() == 1);
+    CHECK(node->value == 1);
+    CHECK(node->children.front().value == 2);
 }
 
 TEST_CASE("recursive binding properties and nested containers compose existing converters")

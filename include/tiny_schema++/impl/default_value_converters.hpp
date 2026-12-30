@@ -86,7 +86,7 @@ struct converter<T>
     {
         if constexpr (std::is_integral_v<T> && !std::same_as<T, bool>)
         {
-            if (!std::in_range<std::int64_t>(value))
+            if (!detail::integral_in_range<std::int64_t>(value))
                 throw Error(
                     "Integral value is outside tiny_schema's supported signed 64-bit range");
             return Value{Scalar{static_cast<std::int64_t>(value)}};
