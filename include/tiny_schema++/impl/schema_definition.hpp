@@ -381,6 +381,8 @@ inline void validate_field_definition(const Field& field, std::string_view path,
             throw Error("Schema field '" + field_path + "' has a " + std::string{bound_name} +
                         " bound with the wrong scalar type");
         }
+        validate_scalar(raw_single_to_kind(*bound), *bound,
+                        field_path + " (" + std::string{bound_name} + " bound)");
     };
 
     check_bound(field.m_min, "minimum");
@@ -419,6 +421,7 @@ inline void validate_field_definition(const Field& field, std::string_view path,
             if (!accepts_scalar_kind(*leaf_type, raw_single_to_kind(allowed)))
                 throw Error("Schema field '" + field_path +
                             "' has an allowed value with the wrong scalar type");
+            validate_scalar(raw_single_to_kind(allowed), allowed, field_path + " (allowed value)");
         }
     }
 

@@ -366,6 +366,8 @@ class TableView
     const TableValue* values_;
     std::string path_;
     friend class ValueView;
+    template <typename>
+    friend class RecordBinding;
 };
 
 inline ArrayView ValueView::as_array() const

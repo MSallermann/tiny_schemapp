@@ -1176,3 +1176,30 @@ TEST_CASE("consuming a config transfers its owned values")
     CHECK(value.get<TableValue>().at("items").get<ArrayValue>().data() == storage);
     CHECK(ValueView(value).as_table()["items"].as<std::vector<int>>() == std::vector<int>{1, 2, 3});
 }
+
+TEST_CASE("Wrapping constrained arrays preserves the depth and ownership of element constraints")
+{
+    auto rows =
+        Field::Array("batches", Field::Int(no_name).array().min_elements(2).max_elements(3));
+    const Schema original{rows};
+    rows.array().min_elements(1);
+    const Schema batches{rows};
+    const auto valid =
+        make_table({{"batches", std::vector<std::vector<std::vector<int>>>{{{1, 2}}}}});
+    CHECK_NOTHROW(Config(valid, batches));
+    CHECK_NOTHROW(
+        Config(make_table({{"batches", std::vector<std::vector<int>>{{1, 2}}}}), original));
+    CHECK_THROWS_WITH_AS(
+        Config(make_table({{"batches", std::vector<std::vector<std::vector<int>>>{{{1}, {2}}}}}),
+               batches),
+        doctest::Contains("batches[0][0]"), Error);
+    CHECK_THROWS_AS(
+        Config(
+            make_table({{"batches", std::vector<std::vector<std::vector<int>>>{{{1, 2, 3, 4}}}}}),
+            batches),
+        Error);
+    CHECK_THROWS_AS(Config(make_table({{"batches", ArrayValue{}}}), batches), Error);
+    rows.array();
+    CHECK_NOTHROW(Config(make_table({{"batches", ArrayValue{valid.at("batches")}}}), Schema{rows}));
+    CHECK_NOTHROW(Config(export_schema(Schema{rows}), exported_schema_schema()));
+}

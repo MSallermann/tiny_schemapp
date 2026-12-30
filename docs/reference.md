@@ -10,6 +10,7 @@ Unless shown otherwise, C++ snippets use `<tiny_schema++/tiny_schema.hpp>` and
 - [Fields and shapes](#fields-and-shapes)
 - [Recursive schemas](#recursive-schemas)
 - [Reading recursive values](#reading-recursive-values)
+- [Schema export](#schema-export)
 - [Field options](#field-options)
 - [Nested arrays and tensors](#nested-arrays-and-tensors)
 - [Constrained array and map entries](#constrained-array-and-map-entries)
@@ -102,6 +103,11 @@ rejected by the parser.
 Float fields reject NaN and infinity, including scalar leaves of arrays, typed
 map entries, and defaults. Unvalidated raw values do not carry that guarantee.
 TOML date/time values are not supported by the value model.
+
+Numeric bounds and floating-point entries in `allowed_values()` must also be
+finite. `schema.validate()` rejects NaN and either infinity even on an optional
+field that is absent from the input. Omit a bound, or clear it with `std::nullopt`,
+to leave that side unbounded.
 
 The integer alternative of `Scalar` is `std::int64_t`. For direct variant access,
 use `std::get<std::int64_t>(scalar)` or `std::holds_alternative<std::int64_t>(scalar)`.
@@ -267,6 +273,12 @@ collection needed to resolve its references. This returns a schema copy and
 throws for an unknown name. A selected definition owning its own collection
 keeps that inner namespace.
 
+Schema copies duplicate their immediate fields and callbacks, but share nested
+types, element fields, tagged alternatives, and named definitions through pointers.
+Editing a shared pointee changes every schema using it. Finish building nested
+definitions before sharing them, or replace a pointee with an independent schema
+before editing it. `Value` and `Config` copies, in contrast, own independent trees.
+
 Self and named references share resolution, default expansion, and definition
 validation. The termination check follows the whole graph: a table needs finite
 values for all required fields; a tagged schema needs a finite alternative.
@@ -274,26 +286,6 @@ Optional fields and arrays that can be empty provide stopping points. Every
 declared definition must be usable, even if an input would never select it.
 Unknown names, mandatory cycles, and nonterminating defaults fail `validate()`
 and fail `Config` before input validation.
-
-`exported_schema_schema()` uses four named definitions: `schema`, `field`, `type`,
-and `tagged`. For example, an array type's `element_type` refers to `type`, a table
-type's `schema` refers to `schema`, and `array_element_field` uses `self`. All
-structural recursion is declared through these references. `Field::Any` describes
-defaults, `Field::Number` describes bounds, and an array of `Field::Scalar`
-describes allowed values. The export schema needs no custom validators.
-
-The export schema can describe its own exported definition:
-
-```cpp
-const auto meta = exported_schema_schema();
-meta.validate();
-const Config exported_expression(export_schema(expression), meta);
-const Config exported_meta(export_schema(meta), meta);
-```
-
-Named references export as `{kind = "Ref", name = "..."}`. Collections export
-their named schemas in a `definitions` table. Self retains `{kind = "Self"}`;
-neither reference unfolds its target during export.
 
 ### Reading recursive values
 
@@ -342,6 +334,51 @@ if (tree.contains("next"))
 Keep `tree` alive while using its views. To construct recursive C++ objects,
 use [recursive record bindings](#recursive-record-bindings).
 
+## Schema export
+
+`export_schema(schema)` returns an owning `TableValue` describing the declarations.
+It includes fields, types, defaults, constraints, labels, descriptions, tagged
+alternatives, and named definitions. Optional metadata is omitted when unset.
+The result can be inspected with `Config` or written with the ordinary TOML helpers.
+
+Every exported schema table, including nested schemas and named definitions,
+contains `format_version`. Its supported value is
+`exported_schema_format_version` (currently `1`). `exported_schema_schema()` rejects
+missing or unsupported versions at any depth; it does not migrate older formats.
+
+```cpp
+const Schema source{
+    Field::Int("steps").min(1).label("Steps").description("Number of simulation steps.")};
+source.validate();
+const auto meta = exported_schema_schema();
+const Config exported(export_schema(source), meta);
+const Config exported_meta(export_schema(meta), meta);
+```
+
+The exporter does not call `schema.validate()` or run validators. Runtime validator
+callbacks are omitted because they have no portable value representation. An export
+therefore describes declarative constraints, but does not preserve the complete
+behavior of a schema with callbacks. There is no schema importer.
+
+The export schema checks the representation's structure: required keys, scalar
+kinds, supported type tags, versions, and recursive containers. It does not check
+dependent schema semantics, such as a default matching its declared type, a named
+reference resolving, or a declaration terminating. Call `source.validate()` to
+check the original declaration; table defaults receive full child validation when
+applied to a `Config`.
+
+`exported_schema_schema()` uses four named definitions: `schema`, `field`, `type`,
+and `tagged`. An array type's `element_type` refers to `type`, a table type's `schema`
+refers to `schema`, and `array_element_field` uses `self`. `Field::Any` describes
+defaults, `Field::Number` describes bounds, and an array of `Field::Scalar`
+describes allowed values. No custom validators implement this recursion.
+Each factory call constructs an independent graph; editing one result does not
+affect later calls. Ordinary copies of a returned schema still share nested pointers.
+
+Named references export as `{kind = "Ref", name = "..."}`. Collections export
+their named schemas in a `definitions` table. Self retains `{kind = "Self"}`;
+neither reference unfolds its target during export.
+
 ## Field options
 
 Chain these methods onto a field. Without a default or `.optional()`, a field
@@ -362,11 +399,17 @@ is required.
 | `.min_elements(n)` | Arrays | Require at least `n` elements in the outer array. |
 | `.max_elements(n)` | Arrays | Allow at most `n` elements in the outer array. |
 | `.label(text)` | All shapes | Store a descriptive label; it does not currently affect validation or error messages. |
+| `.description(text)` | All shapes | Store descriptive text; it does not affect validation or error messages. |
 
 Scalar constraints recurse through nested scalar arrays. They do not constrain
 a whole table, map, or array of tables: put constraints on fields inside the
 child schema instead. Array-length constraints count the outer array, not its
 rows or the entries of a map. Length bounds must be nonnegative.
+
+Wrapping a constrained `Field::Array` with `.array()` preserves the depth of its
+unnamed element constraints. Bounds set on the named field itself still apply to
+its new outer array. Labels and descriptions are exported when set; pass
+`std::nullopt` to either metadata setter to remove it.
 
 Numeric comparisons are exact; no epsilon is added. Each lower-bound setter
 replaces the previous lower bound, and likewise for upper bounds. For example,
@@ -936,11 +979,21 @@ example, `Field::Map("children", Schema::self)` makes self refer to the map's
 implicit schema. Use a named node reference when a map's values should follow
 the enclosing node's schema.
 
-Both reading and writing validate the recursive schema. Each recursive binding
-call validates its own subtree, so descendants may be revisited and validators
-may run more than once. `read(ValueView(raw))` avoids creating and validating a
-separate input `Config` first. For traversal without repeated validation, use
-the borrowed views above or a converter that consumes normalized values directly.
+Both reading and writing validate the recursive schema. With automatic member
+assignment, self recursion through vectors and fixed arrays validates each node
+once per operation. Reading
+constructs those children from borrowed views of already-normalized values;
+writing gathers their values before validating the complete tree. This also works
+inside tagged payloads: self children retain their case's discriminator in saved
+values. The selected payload's root discriminator is removed before construction.
+
+The optimization applies only when the reference resolves to the current binding's
+schema. Different child schemas, named definition copies, explicit converters, and
+default converters enforce their own contracts independently and can revisit
+descendants. A custom `construct()` callback receives an owning `Config`; copying
+subtrees and any explicit conversions in that callback have their usual cost.
+`read(ValueView(raw))` avoids a separate input `Config` validation. Use borrowed
+views when only traversing normalized values.
 
 An optional recursive table needs an application representation and a converter
 for it. `.optional()` permits an absent key and preserves the member's initial
@@ -1454,6 +1507,11 @@ Bindings construct application objects only after their schema validation succee
 application construction failures and direct converter reads stop at their first
 failure.
 
+Automatic binding assignments retain the full input path in conversion errors,
+including recursive children and tagged payloads. A custom constructor receives a
+`Config` with relative field paths; its exception is nested under the containing
+record's input location when invoked through `read()`.
+
 A single failure is reported directly. A short row in
 `Field::Float("positions").tensor({Extent::Dynamic, 3})` produces:
 
@@ -1620,11 +1678,18 @@ The properties check:
   maps, and tagged schemas; input values must remain unchanged.
 - Identical results and diagnostics after changing table insertion order.
 - Complete, ordered error aggregation and the execution/skipping of validators.
+- Self and named recursion with varying reference graphs, descendant defaults
+  checked against an independent breadth-first model, and invalid descendant values.
+- Required-reference and default-expansion cycles, with and without a stopping point,
+  plus missing references. Recursive record and tagged bindings must round-trip
+  their trees and preserve inserted discriminators.
 
 The generator mixes known-valid inputs, mutations of valid inputs, and arbitrary
 value trees. Arbitrary subtrees are bounded to 128 nodes and five container levels;
-generated tensors have ranks 1–4 and extents from zero to three. Coverage targets the format-independent
-validation/conversion API. This adds evidence of correctness within those bounds.
+generated tensors have ranks 1–4 and extents from zero to three. Recursive trees
+have at most 128 tables and six child edges per branch; generated collections have
+one to five definitions. Coverage targets the format-independent validation,
+conversion, and binding APIs. This adds evidence of correctness within those bounds.
 
 For coverage-guided fuzzing, use Unix Clang with its libFuzzer and compiler-rt
 runtimes installed (on Ubuntu: `clang` and `libclang-rt-dev`):

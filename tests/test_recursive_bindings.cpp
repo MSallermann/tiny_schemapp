@@ -218,3 +218,135 @@ TEST_CASE("deferred converters resolve only during conversion and compose throug
     REQUIRE(restored.size() == 1);
     CHECK(restored.front().value == 1);
 }
+
+TEST_CASE("Automatic self recursion validates each node once in both directions")
+{
+    auto binding = tree_binding();
+    int calls = 0;
+    binding.add_validator([&](const Config&) { ++calls; });
+    TreeNode root{0, {}};
+    auto* leaf = &root;
+    for (int i = 1; i < 10; ++i)
+    {
+        leaf->children.push_back(TreeNode{i, {}});
+        leaf = &leaf->children.back();
+    }
+    const auto saved = binding.to_config(root);
+    CHECK(calls == 10);
+    calls = 0;
+    const auto restored = binding.from_config(saved);
+    CHECK(calls == 10);
+    CHECK(restored.children.front().value == 1);
+    calls = 0;
+    auto copy = binding;
+    auto moved = std::move(copy);
+    const auto raw = to_value(saved);
+    CHECK(moved.read(ValueView(raw)).children.front().value == 1);
+    CHECK(calls == 10);
+    auto invalid = raw;
+    invalid.get<TableValue>().at("children").get<ArrayValue>()[0].get<TableValue>().at("value") =
+        to_value(-1);
+    CHECK_THROWS_WITH_AS(moved.read(ValueView(invalid, "tree")),
+                         doctest::Contains("tree.children[0].value"), Error);
+}
+
+TEST_CASE("Automatic recursive property conversion composes vectors and fixed arrays")
+{
+    struct Node
+    {
+        int value = 0;
+        std::vector<std::array<Node, 2>> children;
+    };
+    int calls = 0;
+    const auto binding =
+        bind<Node>()
+            .field(Field::Int("value"), &Node::value)
+            .field(
+                Field::Table("children", Schema::self).array(2).array().default_empty(),
+                [](const Node& n) -> const auto& { return n.children; },
+                [](Node& n, std::vector<std::array<Node, 2>> children)
+                { n.children = std::move(children); })
+            .add_validator([&](const Config&) { ++calls; });
+    Node root;
+    root.children.resize(1);
+    root.children[0][1].value = 2;
+    const auto saved = binding.to_config(root);
+    CHECK(calls == 3);
+    calls = 0;
+    CHECK(binding.from_config(saved).children[0][1].value == 2);
+    CHECK(calls == 3);
+}
+
+TEST_CASE("Recursive conversion still enforces a binding different from the child declaration")
+{
+    const Schema weaker{Field::Int("value"),
+                        Field::Array("children", Schema::self).default_empty()};
+    const auto binding =
+        bind<TreeNode>()
+            .field(Field::Int("value").min(0), &TreeNode::value)
+            .field(Field::Array("children", weaker).default_empty(), &TreeNode::children);
+    const Value raw = make_table_value(
+        {{"value", 1}, {"children", ArrayValue{make_table_value({{"value", -1}})}}});
+    CHECK_NOTHROW(Config(raw.get<TableValue>(), binding.schema()));
+    try
+    {
+        binding.read(ValueView(raw, "tree"));
+        FAIL("The recursive binding must reject the weaker child's negative value");
+    }
+    catch (const Error& error)
+    {
+        CHECK(format_error(error).find("tree.children[0].value") != std::string::npos);
+    }
+    CHECK_THROWS_AS(binding.to_config(TreeNode{1, {{-1, {}}}}), Error);
+}
+
+TEST_CASE("Tagged bindings round trip recursive payloads without duplicate validation")
+{
+    struct Base
+    {
+        virtual ~Base() = default;
+        virtual std::string_view kind() const = 0;
+    };
+    struct Node : Base
+    {
+        int value = 0;
+        std::vector<Node> children;
+        std::string_view kind() const override
+        {
+            return "node";
+        }
+    };
+    int calls = 0;
+    const auto payload =
+        bind<Node>()
+            .field(Field::Int("value").min(0), &Node::value)
+            .field(Field::Array("children", Schema::self).default_empty(), &Node::children)
+            .add_validator([&](const Config&) { ++calls; });
+    auto binding = tagged<Base>("kind").add_case("node", payload);
+    Node root;
+    root.children.emplace_back();
+    root.children.front().value = 1;
+    root.children.front().children.emplace_back();
+    const auto saved = binding.to_config(root);
+    CHECK(calls == 3);
+    CHECK(saved.get<std::vector<Config>>("children").front().get<std::string>("kind") == "node");
+    calls = 0;
+    const auto restored = binding.from_config(saved);
+    REQUIRE(dynamic_cast<Node*>(restored.get()));
+    REQUIRE(static_cast<Node&>(*restored).children.size() == 1);
+    CHECK(static_cast<Node&>(*restored).children.front().value == 1);
+    CHECK(static_cast<Node&>(*restored).children.front().children.size() == 1);
+    CHECK(calls == 3);
+    auto copy = binding;
+    auto moved = std::move(copy);
+    const auto raw = to_value(saved);
+    CHECK_NOTHROW(moved.read(ValueView(raw, "tree")));
+    auto invalid = raw;
+    invalid.get<TableValue>().at("children").get<ArrayValue>()[0].get<TableValue>().at("kind") =
+        to_value("wrong");
+    CHECK_THROWS_WITH_AS(binding.read(ValueView(invalid)), doctest::Contains("children[0].kind"),
+                         Error);
+    CHECK_FALSE(payload.to_config(root).contains("kind"));
+    CHECK_FALSE(
+        payload.to_config(root).get<std::vector<Config>>("children").front().contains("kind"));
+}

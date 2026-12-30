@@ -146,44 +146,130 @@ template <typename Operation>
 bool accepts(Operation operation);
 
 /** Generates a finite recursive table accepted by both self and named references. */
-inline TableValue recursive_table(Input& input, unsigned depth)
+inline TableValue recursive_table(Input& input, unsigned depth, std::size_t& remaining,
+                                  bool with_next = true)
 {
+    --remaining;
     TableValue result;
     result.emplace("value", to_value(input.integer()));
     if (depth == 0)
         return result;
 
-    ArrayValue children;
-    for (std::size_t i = 0, count = input.choose(3); i < count; ++i)
-        children.emplace_back(recursive_table(input, depth - 1));
     if (input.choose(2) == 0)
+    {
+        ArrayValue children;
+        for (std::size_t i = 0, count = input.choose(3); i < count && remaining; ++i)
+            children.emplace_back(recursive_table(input, depth - 1, remaining, with_next));
         result.emplace("children", Value{std::move(children)});
-    if (input.choose(3) == 0)
-        result.emplace("next", Value{recursive_table(input, depth - 1)});
+    }
+    if (with_next && remaining && input.choose(3) == 0)
+        result.emplace("next", Value{recursive_table(input, depth - 1, remaining, with_next)});
     return result;
 }
 
-/** Exercises finite recursion, defaults, named references, and recursive export. */
+/** Independent breadth-first traversal of the generated tree, without schema helpers. */
+inline std::vector<TableValue*> recursive_tables(TableValue& root)
+{
+    std::vector<TableValue*> tables{&root};
+    for (std::size_t index = 0; index < tables.size(); ++index)
+    {
+        auto& table = *tables[index];
+        if (const auto children = table.find("children"); children != table.end())
+            for (auto& child : children->second.get<ArrayValue>())
+                tables.push_back(&child.get<TableValue>());
+        if (const auto next = table.find("next"); next != table.end())
+            tables.push_back(&next->second.get<TableValue>());
+    }
+    return tables;
+}
+
+inline TableValue recursive_model(TableValue root)
+{
+    for (auto* table : recursive_tables(root)) table->try_emplace("children", ArrayValue{});
+    return root;
+}
+
+struct RecursiveRecord
+{
+    std::int64_t value = 0;
+    std::vector<RecursiveRecord> children;
+};
+
+struct RecursiveBase
+{
+    virtual ~RecursiveBase() = default;
+    virtual std::string_view kind() const = 0;
+};
+struct RecursivePayload : RecursiveBase
+{
+    std::int64_t value = 0;
+    std::vector<RecursivePayload> children;
+    std::string_view kind() const override
+    {
+        return "node";
+    }
+};
+
+/** Exercises finite trees, invalid descendants, changing reference graphs, and bindings. */
 inline void generated_recursion(Input& input)
 {
     const auto depth = static_cast<unsigned>(input.choose(7));
-    const auto raw = recursive_table(input, depth);
+    std::size_t remaining = 128;
+    const auto raw = recursive_table(input, depth, remaining);
+    const auto before = raw;
+    const auto expected = recursive_model(raw);
     const Schema self_schema{Field::Int("value"),
                              Field::Array("children", Schema::self).default_empty(),
                              Field::Table("next", Schema::self).optional()};
-    const auto named_schema = Schema::Definitions(
-        "node", {{"node", Schema{Field::Int("value"),
-                                 Field::Array("children", Schema::ref("node")).default_empty(),
-                                 Field::Table("next", Schema::ref("node")).optional()}}});
+    const auto count = 1 + input.choose(5);
+    const auto name = [](std::size_t i) { return "node" + std::to_string(i); };
+    std::unordered_map<std::string, Schema> definitions;
+    for (std::size_t i = 0; i < count; ++i)
+        definitions.emplace(
+            name(i),
+            Schema{Field::Int("value"),
+                   Field::Array("children", Schema::ref(name(input.choose(count)))).default_empty(),
+                   Field::Table("next", Schema::ref(name(input.choose(count)))).optional()});
+    const auto named_schema =
+        Schema::Definitions(name(input.choose(count)), std::move(definitions));
+
+    auto invalid = raw;
+    const auto tables = recursive_tables(invalid);
+    auto& changed = *tables[input.choose(tables.size())];
+    switch (input.choose(6))
+    {
+        case 0:
+            changed.erase("value");
+            break;
+        case 1:
+            changed.at("value") = to_value("wrong");
+            break;
+        case 2:
+            changed.insert_or_assign("children", to_value(false));
+            break;
+        case 3:
+            changed.insert_or_assign("children", Value{ArrayValue{to_value(1)}});
+            break;
+        case 4:
+            changed.insert_or_assign("next", to_value(1));
+            break;
+        case 5:
+            changed.emplace("unexpected.key", to_value(1));
+            break;
+    }
+    const auto meta = exported_schema_schema();
 
     const auto check = [&](const Schema& schema)
     {
         const Config config(raw, schema, "recursive");
+        require(equal(Value{config.values()}, Value{expected}),
+                "recursive normalization changed values or missed a descendant default");
+        require(equal(Value{raw}, Value{before}), "recursive validation changed its input");
+        require(!accepts([&] { Config rejected(invalid, schema); }),
+                "an invalid recursive descendant was accepted");
         const Config again(config.values(), schema, "recursive");
         require(equal(Value{config.values()}, Value{again.values()}),
                 "recursive normalization is not idempotent");
-        require(config.contains("children"), "recursive array default was not inserted");
-        const auto meta = exported_schema_schema();
         const auto exported = export_schema(schema);
         const Config exported_config(exported, meta, "exported");
         require(
@@ -195,18 +281,63 @@ inline void generated_recursion(Input& input)
     check(self_schema);
     check(named_schema);
 
-    require(!accepts([] { Schema{Field::Table("next", Schema::self)}.validate(); }),
-            "mandatory self recursion was accepted");
-    require(!accepts(
-                []
-                {
-                    Schema::Definitions("a", {{"a", Schema{Field::Table("b", Schema::ref("b"))}},
-                                              {"b", Schema{Field::Table("a", Schema::ref("a"))}}})
-                        .validate();
-                }),
-            "mandatory named recursion was accepted");
-    require(!accepts([] { Schema{Field::Array("children", Schema::ref("missing"))}.validate(); }),
-            "missing recursive reference was accepted");
+    // Rings have a finite interpretation exactly when a stopping point exists.
+    const bool stops = input.choose(2) != 0;
+    const auto stop = input.choose(count);
+    const bool defaults = input.choose(2) != 0;
+    std::unordered_map<std::string, Schema> ring;
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        const auto target = Schema::ref(name((i + 1) % count));
+        auto field = defaults ? Field::Array("next", target) : Field::Table("next", target);
+        if (defaults)
+            field.default_value(
+                Value{stops && i == stop ? ArrayValue{} : ArrayValue{TableValue{}}});
+        else if (stops && i == stop)
+            field.optional();
+        ring.emplace(name(i), Schema{field});
+    }
+    const auto cycle = Schema::Definitions(name(input.choose(count)), std::move(ring));
+    require(accepts([&] { cycle.validate(); }) == stops,
+            "recursive graph termination disagrees with its stopping point");
+    auto missing = named_schema;
+    missing.fields.push_back(Field::Array("missing", Schema::ref("undefined")).optional());
+    require(!accepts([&] { missing.validate(); }), "missing recursive reference was accepted");
+
+    remaining = 128;
+    const auto binding_raw = recursive_table(input, depth, remaining, false);
+    const auto binding_expected = recursive_model(binding_raw);
+    const auto binding = bind<RecursiveRecord>()
+                             .field(Field::Int("value"), &RecursiveRecord::value)
+                             .field(Field::Array("children", Schema::self).default_empty(),
+                                    &RecursiveRecord::children);
+    const Value source{binding_raw};
+    const auto record = binding.read(ValueView(source));
+    require(equal(binding.write(record), Value{binding_expected}),
+            "self-recursive binding changed the tree");
+    const auto named_binding = bind<RecursiveRecord>(named_schema)
+                                   .field("value", &RecursiveRecord::value)
+                                   .field("children", &RecursiveRecord::children);
+    require(
+        equal(named_binding.write(named_binding.read(ValueView(source))), Value{binding_expected}),
+        "named recursive binding changed the tree");
+
+    const auto payload = bind<RecursivePayload>()
+                             .field(Field::Int("value"), &RecursivePayload::value)
+                             .field(Field::Array("children", Schema::self).default_empty(),
+                                    &RecursivePayload::children);
+    const auto tagged_binding = tagged<RecursiveBase>("kind").add_case("node", payload);
+    auto tagged_expected = binding_expected;
+    for (auto* table : recursive_tables(tagged_expected)) table->emplace("kind", to_value("node"));
+    auto tagged_raw = binding_raw;
+    tagged_raw.emplace("kind", to_value("node"));
+    const Value tagged_source{std::move(tagged_raw)};
+    const auto object = tagged_binding.read(ValueView(tagged_source));
+    const auto encoded = tagged_binding.write(object);
+    require(equal(encoded, Value{tagged_expected}),
+            "tagged recursive binding changed the tree or lost a discriminator");
+    require(equal(tagged_binding.write(tagged_binding.read(ValueView(encoded))), encoded),
+            "tagged recursive binding cannot reload its output");
 }
 
 /** Builds known-valid integer tensors independently of Tensor's writer. */

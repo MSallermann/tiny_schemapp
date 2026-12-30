@@ -103,3 +103,31 @@ TEST_CASE("Exclusive bounds preserve numeric type checks and error messages")
         Config({{"value", scalar(0.0)}}, Schema{Field::Float("value").greater_than(0.0)}),
         "value: expected a value > 0, got 0.", std::runtime_error);
 }
+
+TEST_CASE("Bounds and allowed values reject nonfinite metadata during definition validation")
+{
+    for (double invalid :
+         {std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
+          std::numeric_limits<double>::quiet_NaN()})
+    {
+        for (auto field : {Field::Float("value"), Field::Number("value")})
+        {
+            for (auto constrained :
+                 {Field{field}.min(invalid), Field{field}.max(invalid),
+                  Field{field}.greater_than(invalid), Field{field}.less_than(invalid),
+                  Field{field}.allowed_values({Scalar{1.0}, Scalar{invalid}})})
+            {
+                const Schema schema{constrained.optional()};
+                CHECK_THROWS_WITH_AS(schema.validate(), doctest::Contains("finite"), Error);
+                CHECK_THROWS_AS(Config({}, schema), Error);
+                CHECK_THROWS_AS(Config(export_schema(schema), exported_schema_schema()), Error);
+            }
+        }
+        CHECK_THROWS_AS(
+            (Schema{Field::Scalar("value").allowed_values({Scalar{invalid}})}).validate(), Error);
+    }
+    const Schema unbounded{Field::Number("value").min(std::nullopt).max(std::nullopt)};
+    for (double value : {std::numeric_limits<double>::lowest(), std::numeric_limits<double>::max()})
+        CHECK_NOTHROW(Config(make_table({{"value", value}}), unbounded));
+    CHECK_NOTHROW(Config(export_schema(unbounded), exported_schema_schema()));
+}

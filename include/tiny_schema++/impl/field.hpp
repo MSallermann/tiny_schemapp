@@ -363,11 +363,22 @@ struct Field
      * @return This field. Repeated calls add dimensions from innermost to outermost.
      * Scalar bounds/allowed values still apply to scalar leaves. Defaults and existing
      * length constraints remain on this field, so ensure they match its resulting type.
+     * Unnamed element constraints keep their original depth inside the new dimension.
      * Example: Float("matrix").array(3).array(2, true) describes two rows of three.
      */
     Field& array(std::optional<std::size_t> exact_elements = std::nullopt, bool rectangular = false)
     {
-        m_type = Type::array(m_type, exact_elements, rectangular);
+        auto type = Type::array(m_type, exact_elements, rectangular);
+        auto element = m_array_element_field;
+        if (element)
+        {
+            // The previous array becomes an element; its own element constraints
+            // must move with it rather than applying to the newly wrapped level.
+            element = std::make_shared<Field>(no_name, m_type);
+            element->m_array_element_field = m_array_element_field;
+        }
+        m_type = std::move(type);
+        m_array_element_field = std::move(element);
         return *this;
     }
 
@@ -593,7 +604,8 @@ struct Field
      * min(0) for Int. Number accepts either numeric bound kind. Comparisons are exact,
      * without a tolerance and without rounding large integers to floating point.
      * @throws Error Immediately for a nonempty bound on a field without scalar leaves.
-     * Schema validation also rejects nonnumeric fields and mismatched bound kinds.
+     * Schema validation also rejects nonnumeric fields, mismatched bound kinds, and
+     * nonfinite bounds. Use std::nullopt for an unbounded side.
      */
     Field& min(std::optional<tiny_schema::Scalar> min)
     {
@@ -611,7 +623,8 @@ struct Field
      * Applies through scalar arrays; use max(1.0) for Float. Number accepts either
      * numeric bound kind.
      * @throws Error Immediately for a nonempty bound on a field without scalar leaves.
-     * Schema validation also rejects nonnumeric fields and mismatched bound kinds.
+     * Schema validation also rejects nonnumeric fields, mismatched bound kinds, and
+     * nonfinite bounds. Use std::nullopt for an unbounded side.
      */
     Field& max(std::optional<tiny_schema::Scalar> max)
     {
@@ -685,7 +698,8 @@ struct Field
      *               rejects every scalar leaf. Matching compares both kind and value.
      * @return This field, replacing any previous allowed set.
      * @throws Error Immediately for fields without scalar leaves; schema validation rejects
-     *               entries with a disallowed scalar kind. Applies through scalar arrays.
+     *               entries with a disallowed scalar kind or a nonfinite floating-point
+     *               value. Applies through scalar arrays.
      * Example: Int("order").allowed_values({1, 2, 4}).
      */
     Field& allowed_values(std::initializer_list<tiny_schema::Scalar> values)
@@ -717,7 +731,8 @@ struct Field
      * @param values Scalars of accepted kinds; duplicates are harmless.
      * @return This field. The set applies to each scalar leaf, including inside arrays.
      * @throws Error Immediately for fields without scalar leaves; schema validation rejects
-     *               a disallowed scalar kind. An empty set permits no scalar value.
+     *               a disallowed scalar kind or a nonfinite floating-point value.
+     *               An empty set permits no scalar value.
      */
     Field& allowed_values(std::vector<tiny_schema::Scalar> values)
     {

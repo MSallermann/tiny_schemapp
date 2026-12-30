@@ -274,16 +274,20 @@ TEST_CASE("Binding construction failures retain the containing record location")
     struct Item : Base
     {
         unsigned char count{};
+        std::vector<Item> children;
         std::string kind() const override
         {
             return "item";
         }
     };
-    const auto item = bind<Item>().field(Field::Int("count"), &Item::count);
+    const auto item =
+        bind<Item>()
+            .field(Field::Int("count"), &Item::count)
+            .field(Field::Array("children", Schema::self).default_empty(), &Item::children);
     const auto raw = to_value(std::vector{make_table({{"count", 256}})});
     const std::string expected =
         "items[0]: construction failed.\n"
-        "  caused by: count: 256 is outside the range of the requested integer type.";
+        "  caused by: items[0].count: 256 is outside the range of the requested integer type.";
     CHECK(report([&] { ValueView(raw, "items").as<std::vector<Item>>(item); }) == expected);
 
     const auto tagged_item = tagged<Base>("kind").add_case("item", item);
@@ -294,6 +298,22 @@ TEST_CASE("Binding construction failures retain the containing record location")
             {
                 ValueView(tagged_raw, "items").as<std::vector<std::unique_ptr<Base>>>(tagged_item);
             }) == expected);
+
+    auto recursive_raw = to_value(std::vector{make_table({{"count", 1}, {"children", raw}})});
+    const std::string recursive_expected =
+        "items[0]: construction failed.\n"
+        "  caused by: items[0].children[0]: construction failed.\n"
+        "    caused by: items[0].children[0].count: 256 is outside the range of the requested "
+        "integer type.";
+    CHECK(report([&] { ValueView(recursive_raw, "items").as<std::vector<Item>>(item); }) ==
+          recursive_expected);
+    recursive_raw.get<ArrayValue>()[0].get<TableValue>().emplace("kind", to_value("item"));
+    CHECK(report(
+              [&]
+              {
+                  ValueView(recursive_raw, "items")
+                      .as<std::vector<std::unique_ptr<Base>>>(tagged_item);
+              }) == recursive_expected);
 
     const auto rejected = bind<Item>().construct(
         [](const Config&) -> Item { throw std::runtime_error("application rejection"); });

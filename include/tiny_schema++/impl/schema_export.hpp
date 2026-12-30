@@ -12,60 +12,67 @@ namespace tiny_schema
 /** @brief Version of the table representation produced by export_schema(). */
 inline constexpr std::int64_t exported_schema_format_version = 1;
 
+/**
+ * @brief Builds an independent schema for the exported declaration format.
+ * Checks structural types and versions, not default/type compatibility or reference
+ * resolution in the described schema. Each call owns a fresh graph; ordinary Schema
+ * copies still share nested pointers.
+ */
 inline Schema exported_schema_schema()
 {
-    static const Schema result = []
-    {
-        Schema field{Field::String("name"),
-                     Field::Table("type", Schema::ref("type")),
-                     Field::Bool("unnamed"),
-                     Field::Bool("optional"),
-                     Field::String("label").optional(),
-                     Field::String("description").optional(),
-                     Field::Any("default_value").optional(),
-                     Field::Number("min").optional(),
-                     Field::Number("max").optional(),
-                     Field::Bool("min_exclusive").optional(),
-                     Field::Bool("max_exclusive").optional(),
-                     Field::Int("min_elements").min(0).optional(),
-                     Field::Int("max_elements").min(0).optional(),
-                     Field::Scalar("allowed_values").array().optional(),
-                     Field::Table("array_element_field", Schema::self).optional()};
+    Schema field{Field::String("name"),
+                 Field::Table("type", Schema::ref("type")),
+                 Field::Bool("unnamed"),
+                 Field::Bool("optional"),
+                 Field::String("label").optional(),
+                 Field::String("description").optional(),
+                 Field::Any("default_value").optional(),
+                 Field::Number("min").optional(),
+                 Field::Number("max").optional(),
+                 Field::Bool("min_exclusive").optional(),
+                 Field::Bool("max_exclusive").optional(),
+                 Field::Int("min_elements").min(0).optional(),
+                 Field::Int("max_elements").min(0).optional(),
+                 Field::Scalar("allowed_values").array().optional(),
+                 Field::Table("array_element_field", Schema::self).optional()};
 
-        return Schema::Definitions(
-            "schema",
-            {{"schema", Schema{Field::Int("format_version")
-                                   .allowed_values({Scalar{exported_schema_format_version}}),
-                               Field::Array("fields", Schema::ref("field")),
-                               Field::Bool("allow_extra_entries"),
-                               Field::Table("tagged", Schema::ref("tagged")).optional(),
-                               Field::Table("extra_entry_type", Schema::ref("type")).optional(),
-                               Field::Table("extra_entry_field", Schema::ref("field")).optional(),
-                               Field::Map("definitions", Schema::ref("schema")).optional()}},
-             {"field", std::move(field)},
-             {"tagged", Schema{Field::String("discriminator"),
-                               Field::Map("alternatives", Schema::ref("schema"))}},
-             {"type",
-              Schema::Tagged(
-                  "kind",
-                  {{"Float", Schema{}},
-                   {"Int", Schema{}},
-                   {"Bool", Schema{}},
-                   {"String", Schema{}},
-                   {"Any", Schema{}},
-                   {"Scalar", Schema{Field::String("kinds").array().min_elements(1).allowed_values(
-                                  {"Float", "Int", "Bool", "String"})}},
-                   {"Self", Schema{}},
-                   {"Ref", Schema{Field::String("name")}},
-                   {"Array", Schema{Field::Table("element_type", Schema::ref("type")),
-                                    Field::Bool("rectangular"),
-                                    Field::Int("exact_elements").min(0).optional()}},
-                   {"Table", Schema{Field::Table("schema", Schema::ref("schema"))}},
-                   {"TaggedTable", Schema{Field::Table("tagged", Schema::ref("tagged"))}}})}});
-    }();
-    return result;
+    return Schema::Definitions(
+        "schema",
+        {{"schema",
+          Schema{
+              Field::Int("format_version").allowed_values({Scalar{exported_schema_format_version}}),
+              Field::Array("fields", Schema::ref("field")), Field::Bool("allow_extra_entries"),
+              Field::Table("tagged", Schema::ref("tagged")).optional(),
+              Field::Table("extra_entry_type", Schema::ref("type")).optional(),
+              Field::Table("extra_entry_field", Schema::ref("field")).optional(),
+              Field::Map("definitions", Schema::ref("schema")).optional()}},
+         {"field", std::move(field)},
+         {"tagged", Schema{Field::String("discriminator"),
+                           Field::Map("alternatives", Schema::ref("schema"))}},
+         {"type",
+          Schema::Tagged(
+              "kind",
+              {{"Float", Schema{}},
+               {"Int", Schema{}},
+               {"Bool", Schema{}},
+               {"String", Schema{}},
+               {"Any", Schema{}},
+               {"Scalar", Schema{Field::String("kinds").array().min_elements(1).allowed_values(
+                              {"Float", "Int", "Bool", "String"})}},
+               {"Self", Schema{}},
+               {"Ref", Schema{Field::String("name")}},
+               {"Array",
+                Schema{Field::Table("element_type", Schema::ref("type")),
+                       Field::Bool("rectangular"), Field::Int("exact_elements").min(0).optional()}},
+               {"Table", Schema{Field::Table("schema", Schema::ref("schema"))}},
+               {"TaggedTable", Schema{Field::Table("tagged", Schema::ref("tagged"))}}})}});
 }
 
+/**
+ * @brief Copies declarations, constraints, and metadata into a versioned value table.
+ * Does not validate the source or run/export runtime callbacks. References remain
+ * symbolic. Call schema.validate() separately when exporting an unchecked declaration.
+ */
 inline TableValue export_schema(const Schema& schema)
 {
     const auto export_tagged = [](const TaggedTableType& tagged)
