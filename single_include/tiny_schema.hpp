@@ -675,6 +675,7 @@ struct Field
     bool m_unnamed = false;
     bool m_optional = false;
     std::optional<std::string> m_label = std::nullopt;
+    std::optional<std::string> m_description = std::nullopt;
     std::optional<Value> m_default_value = std::nullopt;
     std::optional<Scalar> m_min = std::nullopt;
     std::optional<Scalar> m_max = std::nullopt;
@@ -906,6 +907,17 @@ struct Field
     Field& label(std::optional<std::string> label)
     {
         this->m_label = std::move(label);
+        return *this;
+    }
+
+    /**
+     * @brief Stores descriptive text for applications inspecting the schema.
+     * @param description Text to store, or std::nullopt to remove the description.
+     * @return This field. The description does not affect validation or error messages.
+     */
+    Field& description(std::optional<std::string> description)
+    {
+        this->m_description = std::move(description);
         return *this;
     }
 

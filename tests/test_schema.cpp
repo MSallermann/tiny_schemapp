@@ -88,6 +88,20 @@ TEST_CASE("Schema normalizes defaults and nested values")
     CHECK(child.get<std::string>("label") == "x");
 }
 
+TEST_CASE("Fields retain labels and descriptions as schema metadata")
+{
+    auto field =
+        Field::Int("steps").label("Simulation steps").description("Number of steps to execute.");
+
+    REQUIRE(field.m_label.has_value());
+    CHECK(*field.m_label == "Simulation steps");
+    REQUIRE(field.m_description.has_value());
+    CHECK(*field.m_description == "Number of steps to execute.");
+
+    field.description(std::nullopt);
+    CHECK_FALSE(field.m_description.has_value());
+}
+
 TEST_CASE("Schema constructs arrays and maps of structured values")
 {
     const Schema schema{Field::Table("entries", Entry::schema()).array(),
