@@ -47,7 +47,17 @@ struct converter;
 template <typename T>
 Value to_value(const T& value)
 {
-    return converter<T>{}.write(value);
+    if constexpr (requires { converter<T>{}.write(value); })
+        return converter<T>{}.write(value);
+    else
+    {
+        static_assert(
+            detail::always_false_v<T>,
+            "tiny_schema: no default value writer for this type. Define converter<T>::write(), "
+            "pass an explicit converter (nested records use field(declaration, member, "
+            "nested_binding)), or use bind<T>(schema).construct(...) for load-only records.");
+        return Value{Null{}};
+    }
 }
 
 namespace detail

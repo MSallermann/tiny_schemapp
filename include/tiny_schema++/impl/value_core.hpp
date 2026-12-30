@@ -463,6 +463,30 @@ struct Type
 // to Value
 struct Value;
 
+/** @brief Explicit absence marker stored inside a Value. */
+struct Null
+{
+    friend constexpr bool operator==(Null, Null) = default;
+};
+
+namespace detail
+{
+template <typename>
+inline constexpr bool always_false_v = false;
+
+template <typename T>
+struct OptionalTraits
+{
+    static constexpr bool value = false;
+};
+
+template <typename T>
+struct OptionalTraits<std::optional<T>>
+{
+    static constexpr bool value = true;
+};
+}  // namespace detail
+
 /// @brief Owning scalar storage; integers, floating-point, boolean, and string remain distinct.
 using Scalar = std::variant<double, std::int64_t, bool, std::string>;
 /// @brief Owning sequence of values, used for raw arrays and nested arrays.
@@ -475,7 +499,7 @@ using ArrayValuePtr = std::shared_ptr<ArrayValue>;
 using TableValuePtr = std::shared_ptr<TableValue>;
 
 /**
- * @brief Owning format-independent scalar, array, or table without an attached schema.
+ * @brief Owning format-independent null, scalar, array, or table without an attached schema.
  * Copies duplicate nested storage; changing a copied Value does not change the source.
  * Use to_value()/make_table_value()/make_array() for construction and ValueView for
  * checked application conversion. holds<T>() and get<T>() expose raw storage categories.
@@ -515,6 +539,9 @@ struct Value
     /** @brief Takes scalar storage by value. @param single Scalar to copy/move into this Value. */
     Value(Scalar single) : value_(std::move(single)) {}
 
+    /** @brief Stores an explicit null value. */
+    Value(Null) : value_(Null{}) {}
+
     /** @brief Takes ownership of an array. @param array Elements copied/moved into this Value. */
     Value(ArrayValue array) : value_(std::make_shared<ArrayValue>(std::move(array))) {}
 
@@ -523,7 +550,7 @@ struct Value
 
     /**
      * @brief Tests the stored value category without converting its contents.
-     * @tparam T Scalar, ArrayValue, or TableValue; use Scalar for all primitive values.
+     * @tparam T Null, Scalar, ArrayValue, or TableValue; use Scalar for all primitive values.
      * @return True if the requested category is active. Inspect a Scalar separately
      *         to distinguish int64_t from double, bool, or std::string.
      */
@@ -548,7 +575,7 @@ struct Value
 
     /**
      * @brief Borrows raw storage in the requested category.
-     * @tparam T Scalar, ArrayValue, or TableValue; no application conversion is performed.
+     * @tparam T Null, Scalar, ArrayValue, or TableValue; no application conversion is performed.
      * @return A const reference valid while this Value's storage remains unchanged.
      * @throws std::bad_variant_access On a category mismatch; use ValueView::as<T>()
      *                                for application conversion with path-aware Error messages.
@@ -574,7 +601,7 @@ struct Value
 
     /**
      * @brief Borrows mutable raw storage without applying schema checks.
-     * @tparam T Scalar, ArrayValue, or TableValue.
+     * @tparam T Null, Scalar, ArrayValue, or TableValue.
      * @return A mutable reference; changes can invalidate views/iterators into this tree.
      * @throws std::bad_variant_access If the stored category is not T.
      * Copies of this Value have independent storage and are not changed by the mutation.
@@ -598,7 +625,7 @@ struct Value
 
     /**
      * @brief Visits the underlying storage alternatives for low-level integrations.
-     * @tparam Visitor Callable handling const Scalar&, const ArrayValuePtr&, and
+     * @tparam Visitor Callable handling const Scalar&, const Null&, const ArrayValuePtr&, and
      *                 const TableValuePtr& with the same result type.
      * @param visitor Called once with the active storage alternative.
      * @return The visitor's result, preserving references; visitor exceptions propagate.
@@ -612,7 +639,7 @@ struct Value
     }
 
    private:
-    using storage_t = std::variant<Scalar, ArrayValuePtr, TableValuePtr>;
+    using storage_t = std::variant<Scalar, Null, ArrayValuePtr, TableValuePtr>;
 
     /** @internal @brief Recursively copies pointees so Value copies never alias mutable trees. */
     static storage_t clone_storage(const Value& source);
@@ -627,7 +654,7 @@ inline Value::storage_t Value::clone_storage(const Value& source)
         {
             using T = std::decay_t<decltype(value)>;
 
-            if constexpr (std::is_same_v<T, Scalar>)
+            if constexpr (std::is_same_v<T, Scalar> || std::is_same_v<T, Null>)
             {
                 return value;
             }

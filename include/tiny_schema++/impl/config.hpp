@@ -51,7 +51,7 @@ struct Config
      * @brief Checks whether a top-level entry is present, including applied defaults.
      * @param name Literal key; dots are part of the name, not a nested lookup path.
      * @return True if the entry is stored. Does not insert or convert a value.
-     * Use before get<T>() for optional fields that have no default.
+     * get<std::optional<T>>() also returns std::nullopt when the entry is absent.
      */
     bool contains(std::string_view name) const
     {
@@ -91,7 +91,9 @@ struct Config
      * uses the built-in array conversion and converts each element to double.
      * Constraints and defaults come from this Config's explicit schema, not T.
      * A local converter can match all of T or compose through supported containers.
-     * @throws Error For a missing name or conversion failure, with nested cause.
+     * @throws Error For a missing required name or conversion failure, with nested cause.
+     * For std::optional<T>, an absent name returns std::nullopt; an explicit Null value
+     * also converts to std::nullopt.
      * @see ValueConverterFor, make_converter, ValueView::as
      * @code
      * auto samples = config.get<std::vector<double>>("samples");
@@ -101,6 +103,9 @@ struct Config
     template <typename T, typename Converter = converter<T>>
     T get(std::string_view name, const Converter& conversion = {}) const
     {
+        if constexpr (detail::OptionalTraits<std::remove_cvref_t<T>>::value)
+            if (!contains(name))
+                return std::nullopt;
         return ValueView(at(name), detail::child_parameter_path("", name))
             .template as<T>(conversion);
     }

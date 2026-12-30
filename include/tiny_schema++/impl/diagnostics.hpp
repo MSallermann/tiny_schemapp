@@ -191,6 +191,8 @@ inline std::string scalar_description(const Scalar& scalar)
 /** @internal @brief Summarizes an actual value without printing an entire array or table. */
 inline std::string value_description(const Value& value)
 {
+    if (value.holds<Null>())
+        return "null";
     if (value.holds<Scalar>())
         return scalar_description(value.get<Scalar>());
     if (value.holds<ArrayValue>())

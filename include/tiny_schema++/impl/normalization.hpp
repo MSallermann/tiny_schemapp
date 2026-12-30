@@ -51,6 +51,21 @@ inline std::conditional_t<Normalize, Value, void> normalize_value(
         else
             return;
     }
+    if (value.holds<Null>())
+    {
+        if (field && field->m_optional)
+        {
+            if constexpr (Normalize)
+                return value;
+            else
+                return;
+        }
+        errors.add(type_mismatch(path, parameter_type_name(type), value));
+        if constexpr (Normalize)
+            return Value{};
+        else
+            return;
+    }
     if (!shape && type.holds<ArrayType>())
     {
         // One observation set per array field, shared through its recursive walk.

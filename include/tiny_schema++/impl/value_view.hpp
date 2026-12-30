@@ -69,8 +69,20 @@ class ValueView
                               { conversion.read(*this) } -> std::same_as<T>;
                           })
                 return conversion.read(*this);
-            else
+            else if constexpr (requires {
+                                   { converter<T>{}.read(*this, conversion) } -> std::same_as<T>;
+                               })
                 return converter<T>{}.read(*this, conversion);
+            else
+            {
+                static_assert(
+                    detail::always_false_v<T>,
+                    "tiny_schema: no value reader for this type and converter. Define "
+                    "converter<T>::read(), pass an explicit field converter (nested records use "
+                    "field(declaration, member, nested_binding)), or read a "
+                    "schema-only binding with bind<T>(schema).construct(...).");
+                throw Error("tiny_schema: no value reader for this type and converter");
+            }
         }
         catch (const detail::ValueError&)
         {

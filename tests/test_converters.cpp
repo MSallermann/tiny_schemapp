@@ -1,6 +1,8 @@
 #include <doctest/doctest.h>
 #include <tiny_schema++/schema.hpp>
 
+#include <optional>
+
 namespace application
 {
 // Application-owned storage, with no schema/conversion methods and no STL containers.
@@ -72,6 +74,45 @@ struct converter<application::Point>
 using namespace tiny_schema;
 using application::AtomList;
 using application::Point;
+
+TEST_CASE("Optional values use explicit null and compose with bindings")
+{
+    const auto empty = to_value(std::optional<int>{});
+    CHECK(empty.holds<Null>());
+    CHECK_FALSE(ValueView(empty).as<std::optional<int>>().has_value());
+
+    const auto present = to_value(std::optional<int>{7});
+    CHECK(ValueView(present).as<std::optional<int>>() == std::optional<int>{7});
+
+    const Schema schema{Field::String("path").optional()};
+    const Config absent({}, schema);
+    CHECK_FALSE(absent.get<std::optional<std::string>>("path").has_value());
+
+    const Config explicit_null(make_table({{"path", Value{Null{}}}}), schema);
+    CHECK_FALSE(explicit_null.get<std::optional<std::string>>("path").has_value());
+    CHECK_THROWS_AS(Config(make_table({{"path", Value{Null{}}}}), Schema{Field::String("path")}),
+                    Error);
+
+    struct Child
+    {
+        int value = 0;
+    };
+    struct Parent
+    {
+        std::optional<Child> child;
+    };
+
+    const auto child = bind<Child>().field(Field::Int("value"), &Child::value);
+    const auto parent = bind<Parent>().field(Field::Table("child", child.schema()).optional(),
+                                             &Parent::child, child);
+    const auto restored = parent.from_config(
+        Config(make_table({{"child", make_table({{"value", 3}})}}), parent.schema()));
+    REQUIRE(restored.child.has_value());
+    CHECK(restored.child->value == 3);
+
+    const auto saved = parent.to_config(Parent{});
+    CHECK(saved.values().at("child").holds<Null>());
+}
 
 TEST_CASE("Config and bindings share external destination converters")
 {

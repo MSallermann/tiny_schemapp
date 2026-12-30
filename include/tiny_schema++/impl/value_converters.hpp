@@ -163,7 +163,18 @@ Value to_value(const T& value, const Converter& conversion)
                       { conversion.write(value) } -> std::same_as<Value>;
                   })
         return conversion.write(value);
-    else
+    else if constexpr (requires {
+                           { converter<T>{}.write(value, conversion) } -> std::same_as<Value>;
+                       })
         return converter<T>{}.write(value, conversion);
+    else
+    {
+        static_assert(detail::always_false_v<T>,
+                      "tiny_schema: no value writer for this type and converter. Define "
+                      "converter<T>::write(), pass an explicit field converter (nested records use "
+                      "field(declaration, member, nested_binding)), or use "
+                      "bind<T>(schema).construct(...) for load-only records.");
+        return Value{Null{}};
+    }
 }
 }  // namespace tiny_schema

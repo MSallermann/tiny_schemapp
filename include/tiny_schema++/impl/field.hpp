@@ -24,7 +24,8 @@ inline constexpr NoNameTag no_name{};
  * Float, Int, Bool, and String declare concrete scalars; Scalar and Number accept
  * several scalar kinds; Any accepts raw value trees. Table declares fixed nested keys;
  * Map declares arbitrary string keys with a shared value type; Array (or array())
- * declares repeated values. Fields without defaults are required unless optional.
+ * declares repeated values. Fields without defaults are required unless optional;
+ * optional fields also accept an explicit Null value.
  * Fluent modifiers mutate this Field and return Field& for chaining. Factories
  * return a new Field by value. Most declaration consistency checks occur when
  * Schema::validate(), Config construction, or a binding's field() uses the result.

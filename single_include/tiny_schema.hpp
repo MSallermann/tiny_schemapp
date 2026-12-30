@@ -487,6 +487,30 @@ struct Type
 // to Value
 struct Value;
 
+/** @brief Explicit absence marker stored inside a Value. */
+struct Null
+{
+    friend constexpr bool operator==(Null, Null) = default;
+};
+
+namespace detail
+{
+template <typename>
+inline constexpr bool always_false_v = false;
+
+template <typename T>
+struct OptionalTraits
+{
+    static constexpr bool value = false;
+};
+
+template <typename T>
+struct OptionalTraits<std::optional<T>>
+{
+    static constexpr bool value = true;
+};
+}  // namespace detail
+
 /// @brief Owning scalar storage; integers, floating-point, boolean, and string remain distinct.
 using Scalar = std::variant<double, std::int64_t, bool, std::string>;
 /// @brief Owning sequence of values, used for raw arrays and nested arrays.
@@ -499,7 +523,7 @@ using ArrayValuePtr = std::shared_ptr<ArrayValue>;
 using TableValuePtr = std::shared_ptr<TableValue>;
 
 /**
- * @brief Owning format-independent scalar, array, or table without an attached schema.
+ * @brief Owning format-independent null, scalar, array, or table without an attached schema.
  * Copies duplicate nested storage; changing a copied Value does not change the source.
  * Use to_value()/make_table_value()/make_array() for construction and ValueView for
  * checked application conversion. holds<T>() and get<T>() expose raw storage categories.
@@ -539,6 +563,9 @@ struct Value
     /** @brief Takes scalar storage by value. @param single Scalar to copy/move into this Value. */
     Value(Scalar single) : value_(std::move(single)) {}
 
+    /** @brief Stores an explicit null value. */
+    Value(Null) : value_(Null{}) {}
+
     /** @brief Takes ownership of an array. @param array Elements copied/moved into this Value. */
     Value(ArrayValue array) : value_(std::make_shared<ArrayValue>(std::move(array))) {}
 
@@ -547,7 +574,7 @@ struct Value
 
     /**
      * @brief Tests the stored value category without converting its contents.
-     * @tparam T Scalar, ArrayValue, or TableValue; use Scalar for all primitive values.
+     * @tparam T Null, Scalar, ArrayValue, or TableValue; use Scalar for all primitive values.
      * @return True if the requested category is active. Inspect a Scalar separately
      *         to distinguish int64_t from double, bool, or std::string.
      */
@@ -572,7 +599,7 @@ struct Value
 
     /**
      * @brief Borrows raw storage in the requested category.
-     * @tparam T Scalar, ArrayValue, or TableValue; no application conversion is performed.
+     * @tparam T Null, Scalar, ArrayValue, or TableValue; no application conversion is performed.
      * @return A const reference valid while this Value's storage remains unchanged.
      * @throws std::bad_variant_access On a category mismatch; use ValueView::as<T>()
      *                                for application conversion with path-aware Error messages.
@@ -598,7 +625,7 @@ struct Value
 
     /**
      * @brief Borrows mutable raw storage without applying schema checks.
-     * @tparam T Scalar, ArrayValue, or TableValue.
+     * @tparam T Null, Scalar, ArrayValue, or TableValue.
      * @return A mutable reference; changes can invalidate views/iterators into this tree.
      * @throws std::bad_variant_access If the stored category is not T.
      * Copies of this Value have independent storage and are not changed by the mutation.
@@ -622,7 +649,7 @@ struct Value
 
     /**
      * @brief Visits the underlying storage alternatives for low-level integrations.
-     * @tparam Visitor Callable handling const Scalar&, const ArrayValuePtr&, and
+     * @tparam Visitor Callable handling const Scalar&, const Null&, const ArrayValuePtr&, and
      *                 const TableValuePtr& with the same result type.
      * @param visitor Called once with the active storage alternative.
      * @return The visitor's result, preserving references; visitor exceptions propagate.
@@ -636,7 +663,7 @@ struct Value
     }
 
    private:
-    using storage_t = std::variant<Scalar, ArrayValuePtr, TableValuePtr>;
+    using storage_t = std::variant<Scalar, Null, ArrayValuePtr, TableValuePtr>;
 
     /** @internal @brief Recursively copies pointees so Value copies never alias mutable trees. */
     static storage_t clone_storage(const Value& source);
@@ -651,7 +678,7 @@ inline Value::storage_t Value::clone_storage(const Value& source)
         {
             using T = std::decay_t<decltype(value)>;
 
-            if constexpr (std::is_same_v<T, Scalar>)
+            if constexpr (std::is_same_v<T, Scalar> || std::is_same_v<T, Null>)
             {
                 return value;
             }
@@ -774,7 +801,8 @@ inline constexpr NoNameTag no_name{};
  * Float, Int, Bool, and String declare concrete scalars; Scalar and Number accept
  * several scalar kinds; Any accepts raw value trees. Table declares fixed nested keys;
  * Map declares arbitrary string keys with a shared value type; Array (or array())
- * declares repeated values. Fields without defaults are required unless optional.
+ * declares repeated values. Fields without defaults are required unless optional;
+ * optional fields also accept an explicit Null value.
  * Fluent modifiers mutate this Field and return Field& for chaining. Factories
  * return a new Field by value. Most declaration consistency checks occur when
  * Schema::validate(), Config construction, or a binding's field() uses the result.
@@ -1707,6 +1735,8 @@ inline std::string scalar_description(const Scalar& scalar)
 /** @internal @brief Summarizes an actual value without printing an entire array or table. */
 inline std::string value_description(const Value& value)
 {
+    if (value.holds<Null>())
+        return "null";
     if (value.holds<Scalar>())
         return scalar_description(value.get<Scalar>());
     if (value.holds<ArrayValue>())
@@ -2989,7 +3019,17 @@ struct converter;
 template <typename T>
 Value to_value(const T& value)
 {
-    return converter<T>{}.write(value);
+    if constexpr (requires { converter<T>{}.write(value); })
+        return converter<T>{}.write(value);
+    else
+    {
+        static_assert(
+            detail::always_false_v<T>,
+            "tiny_schema: no default value writer for this type. Define converter<T>::write(), "
+            "pass an explicit converter (nested records use field(declaration, member, "
+            "nested_binding)), or use bind<T>(schema).construct(...) for load-only records.");
+        return Value{Null{}};
+    }
 }
 
 namespace detail
@@ -3291,6 +3331,21 @@ inline std::conditional_t<Normalize, Value, void> normalize_value(
     {
         if constexpr (Normalize)
             return value;
+        else
+            return;
+    }
+    if (value.holds<Null>())
+    {
+        if (field && field->m_optional)
+        {
+            if constexpr (Normalize)
+                return value;
+            else
+                return;
+        }
+        errors.add(type_mismatch(path, parameter_type_name(type), value));
+        if constexpr (Normalize)
+            return Value{};
         else
             return;
     }
@@ -3659,8 +3714,20 @@ class ValueView
                               { conversion.read(*this) } -> std::same_as<T>;
                           })
                 return conversion.read(*this);
-            else
+            else if constexpr (requires {
+                                   { converter<T>{}.read(*this, conversion) } -> std::same_as<T>;
+                               })
                 return converter<T>{}.read(*this, conversion);
+            else
+            {
+                static_assert(
+                    detail::always_false_v<T>,
+                    "tiny_schema: no value reader for this type and converter. Define "
+                    "converter<T>::read(), pass an explicit field converter (nested records use "
+                    "field(declaration, member, nested_binding)), or read a "
+                    "schema-only binding with bind<T>(schema).construct(...).");
+                throw Error("tiny_schema: no value reader for this type and converter");
+            }
         }
         catch (const detail::ValueError&)
         {
@@ -4125,8 +4192,19 @@ Value to_value(const T& value, const Converter& conversion)
                       { conversion.write(value) } -> std::same_as<Value>;
                   })
         return conversion.write(value);
-    else
+    else if constexpr (requires {
+                           { converter<T>{}.write(value, conversion) } -> std::same_as<Value>;
+                       })
         return converter<T>{}.write(value, conversion);
+    else
+    {
+        static_assert(detail::always_false_v<T>,
+                      "tiny_schema: no value writer for this type and converter. Define "
+                      "converter<T>::write(), pass an explicit field converter (nested records use "
+                      "field(declaration, member, nested_binding)), or use "
+                      "bind<T>(schema).construct(...) for load-only records.");
+        return Value{Null{}};
+    }
 }
 }  // namespace tiny_schema
 
@@ -4172,7 +4250,7 @@ struct Config
      * @brief Checks whether a top-level entry is present, including applied defaults.
      * @param name Literal key; dots are part of the name, not a nested lookup path.
      * @return True if the entry is stored. Does not insert or convert a value.
-     * Use before get<T>() for optional fields that have no default.
+     * get<std::optional<T>>() also returns std::nullopt when the entry is absent.
      */
     bool contains(std::string_view name) const
     {
@@ -4212,7 +4290,9 @@ struct Config
      * uses the built-in array conversion and converts each element to double.
      * Constraints and defaults come from this Config's explicit schema, not T.
      * A local converter can match all of T or compose through supported containers.
-     * @throws Error For a missing name or conversion failure, with nested cause.
+     * @throws Error For a missing required name or conversion failure, with nested cause.
+     * For std::optional<T>, an absent name returns std::nullopt; an explicit Null value
+     * also converts to std::nullopt.
      * @see ValueConverterFor, make_converter, ValueView::as
      * @code
      * auto samples = config.get<std::vector<double>>("samples");
@@ -4222,6 +4302,9 @@ struct Config
     template <typename T, typename Converter = converter<T>>
     T get(std::string_view name, const Converter& conversion = {}) const
     {
+        if constexpr (detail::OptionalTraits<std::remove_cvref_t<T>>::value)
+            if (!contains(name))
+                return std::nullopt;
         return ValueView(at(name), detail::child_parameter_path("", name))
             .template as<T>(conversion);
     }
@@ -4594,9 +4677,9 @@ inline TableValue export_schema(const Schema& schema)
  * @file
  * @brief Default converters for scalars, domain objects, and explicitly supported containers.
  *
- * Defaults cover scalars, schema values, Config, domain conversion methods,
- * supported standard containers, and Tensor. They select representations from
- * the requested C++ type, independently of schema declarations. Applications
+ * Defaults cover scalars, schema values, Config, std::optional, domain conversion
+ * methods, supported standard containers, and Tensor. They select representations
+ * from the requested C++ type, independently of schema declarations. Applications
  * customize converter<T> or supply a local converter.
  */
 
@@ -4756,6 +4839,45 @@ struct converter<Value>
     Value write(const Value& value) const
     {
         return value;
+    }
+};
+
+/**
+ * @brief Converts std::optional through an explicit null Value.
+ *
+ * Missing configuration entries are handled by Config::get() and binding setters;
+ * an entry that is present with Null also reads as std::nullopt. Non-null values use
+ * the default converter for T, or an explicitly supplied element converter.
+ */
+template <typename T>
+struct converter<std::optional<T>>
+{
+    std::optional<T> read(ValueView view) const
+    {
+        if (view.value().holds<Null>())
+            return std::nullopt;
+        return view.template as<T>();
+    }
+
+    template <typename Conversion>
+        requires detail::ReadableAs<T, Conversion>
+    std::optional<T> read(ValueView view, const Conversion& conversion) const
+    {
+        if (view.value().holds<Null>())
+            return std::nullopt;
+        return view.template as<T>(conversion);
+    }
+
+    Value write(const std::optional<T>& value) const
+    {
+        return value ? to_value(*value) : Value{Null{}};
+    }
+
+    template <typename Conversion>
+        requires detail::WritableAs<T, Conversion>
+    Value write(const std::optional<T>& value, const Conversion& conversion) const
+    {
+        return value ? to_value(*value, conversion) : Value{Null{}};
     }
 };
 
@@ -6297,6 +6419,8 @@ std::unique_ptr<Base> load(std::string_view filename, const TaggedBinding<Base>&
  * @param values Input table, including any nested arrays or tables.
  * @return An independent ::toml::table. Named maps are represented as TOML tables.
  * No schema is applied, and source formatting/comments are not represented in Value.
+ * Null table entries are omitted because TOML has no null literal; null array elements
+ * are rejected because omitting them would change the array's meaning.
  * Use the converter overload for application objects or Config.
  */
 inline ::toml::table to_table(const TableValue& values);
@@ -6318,6 +6442,10 @@ inline ::toml::array raw_array_to_table(const ArrayValue& values)
         {
             result.push_back(raw_array_to_table(value.get<ArrayValue>()));
         }
+        else if (value.holds<Null>())
+        {
+            throw Error("TOML cannot represent a null array element");
+        }
         else
         {
             std::visit([&](const auto& scalar) { result.push_back(scalar); }, value.get<Scalar>());
@@ -6334,6 +6462,12 @@ inline ::toml::table to_table(const TableValue& values)
     {
         const auto& name = entry.first;
         const auto& value = entry.second;
+        if (value.holds<Null>())
+        {
+            // TOML has no null literal. A null table entry is the in-memory
+            // representation of an absent optional key, so omit it.
+            continue;
+        }
         if (value.holds<TableValue>())
         {
             result.insert(name, to_table(value.get<TableValue>()));

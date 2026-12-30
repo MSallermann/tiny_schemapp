@@ -7,9 +7,9 @@
  * @file
  * @brief Default converters for scalars, domain objects, and explicitly supported containers.
  *
- * Defaults cover scalars, schema values, Config, domain conversion methods,
- * supported standard containers, and Tensor. They select representations from
- * the requested C++ type, independently of schema declarations. Applications
+ * Defaults cover scalars, schema values, Config, std::optional, domain conversion
+ * methods, supported standard containers, and Tensor. They select representations
+ * from the requested C++ type, independently of schema declarations. Applications
  * customize converter<T> or supply a local converter.
  */
 #include "value_converters.hpp"
@@ -171,6 +171,45 @@ struct converter<Value>
     Value write(const Value& value) const
     {
         return value;
+    }
+};
+
+/**
+ * @brief Converts std::optional through an explicit null Value.
+ *
+ * Missing configuration entries are handled by Config::get() and binding setters;
+ * an entry that is present with Null also reads as std::nullopt. Non-null values use
+ * the default converter for T, or an explicitly supplied element converter.
+ */
+template <typename T>
+struct converter<std::optional<T>>
+{
+    std::optional<T> read(ValueView view) const
+    {
+        if (view.value().holds<Null>())
+            return std::nullopt;
+        return view.template as<T>();
+    }
+
+    template <typename Conversion>
+        requires detail::ReadableAs<T, Conversion>
+    std::optional<T> read(ValueView view, const Conversion& conversion) const
+    {
+        if (view.value().holds<Null>())
+            return std::nullopt;
+        return view.template as<T>(conversion);
+    }
+
+    Value write(const std::optional<T>& value) const
+    {
+        return value ? to_value(*value) : Value{Null{}};
+    }
+
+    template <typename Conversion>
+        requires detail::WritableAs<T, Conversion>
+    Value write(const std::optional<T>& value, const Conversion& conversion) const
+    {
+        return value ? to_value(*value, conversion) : Value{Null{}};
     }
 };
 

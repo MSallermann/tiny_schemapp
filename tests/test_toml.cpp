@@ -83,6 +83,17 @@ matrix = [[1, 2], [3, 4]]
     CHECK_THROWS_AS(p.get<double>("integer"), Error);
 }
 
+TEST_CASE("TOML serialization omits null table entries")
+{
+    const auto table =
+        schema_toml::to_table(make_table({{"present", 1}, {"missing", Value{Null{}}}}));
+    REQUIRE(table.contains("present"));
+    CHECK_FALSE(table.contains("missing"));
+
+    CHECK_THROWS_WITH_AS(schema_toml::to_table(make_table({{"values", ArrayValue{Value{Null{}}}}})),
+                         doctest::Contains("null array element"), Error);
+}
+
 TEST_CASE("TOML loading reports parse and unsupported-type errors")
 {
     CHECK_THROWS_AS(

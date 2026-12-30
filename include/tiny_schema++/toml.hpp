@@ -226,6 +226,8 @@ std::unique_ptr<Base> load(std::string_view filename, const TaggedBinding<Base>&
  * @param values Input table, including any nested arrays or tables.
  * @return An independent ::toml::table. Named maps are represented as TOML tables.
  * No schema is applied, and source formatting/comments are not represented in Value.
+ * Null table entries are omitted because TOML has no null literal; null array elements
+ * are rejected because omitting them would change the array's meaning.
  * Use the converter overload for application objects or Config.
  */
 inline ::toml::table to_table(const TableValue& values);
@@ -247,6 +249,10 @@ inline ::toml::array raw_array_to_table(const ArrayValue& values)
         {
             result.push_back(raw_array_to_table(value.get<ArrayValue>()));
         }
+        else if (value.holds<Null>())
+        {
+            throw Error("TOML cannot represent a null array element");
+        }
         else
         {
             std::visit([&](const auto& scalar) { result.push_back(scalar); }, value.get<Scalar>());
@@ -263,6 +269,12 @@ inline ::toml::table to_table(const TableValue& values)
     {
         const auto& name = entry.first;
         const auto& value = entry.second;
+        if (value.holds<Null>())
+        {
+            // TOML has no null literal. A null table entry is the in-memory
+            // representation of an absent optional key, so omit it.
+            continue;
+        }
         if (value.holds<TableValue>())
         {
             result.insert(name, to_table(value.get<TableValue>()));
