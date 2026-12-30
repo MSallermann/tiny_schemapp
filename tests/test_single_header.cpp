@@ -69,5 +69,54 @@ int main()
         wrapped["wrapped"].as_table()["count"].as<int>() != 3)
         return 1;
 
+    const Schema node{Field::Int("value"), Field::Array("children", Schema::self).default_empty(),
+                      Field::Table("next", Schema::self).optional()};
+    const Config tree(make_table({{"value", 1}, {"next", make_table_value({{"value", 2}})}}), node);
+    if (tree.get<Config>("next").get<int>("value") != 2 ||
+        !tree.get<Config>("next").get<std::vector<Config>>("children").empty())
+        return 1;
+    const Config exported(export_schema(node), exported_schema_schema());
+    const auto meta = exported_schema_schema();
+    const Config exported_meta(export_schema(meta), meta);
+    const auto named = Schema::Definitions(
+        "node", {{"node", Schema{Field::Int("value"),
+                                 Field::Array("children", Schema::ref("node")).default_empty()}}});
+    const Config named_tree(make_table({{"value", 1}}), named);
+    if (!named_tree.get<std::vector<Config>>("children").empty())
+        return 1;
+
+    struct Node
+    {
+        int value = 0;
+        std::vector<Node> children;
+    };
+    const auto node_binding = bind<Node>(named.definition("node"))
+                                  .field("value", &Node::value)
+                                  .field("children", &Node::children);
+    const auto deferred = defer_converter<Node>([&]() -> const auto& { return node_binding; });
+    const auto node_value = to_value(Node{1, {{2, {}}}}, deferred);
+    if (ValueView(node_value).as<Node>(deferred).children.front().value != 2)
+        return 1;
+
+    const Schema flexible{Field::Any("payload"), Field::Number("number").min(0),
+                          Field::Scalar("choices").array()};
+    const Config choices(make_table({{"payload", make_table_value({{"nested", true}})},
+                                     {"number", 0.5},
+                                     {"choices", ArrayValue{to_value(1), to_value("auto")}}}),
+                         flexible);
+    if (choices.get<double>("number") != 0.5 ||
+        choices.get<std::vector<Scalar>>("choices").size() != 2)
+        return 1;
+    const Config exported_flexible(export_schema(flexible), meta);
+
+    try
+    {
+        Schema{Field::Table("next", Schema::self)}.validate();
+        return 1;
+    }
+    catch (const Error&)
+    {
+    }
+
     return table["count"].value<std::int64_t>() == 1 && config.get<int>("count") == 1 ? 0 : 1;
 }

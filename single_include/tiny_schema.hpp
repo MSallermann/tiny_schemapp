@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <bit>
 #include <concepts>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -180,6 +181,9 @@ using SingleParameterKind = std::variant<FloatKind, IntKind, BoolKind, StringKin
 
 namespace detail
 {
+inline constexpr std::array<SingleParameterKind, 4> scalar_kinds{FloatKind{}, IntKind{}, BoolKind{},
+                                                                 StringKind{}};
+
 /** @internal @brief Maps scalar storage types to their schema kind tags. */
 template <typename T>
 struct KindOf;
@@ -221,6 +225,22 @@ struct Type;
 struct SingleType
 {
     SingleParameterKind kind;
+};
+
+/// @brief A choice of scalar kinds, represented as a bit set without allocation.
+struct ScalarType
+{
+    std::uint8_t kinds;
+
+    bool accepts(const SingleParameterKind& kind) const
+    {
+        return (kinds & (1u << kind.index())) != 0;
+    }
+};
+
+/// @brief Accepts any raw value tree without inspecting or transforming its contents.
+struct AnyType
+{
 };
 
 /// @brief Recursive array descriptor: element type, optional exact length, and row-width rule.
@@ -273,16 +293,22 @@ struct TableType
     std::shared_ptr<Schema> schema;
 };
 
+/// @brief Symbolic table reference; no name denotes the containing schema (Schema::self).
+struct RefType
+{
+    std::optional<std::string> name;
+};
+
 /**
- * @brief Recursive schema type: scalar, array, table, or tagged table.
- * Build with single(), array(), table(), or tagged(); there is no default type.
+ * @brief Schema type: scalar, scalar choice, any value, container, or schema reference.
+ * Build with single(), scalar(), number(), any(), array(), table(), or tagged().
  * Copies share nested element/schema pointers. Use Field for names and constraints.
  */
 struct Type
 {
     /**
      * @brief Tests which descriptor is active without converting it.
-     * @tparam T SingleType, ArrayType, TableType, or TaggedTableType.
+     * @tparam T SingleType, ScalarType, AnyType, ArrayType, TableType, TaggedTableType, or RefType.
      * @return True when T is the active descriptor; useful before get<T>().
      */
     template <typename T>
@@ -293,7 +319,7 @@ struct Type
 
     /**
      * @brief Borrows the active descriptor for schema introspection.
-     * @tparam T Descriptor type: SingleType, ArrayType, TableType, or TaggedTableType.
+     * @tparam T SingleType, ScalarType, AnyType, ArrayType, TableType, TaggedTableType, or RefType.
      * @return A reference tied to this Type's lifetime and current storage.
      * @throws std::bad_variant_access If this Type does not hold T.
      */
@@ -305,7 +331,7 @@ struct Type
 
     /**
      * @brief Dispatches a visitor to the active schema descriptor.
-     * @tparam Visitor Callable handling const references to all four descriptor types.
+     * @tparam Visitor Callable handling const references to all descriptor types.
      * @param visitor Invoked once; all alternatives must produce the same return type.
      * @return The visitor's result, preserving its value/reference category.
      * Visitor exceptions propagate. A returned reference may borrow this Type's storage.
@@ -324,6 +350,33 @@ struct Type
     static Type single(SingleParameterKind kind)
     {
         return Type{SingleType{kind}};
+    }
+
+    /** @brief Accepts any scalar, array, or table as an unchanged value tree. */
+    static Type any()
+    {
+        return Type{AnyType{}};
+    }
+
+    /**
+     * @brief Accepts any of the supplied scalar kinds, preserving the actual storage kind.
+     * @param kinds Nonempty set of permitted kinds; defaults to all four scalar kinds.
+     */
+    static Type scalar(std::initializer_list<SingleParameterKind> kinds = {
+                           FloatKind{}, IntKind{}, BoolKind{}, StringKind{}})
+    {
+        ScalarType result{0};
+        for (const auto& kind : kinds)
+            result.kinds |= static_cast<std::uint8_t>(1u << kind.index());
+        if (result.kinds == 0)
+            throw Error("A scalar type needs at least one kind");
+        return Type{result};
+    }
+
+    /** @brief Accepts integers or floating-point numbers; booleans are not numbers. */
+    static Type number()
+    {
+        return scalar({FloatKind{}, IntKind{}});
     }
 
     /**
@@ -349,6 +402,19 @@ struct Type
     static Type table(const Schema& schema)
     {
         return Type{TableType{std::make_shared<Schema>(schema)}};
+    }
+
+    /**
+     * @brief References a table schema without owning its target.
+     * @param reference Schema::self or Schema::ref(name). Arrays preserve self scope;
+     *                  an explicit table establishes a new self scope.
+     * The constrained overload keeps table({}) from selecting this marker.
+     */
+    template <typename Reference>
+        requires std::same_as<Reference, RefType>
+    static Type table(Reference reference)
+    {
+        return Type{std::move(reference)};
     }
 
     /**
@@ -386,12 +452,16 @@ struct Type
     }
 
    private:
-    std::variant<SingleType, ArrayType, TableType, TaggedTableType> value_;
+    std::variant<SingleType, ScalarType, AnyType, ArrayType, TableType, TaggedTableType, RefType>
+        value_;
 
     explicit Type(SingleType value) : value_(std::move(value)) {}
+    explicit Type(ScalarType value) : value_(value) {}
+    explicit Type(AnyType value) : value_(value) {}
     explicit Type(ArrayType value) : value_(std::move(value)) {}
     explicit Type(TableType value) : value_(std::move(value)) {}
     explicit Type(TaggedTableType value) : value_(std::move(value)) {}
+    explicit Type(RefType value) : value_(std::move(value)) {}
 };
 
 // We forward declare Value
@@ -619,21 +689,35 @@ constexpr bool is_same_kind(const SingleParameterKind& a, const SingleParameterK
 inline std::shared_ptr<Schema> make_open_table_schema(const Type& value_type);
 inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field);
 
-/** @internal @brief Returns the scalar kind reached through array elements, or no kind for tables.
- */
-inline std::optional<SingleParameterKind> scalar_leaf_kind(const Type& type)
+/** @internal @brief Returns the scalar declaration reached through arrays, or nullptr. */
+inline const Type* scalar_leaf_type(const Type& type)
 {
-    if (type.holds<SingleType>())
-        return type.get<SingleType>().kind;
+    if (type.holds<SingleType>() || type.holds<ScalarType>())
+        return &type;
     if (type.holds<ArrayType>())
-        return scalar_leaf_kind(*type.get<ArrayType>().element_type);
-    return std::nullopt;
+        return scalar_leaf_type(*type.get<ArrayType>().element_type);
+    return nullptr;
 }
 
 /** @internal @brief Identifies scalar kinds that support numeric bounds. */
 constexpr bool is_numeric_kind(const SingleParameterKind& kind)
 {
     return std::holds_alternative<FloatKind>(kind) || std::holds_alternative<IntKind>(kind);
+}
+
+/** @internal @brief Applies the same kind matching to concrete and choice scalar types. */
+inline bool accepts_scalar_kind(const Type& type, const SingleParameterKind& kind)
+{
+    return type.holds<SingleType>() ? is_same_kind(type.get<SingleType>().kind, kind)
+                                    : type.get<ScalarType>().accepts(kind);
+}
+
+inline bool is_numeric_type(const Type& type)
+{
+    if (type.holds<SingleType>())
+        return is_numeric_kind(type.get<SingleType>().kind);
+    const auto& kinds = type.get<ScalarType>();
+    return !kinds.accepts(BoolKind{}) && !kinds.accepts(StringKind{});
 }
 
 }  // namespace detail
@@ -659,7 +743,8 @@ inline constexpr NoNameTag no_name{};
 /**
  * @brief One named table field, including its type, defaults, and constraints.
  *
- * Float, Int, Bool, and String declare scalars; Table declares fixed nested keys;
+ * Float, Int, Bool, and String declare concrete scalars; Scalar and Number accept
+ * several scalar kinds; Any accepts raw value trees. Table declares fixed nested keys;
  * Map declares arbitrary string keys with a shared value type; Array (or array())
  * declares repeated values. Fields without defaults are required unless optional.
  * Fluent modifiers mutate this Field and return Field& for chaining. Factories
@@ -677,13 +762,13 @@ struct Field
     std::optional<std::string> m_label = std::nullopt;
     std::optional<std::string> m_description = std::nullopt;
     std::optional<Value> m_default_value = std::nullopt;
-    std::optional<Scalar> m_min = std::nullopt;
-    std::optional<Scalar> m_max = std::nullopt;
+    std::optional<tiny_schema::Scalar> m_min = std::nullopt;
+    std::optional<tiny_schema::Scalar> m_max = std::nullopt;
     bool m_min_exclusive = false;
     bool m_max_exclusive = false;
     std::optional<int> m_min_elements = std::nullopt;
     std::optional<int> m_max_elements = std::nullopt;
-    std::optional<std::vector<Scalar>> m_allowed_values = std::nullopt;
+    std::optional<std::vector<tiny_schema::Scalar>> m_allowed_values = std::nullopt;
 
     /**
      * @brief Declares a named entry using a reusable type description.
@@ -701,6 +786,43 @@ struct Field
      */
     Field(NoNameTag, Type type) : m_type(std::move(type)), m_unnamed(true) {}
 
+    /** @brief Declares an arbitrary value tree, copied unchanged during normalization. */
+    static Field Any(const std::string& name)
+    {
+        return Field{name, Type::any()};
+    }
+
+    /** @brief Declares a scalar of any kind, without scalar-kind coercion. */
+    static Field Scalar(const std::string& name)
+    {
+        return Field{name, Type::scalar()};
+    }
+
+    /** @brief Declares a scalar accepting any of the supplied kinds. */
+    static Field Scalar(const std::string& name, std::initializer_list<SingleParameterKind> kinds)
+    {
+        return Field{name, Type::scalar(kinds)};
+    }
+
+    /** @brief Declares an unnamed scalar choice for constrained arrays or maps. */
+    static Field Scalar(NoNameTag, std::initializer_list<SingleParameterKind> kinds = {
+                                       FloatKind{}, IntKind{}, BoolKind{}, StringKind{}})
+    {
+        return Field{no_name, Type::scalar(kinds)};
+    }
+
+    /** @brief Declares an integer or floating-point scalar; booleans are rejected. */
+    static Field Number(const std::string& name)
+    {
+        return Field{name, Type::number()};
+    }
+
+    /** @brief Declares an unnamed numeric scalar choice for constrained arrays or maps. */
+    static Field Number(NoNameTag)
+    {
+        return Field{no_name, Type::number()};
+    }
+
     /**
      * @brief Declares a nested table with its own fields, defaults, and validators.
      * @param name Key of the containing table entry.
@@ -712,6 +834,18 @@ struct Field
     static Field Table(const std::string& name, const Schema& schema)
     {
         return Field{name, Type::table(schema)};
+    }
+
+    /**
+     * @brief Declares a table using a symbolic schema reference.
+     * @param name Key of the recursive child table.
+     * @param reference Schema::self or Schema::ref(name). Use optional() to end a chain.
+     */
+    template <typename Reference>
+        requires std::same_as<Reference, RefType>
+    static Field Table(const std::string& name, Reference reference)
+    {
+        return Field{name, Type::table(std::move(reference))};
     }
 
     /**
@@ -750,6 +884,14 @@ struct Field
         return Field{name, Type::table(detail::make_open_table_schema(Type::table(schema)))};
     }
 
+    /** @brief Declares a map of referenced tables; self denotes the implicit map schema. */
+    template <typename Ref>
+        requires std::same_as<Ref, RefType>
+    static Field Map(const std::string& name, Ref reference)
+    {
+        return Map(name, Type::table(std::move(reference)));
+    }
+
     /**
      * @brief Declares an ordered array with a reusable element type.
      * @param name Key of the array in its containing table.
@@ -782,6 +924,19 @@ struct Field
     static Field Array(const std::string& name, const Schema& schema)
     {
         return Field{name, Type::array(Type::table(schema))};
+    }
+
+    /**
+     * @brief Declares child tables using a symbolic schema reference.
+     * @param name Key of the recursive array.
+     * @param reference Schema::self or Schema::ref(name). Empty arrays terminate recursion.
+     * Example: Field::Array("children", Schema::self).default_empty().
+     */
+    template <typename Reference>
+        requires std::same_as<Reference, RefType>
+    static Field Array(const std::string& name, Reference reference)
+    {
+        return Field{name, Type::array(Type::table(std::move(reference)))};
     }
 
     /**
@@ -979,7 +1134,7 @@ struct Field
     {
         if (extents.empty())
             throw Error("A tensor field needs at least one extent");
-        if (!m_type.holds<SingleType>())
+        if (!m_type.holds<SingleType>() && !m_type.holds<ScalarType>())
             throw Error("The fluent `tensor` modifier can only be used on a scalar field");
 
         std::vector<Extent> reversed(extents);
@@ -1069,11 +1224,11 @@ struct Field
 
     /**
      * @brief Sets the scalar inserted when this field's key is absent.
-     * @param value Scalar with exactly the declared kind; copied into the field.
+     * @param value Scalar of an accepted kind; copied into the field.
      * @return This field. A default is used even if optional() is also set.
      * Schema validation checks its kind and constraints; the setter does not coerce it.
      */
-    Field& default_value(const Scalar& value)
+    Field& default_value(const tiny_schema::Scalar& value)
     {
         m_default_value = Value{value};
         return *this;
@@ -1086,7 +1241,7 @@ struct Field
      */
     Field& default_value(std::string value)
     {
-        return default_value(Scalar{std::move(value)});
+        return default_value(tiny_schema::Scalar{std::move(value)});
     }
 
     /**
@@ -1103,18 +1258,18 @@ struct Field
     {
         if constexpr (std::is_same_v<T, bool>)
         {
-            return default_value(Scalar{value});
+            return default_value(tiny_schema::Scalar{value});
         }
         else if constexpr (std::is_floating_point_v<T>)
         {
-            return default_value(Scalar{static_cast<double>(value)});
+            return default_value(tiny_schema::Scalar{static_cast<double>(value)});
         }
         else
         {
             if (!std::in_range<std::int64_t>(value))
                 throw Error(
                     "Integral value is outside tiny_schema's supported signed 64-bit range");
-            return default_value(Scalar{static_cast<std::int64_t>(value)});
+            return default_value(tiny_schema::Scalar{static_cast<std::int64_t>(value)});
         }
     }
 
@@ -1154,16 +1309,17 @@ struct Field
 
     /**
      * @brief Sets an inclusive lower bound on every numeric scalar leaf.
-     * @param min Bound of the same scalar kind, or std::nullopt to remove the bound.
+     * @param min Bound of an accepted numeric kind, or std::nullopt to remove it.
      * @return This field; replaces any previous min()/greater_than() bound.
      * Applies through scalar arrays, not across tables. Use min(0.0) for Float and
-     * min(0) for Int. Comparisons are exact, without a tolerance.
-     * @throws Error Immediately for a nonempty bound on a table-valued field.
+     * min(0) for Int. Number accepts either numeric bound kind. Comparisons are exact,
+     * without a tolerance and without rounding large integers to floating point.
+     * @throws Error Immediately for a nonempty bound on a field without scalar leaves.
      * Schema validation also rejects nonnumeric fields and mismatched bound kinds.
      */
-    Field& min(std::optional<Scalar> min)
+    Field& min(std::optional<tiny_schema::Scalar> min)
     {
-        if (min.has_value() && !detail::scalar_leaf_kind(m_type))
+        if (min.has_value() && !detail::scalar_leaf_type(m_type))
             throw Error("`min` is not valid for table-valued parameter '" + m_name + "'");
         this->m_min = std::move(min);
         m_min_exclusive = false;
@@ -1172,15 +1328,16 @@ struct Field
 
     /**
      * @brief Sets an inclusive upper bound on every numeric scalar leaf.
-     * @param max Bound of the same scalar kind, or std::nullopt to remove the bound.
+     * @param max Bound of an accepted numeric kind, or std::nullopt to remove it.
      * @return This field; replaces any previous max()/less_than() bound.
-     * Applies recursively through scalar arrays; use max(1.0) for floating leaves.
-     * @throws Error Immediately for a nonempty bound on a table-valued field.
+     * Applies through scalar arrays; use max(1.0) for Float. Number accepts either
+     * numeric bound kind.
+     * @throws Error Immediately for a nonempty bound on a field without scalar leaves.
      * Schema validation also rejects nonnumeric fields and mismatched bound kinds.
      */
-    Field& max(std::optional<Scalar> max)
+    Field& max(std::optional<tiny_schema::Scalar> max)
     {
-        if (max.has_value() && !detail::scalar_leaf_kind(m_type))
+        if (max.has_value() && !detail::scalar_leaf_type(m_type))
             throw Error("`max` is not valid for table-valued parameter '" + m_name + "'");
         this->m_max = std::move(max);
         m_max_exclusive = false;
@@ -1189,11 +1346,11 @@ struct Field
 
     /**
      * @brief Sets an exclusive lower bound on numeric scalar leaves.
-     * @param bound Same-kind scalar that every leaf must exceed, or std::nullopt to clear.
+     * @param bound Accepted numeric scalar that every leaf must exceed, or std::nullopt.
      * @return This field; replaces min() or a prior greater_than().
      * Has min()'s type rules and errors. Example: Float("scale").greater_than(0.0).
      */
-    Field& greater_than(std::optional<Scalar> bound)
+    Field& greater_than(std::optional<tiny_schema::Scalar> bound)
     {
         min(std::move(bound));
         m_min_exclusive = true;
@@ -1202,11 +1359,11 @@ struct Field
 
     /**
      * @brief Sets an exclusive upper bound on numeric scalar leaves.
-     * @param bound Same-kind scalar that every leaf must be below, or std::nullopt to clear.
+     * @param bound Accepted numeric scalar that every leaf must be below, or std::nullopt.
      * @return This field; replaces max() or a prior less_than().
      * Has max()'s type rules and errors. Example: Float("fraction").less_than(1.0).
      */
-    Field& less_than(std::optional<Scalar> bound)
+    Field& less_than(std::optional<tiny_schema::Scalar> bound)
     {
         max(std::move(bound));
         m_max_exclusive = true;
@@ -1246,19 +1403,19 @@ struct Field
 
     /**
      * @brief Restricts each scalar leaf to an explicit set of values.
-     * @param values Same-kind scalars copied into the declaration; an empty list
+     * @param values Scalars of accepted kinds copied into the declaration; an empty list
      *               rejects every scalar leaf. Matching compares both kind and value.
      * @return This field, replacing any previous allowed set.
-     * @throws Error Immediately for table-valued fields; schema validation rejects
-     *               entries with a different scalar kind. Applies through scalar arrays.
+     * @throws Error Immediately for fields without scalar leaves; schema validation rejects
+     *               entries with a disallowed scalar kind. Applies through scalar arrays.
      * Example: Int("order").allowed_values({1, 2, 4}).
      */
-    Field& allowed_values(std::initializer_list<Scalar> values)
+    Field& allowed_values(std::initializer_list<tiny_schema::Scalar> values)
     {
-        if (!detail::scalar_leaf_kind(m_type))
+        if (!detail::scalar_leaf_type(m_type))
             throw Error("`allowed_values` is not valid for table-valued parameter '" + m_name +
                         "'");
-        this->m_allowed_values = std::vector<Scalar>{values};
+        this->m_allowed_values = std::vector<tiny_schema::Scalar>{values};
         return *this;
     }
 
@@ -1271,7 +1428,7 @@ struct Field
      */
     Field& allowed_values(std::initializer_list<const char*> values)
     {
-        std::vector<Scalar> converted;
+        std::vector<tiny_schema::Scalar> converted;
         converted.reserve(values.size());
         for (const char* value : values) converted.emplace_back(std::string{value});
         return allowed_values(std::move(converted));
@@ -1279,14 +1436,14 @@ struct Field
 
     /**
      * @brief Sets a runtime-built set of permitted scalar values.
-     * @param values Same-kind scalars moved into the declaration; duplicates are harmless.
+     * @param values Scalars of accepted kinds; duplicates are harmless.
      * @return This field. The set applies to each scalar leaf, including inside arrays.
-     * @throws Error Immediately for table-valued fields; schema validation rejects
-     *               a mismatched scalar kind. An empty set permits no scalar value.
+     * @throws Error Immediately for fields without scalar leaves; schema validation rejects
+     *               a disallowed scalar kind. An empty set permits no scalar value.
      */
-    Field& allowed_values(std::vector<Scalar> values)
+    Field& allowed_values(std::vector<tiny_schema::Scalar> values)
     {
-        if (!detail::scalar_leaf_kind(m_type))
+        if (!detail::scalar_leaf_type(m_type))
             throw Error("`allowed_values` is not valid for table-valued parameter '" + m_name +
                         "'");
         this->m_allowed_values = std::move(values);
@@ -1300,7 +1457,7 @@ inline Field Field::Array(const std::string& name, const Field& element_field)
         throw Error("An array element field must be created with `no_name` as its name");
     if (element_field.m_default_value.has_value() || element_field.m_optional)
         throw Error("An unnamed field cannot have a default or be optional");
-    if (!detail::scalar_leaf_kind(element_field.m_type))
+    if (!detail::scalar_leaf_type(element_field.m_type))
         throw Error("A constrained array element must contain scalar values or arrays");
 
     Field result{name, Type::array(element_field.m_type)};
@@ -1521,11 +1678,25 @@ inline std::string value_description(const Value& value)
 /** @internal @brief Describes the expected value at one level in ordinary language. */
 inline std::string parameter_type_name(const Type& type)
 {
+    if (type.holds<AnyType>())
+        return "a value";
     if (type.holds<SingleType>())
     {
         const auto& kind = type.get<SingleType>().kind;
         return (std::holds_alternative<IntKind>(kind) ? "an " : "a ") +
                std::string{single_kind_to_str(kind)};
+    }
+    if (type.holds<ScalarType>())
+    {
+        if (is_numeric_type(type))
+            return "a number";
+        std::vector<std::string> kinds;
+        for (const auto& kind : scalar_kinds)
+            if (type.get<ScalarType>().accepts(kind))
+                kinds.emplace_back(single_kind_to_str(kind));
+        return kinds.size() == scalar_kinds.size()
+                   ? "a scalar"
+                   : "a scalar of kind [" + as_comma_separated_list(std::move(kinds)) + "]";
     }
     if (!type.holds<ArrayType>())
         return "a table";
@@ -1535,6 +1706,10 @@ inline std::string parameter_type_name(const Type& type)
         result += std::to_string(*array.exact_elements) + " ";
     if (array.element_type->holds<SingleType>())
         result += single_kind_to_str(array.element_type->get<SingleType>().kind);
+    else if (array.element_type->holds<ScalarType>())
+        result += is_numeric_type(*array.element_type) ? "number" : "scalar";
+    else if (array.element_type->holds<AnyType>())
+        result += "value";
     else
         result += array.element_type->holds<ArrayType>() ? "array" : "table";
     if (array.exact_elements != 1)
@@ -1632,8 +1807,8 @@ struct ArrayShape
 };
 
 /** @internal @brief Returns keys in stable order for schema checks and diagnostics. */
-inline std::vector<std::string> sorted_names(
-    const std::unordered_map<std::string, std::shared_ptr<Schema>>& values)
+template <typename T>
+inline std::vector<std::string> sorted_names(const std::unordered_map<std::string, T>& values)
 {
     std::vector<std::string> names;
     names.reserve(values.size());
@@ -1829,6 +2004,30 @@ struct FieldConstraints
     const FieldConstraints* parent;
 };
 
+/** @internal @brief Tracks defaults being expanded along the current value branch. */
+struct DefaultExpansion
+{
+    const Field* field;
+    const DefaultExpansion* parent;
+    const Schema* definitions = nullptr;
+
+    bool contains(const Field& candidate, const Schema* scope) const
+    {
+        for (auto active = this; active; active = active->parent)
+            if (active->field == &candidate && active->definitions == scope)
+                return true;
+        return false;
+    }
+};
+
+/** @internal @brief Reference scope and default expansion state for a value traversal. */
+struct NormalizationContext
+{
+    const Schema* self_schema = nullptr;
+    const DefaultExpansion* defaults = nullptr;
+    const Schema* definitions = nullptr;
+};
+
 /**
  * @internal
  * @brief Checks shape and constraints while producing owned, normalized values.
@@ -1841,7 +2040,7 @@ template <bool Normalize = true>
 inline std::conditional_t<Normalize, Value, void> normalize_value(
     const Value& value, const Type& type, std::string_view path, ValidationErrors& errors,
     const Field* field = nullptr, const FieldConstraints* inherited = nullptr,
-    ArrayShape* shape = nullptr, std::size_t depth = 0);
+    ArrayShape* shape = nullptr, std::size_t depth = 0, NormalizationContext context = {});
 
 /** @internal @brief Checks one scalar's declared kind and rejects non-finite floating values. */
 inline void validate_scalar(const SingleParameterKind& expected, const Scalar& scalar,
@@ -1865,6 +2064,45 @@ inline void validate_scalar(const SingleParameterKind& expected, const Scalar& s
     }
 }
 
+/** @internal @brief Compares an integer and a double without rounding the integer or overflowing.
+ */
+inline std::partial_ordering compare_integer_float(std::int64_t integer, double real)
+{
+    const auto bits = std::bit_cast<std::uint64_t>(real);
+    if ((bits & UINT64_C(0x7ff0000000000000)) == UINT64_C(0x7ff0000000000000) &&
+        (bits & UINT64_C(0x000fffffffffffff)) != 0)
+        return std::partial_ordering::unordered;
+    if (real >= 0x1p63)
+        return std::partial_ordering::less;
+    if (real < -0x1p63)
+        return std::partial_ordering::greater;
+    const auto truncated = static_cast<std::int64_t>(real);
+    if (integer != truncated)
+        return integer <=> truncated;
+    return static_cast<double>(integer) <=> real;
+}
+
+inline std::partial_ordering compare_numbers(const Scalar& left, const Scalar& right)
+{
+    return std::visit(
+        [](const auto& a, const auto& b) -> std::partial_ordering
+        {
+            using A = std::decay_t<decltype(a)>;
+            using B = std::decay_t<decltype(b)>;
+            constexpr bool a_number = std::same_as<A, double> || std::same_as<A, std::int64_t>;
+            constexpr bool b_number = std::same_as<B, double> || std::same_as<B, std::int64_t>;
+            if constexpr (!a_number || !b_number)
+                return std::partial_ordering::unordered;
+            else if constexpr (std::same_as<A, B>)
+                return a <=> b;
+            else if constexpr (std::same_as<A, std::int64_t>)
+                return compare_integer_float(a, b);
+            else
+                return 0 <=> compare_integer_float(b, a);
+        },
+        left, right);
+}
+
 /** @internal @brief Applies one field's allowed values and numeric bounds to one scalar leaf. */
 inline void validate_scalar_constraints(const Field& field, const Scalar& scalar,
                                         std::string_view path, ValidationErrors& errors)
@@ -1882,36 +2120,28 @@ inline void validate_scalar_constraints(const Field& field, const Scalar& scalar
     }
     if (!field.m_min && !field.m_max)
         return;
-    std::visit(
-        [&](const auto& x)
-        {
-            using T = std::decay_t<decltype(x)>;
-            if constexpr (std::same_as<T, double> || std::same_as<T, std::int64_t>)
-            {
-                if (field.m_min)
-                {
-                    const auto bound = read_scalar<T>(*field.m_min, path);
-                    if (field.m_min_exclusive ? x <= bound : x < bound)
-                        errors.add(value_location(path) + ": expected a value " +
-                                   (field.m_min_exclusive ? "> " : ">= ") +
-                                   scalar_to_string(*field.m_min) + ", got " +
-                                   scalar_to_string(scalar) + ".");
-                }
-                if (field.m_max)
-                {
-                    const auto bound = read_scalar<T>(*field.m_max, path);
-                    if (field.m_max_exclusive ? x >= bound : x > bound)
-                        errors.add(value_location(path) + ": expected a value " +
-                                   (field.m_max_exclusive ? "< " : "<= ") +
-                                   scalar_to_string(*field.m_max) + ", got " +
-                                   scalar_to_string(scalar) + ".");
-                }
-            }
-            else
-                errors.add(value_location(path) + ": numeric bounds require a number, got " +
-                           scalar_description(scalar) + ".");
-        },
-        scalar);
+    if (!is_numeric_kind(raw_single_to_kind(scalar)))
+    {
+        errors.add(value_location(path) + ": numeric bounds require a number, got " +
+                   scalar_description(scalar) + ".");
+        return;
+    }
+    if (field.m_min)
+    {
+        const auto order = compare_numbers(scalar, *field.m_min);
+        if (field.m_min_exclusive ? order <= 0 : order < 0)
+            errors.add(value_location(path) + ": expected a value " +
+                       (field.m_min_exclusive ? "> " : ">= ") + scalar_to_string(*field.m_min) +
+                       ", got " + scalar_to_string(scalar) + ".");
+    }
+    if (field.m_max)
+    {
+        const auto order = compare_numbers(scalar, *field.m_max);
+        if (field.m_max_exclusive ? order >= 0 : order > 0)
+            errors.add(value_location(path) + ": expected a value " +
+                       (field.m_max_exclusive ? "< " : "<= ") + scalar_to_string(*field.m_max) +
+                       ", got " + scalar_to_string(scalar) + ".");
+    }
 }
 
 /** @internal @brief Checks the declaring field's length limits without revisiting its elements. */
@@ -1946,10 +2176,47 @@ struct Config;
  */
 struct Schema
 {
+    /**
+     * @brief Refers to the schema containing a Field::Table or Field::Array declaration.
+     * The marker owns no schema. Copies resolve it against themselves, and explicit
+     * nested schemas (including tagged payloads) establish their own scope.
+     */
+    inline static constexpr RefType self{};
+
+    /** @brief Refers to a named table definition without creating an ownership cycle. */
+    static RefType ref(std::string name)
+    {
+        if (name.empty())
+            throw Error("A schema reference needs a nonempty name");
+        return RefType{std::move(name)};
+    }
+
+    /**
+     * @brief Builds a reusable, self-contained collection of mutually recursive definitions.
+     * @param root Name of the definition used for the outer table.
+     * @param definitions Named schemas; forward references use Schema::ref(name).
+     * The collection owns its definitions. Copies/moves keep references valid.
+     * Nested collections establish independent namespaces; ordinary child schemas inherit one.
+     * Missing references and nonterminating recursion are checked by validate() and Config.
+     */
+    static Schema Definitions(const std::string& root,
+                              std::unordered_map<std::string, Schema> definitions);
+
+    /**
+     * @brief Selects another root from this collection, retaining its reference namespace.
+     * Returns a schema copy suitable for Config or bind<T>(schema). A selected
+     * definition with its own collection keeps that inner namespace instead.
+     * @throws Error If the name does not exist in this collection.
+     */
+    Schema definition(const std::string& name) const;
+
     /// Named fields in normalization order; names must be nonempty and unique.
     std::vector<Field> fields;
     /// Alternative schemas for this table; mutually exclusive with fields and extra-entry rules.
     std::optional<TaggedTableType> tagged;
+
+    /// Named definitions visible throughout this collection, including its ordinary children.
+    std::unordered_map<std::string, std::shared_ptr<Schema>> definitions;
 
     /// Retain undeclared entries when true; otherwise reject them.
     bool allow_extra_entries = false;
@@ -2026,10 +2293,12 @@ struct Schema
     /**
      * @brief Checks whether this schema's declarations can be used consistently.
      * @throws Error For invalid names, duplicate keys, incompatible constraints,
-     *               malformed entry rules, empty validators, or invalid default shapes/scalars.
+     *               malformed entry rules, empty validators, invalid default shapes/scalars,
+     *               unavoidable self recursion, or nonterminating default expansion.
      * Recurses into nested schema definitions. It does not normalize a table or run
-     * cross-field validators. Table defaults receive their child-schema validation
-     * when applied to a Config. Config construction calls this check automatically.
+     * cross-field validators. Table default expansion is checked for termination;
+     * their child values receive full validation when applied to a Config.
+     * Config construction calls this check before processing input values.
      */
     void validate() const;
 
@@ -2063,6 +2332,30 @@ struct Schema
 
 namespace detail
 {
+inline const Schema* definition_scope(const Schema& schema, const Schema* inherited)
+{
+    return schema.definitions.empty() ? inherited : &schema;
+}
+
+inline const Schema& resolve_reference(const RefType& reference, const Schema* owner,
+                                       const Schema* scope, std::string_view path)
+{
+    if (!reference.name)
+    {
+        if (owner)
+            return *owner;
+        throw Error("Schema::self needs a containing schema at '" + std::string{path} + "'");
+    }
+    if (scope)
+    {
+        const auto found = scope->definitions.find(*reference.name);
+        if (found != scope->definitions.end() && found->second)
+            return *found->second;
+    }
+    throw Error("Unknown schema reference '" + *reference.name + "' at '" + std::string{path} +
+                "'");
+}
+
 /** @internal @brief Represents arbitrary map keys using a schema with one extra-entry type. */
 inline std::shared_ptr<Schema> make_open_table_schema(const Type& value_type)
 {
@@ -2085,6 +2378,32 @@ inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field)
 }
 
 }  // namespace detail
+
+inline Schema Schema::definition(const std::string& name) const
+{
+    auto result = detail::resolve_reference(ref(name), this, this, "");
+    if (result.definitions.empty())
+        result.definitions = definitions;
+    return result;
+}
+
+inline Schema Schema::Definitions(const std::string& root,
+                                  std::unordered_map<std::string, Schema> definitions)
+{
+    const auto selected = definitions.find(root);
+    if (selected == definitions.end())
+        throw Error("Unknown root schema definition '" + root + "'");
+    Schema result = selected->second;
+    if (!result.definitions.empty())
+        throw Error("The root definition already owns a definitions collection");
+    for (auto& [name, definition] : definitions)
+    {
+        if (name.empty())
+            throw Error("Schema definition names cannot be empty");
+        result.definitions.emplace(name, std::make_shared<Schema>(std::move(definition)));
+    }
+    return result;
+}
 
 inline Schema& Schema::add_case(const std::string& tag, const Schema& payload)
 {
@@ -2134,7 +2453,7 @@ inline Field Field::Map(const std::string& name, const Field& entry_field)
         throw Error("A map entry field must be created with `no_name` as its name");
     if (entry_field.m_default_value.has_value() || entry_field.m_optional)
         throw Error("An unnamed field cannot have a default or be optional");
-    if (!detail::scalar_leaf_kind(entry_field.m_type))
+    if (!detail::scalar_leaf_type(entry_field.m_type))
         throw Error("A constrained map entry must contain scalar values or arrays");
 
     return Field{name, Type::table(detail::make_open_table_schema(entry_field))};
@@ -2142,17 +2461,49 @@ inline Field Field::Map(const std::string& name, const Field& entry_field)
 
 namespace detail
 {
+/** @internal @brief Visits each schema once per definitions namespace. */
+struct DefinitionGraph
+{
+    struct Node
+    {
+        const Schema* schema;
+        const Schema* scope;
+        std::string path;
+        bool finite = false;
+    };
+    std::vector<Node> nodes;
+    std::unordered_map<const Schema*, std::unordered_map<const Schema*, std::size_t>> indices;
+
+    bool add(const Schema& schema, const Schema* scope, std::string_view path)
+    {
+        if (!indices[&schema].emplace(scope, nodes.size()).second)
+            return false;
+        nodes.push_back(Node{&schema, scope, std::string{path}});
+        return true;
+    }
+
+    bool finite(const Schema& schema, const Schema* scope) const
+    {
+        scope = definition_scope(schema, scope);
+        return nodes[indices.at(&schema).at(scope)].finite;
+    }
+};
+
 /** @internal @brief Checks nested schema declarations before any values are normalized. */
-inline void validate_type_definition(const Type& type, std::string_view path);
+inline void validate_type_definition(const Type& type, std::string_view path,
+                                     DefinitionGraph& graph, const Schema& owner,
+                                     const Schema* scope);
 
 /** @internal @brief Checks field constraints, element declarations, and defaults for consistency.
  */
-inline void validate_field_definition(const Field& field, std::string_view path, bool allow_unnamed)
+inline void validate_field_definition(const Field& field, std::string_view path, bool allow_unnamed,
+                                      DefinitionGraph& graph, const Schema& owner,
+                                      const Schema* scope)
 {
     const std::string field_path =
         field.m_unnamed ? std::string{path} : child_parameter_path(path, field.m_name);
 
-    const auto leaf_kind = scalar_leaf_kind(field.m_type);
+    const auto* leaf_type = scalar_leaf_type(field.m_type);
     if (field.m_unnamed)
     {
         if (!allow_unnamed)
@@ -2161,7 +2512,7 @@ inline void validate_field_definition(const Field& field, std::string_view path,
             throw Error("An unnamed schema field cannot also have a name");
         if (field.m_default_value.has_value() || field.m_optional)
             throw Error("An unnamed field cannot have a default or be optional");
-        if (!leaf_kind)
+        if (!leaf_type)
             throw Error("Unnamed fields are only valid for scalar map entries or array elements");
     }
     else if (field.m_name.empty())
@@ -2173,13 +2524,13 @@ inline void validate_field_definition(const Field& field, std::string_view path,
     {
         if (!bound.has_value())
             return;
-        if (!leaf_kind.has_value() || !is_numeric_kind(*leaf_kind))
+        if (!leaf_type || !is_numeric_type(*leaf_type))
         {
             throw Error("Schema field '" + field_path + "' has a " + std::string{bound_name} +
                         " bound but is not numeric");
         }
 
-        if (!is_same_kind(*leaf_kind, raw_single_to_kind(*bound)))
+        if (!accepts_scalar_kind(*leaf_type, raw_single_to_kind(*bound)))
         {
             throw Error("Schema field '" + field_path + "' has a " + std::string{bound_name} +
                         " bound with the wrong scalar type");
@@ -2214,18 +2565,18 @@ inline void validate_field_definition(const Field& field, std::string_view path,
 
     if (field.m_allowed_values.has_value())
     {
-        if (!leaf_kind.has_value())
+        if (!leaf_type)
             throw Error("Schema field '" + field_path + "' has allowed values but is not scalar");
 
         for (const auto& allowed : field.m_allowed_values.value())
         {
-            if (!is_same_kind(*leaf_kind, raw_single_to_kind(allowed)))
+            if (!accepts_scalar_kind(*leaf_type, raw_single_to_kind(allowed)))
                 throw Error("Schema field '" + field_path +
                             "' has an allowed value with the wrong scalar type");
         }
     }
 
-    validate_type_definition(field.m_type, field_path);
+    validate_type_definition(field.m_type, field_path, graph, owner, scope);
 
     if (field.m_array_element_field)
     {
@@ -2233,7 +2584,7 @@ inline void validate_field_definition(const Field& field, std::string_view path,
             throw Error("Schema field '" + field_path +
                         "' has an array element field but is not an array");
         validate_field_definition(*field.m_array_element_field, field_path + " <array element>",
-                                  true);
+                                  true, graph, owner, scope);
     }
 
     if (field.m_default_value.has_value())
@@ -2244,9 +2595,113 @@ inline void validate_field_definition(const Field& field, std::string_view path,
     }
 }
 
-/** @internal @brief Checks table keys, validators, and alternative or map declarations. */
-inline void validate_schema_definition(const Schema& schema, std::string_view path)
+/** @internal @brief Selects a default's tagged payload if its discriminator is usable. */
+inline const Schema* default_alternative(const TableValue& table, const TaggedTableType& tagged)
 {
+    const auto discriminator = table.find(tagged.discriminator);
+    if (discriminator == table.end() || !discriminator->second.holds<Scalar>())
+        return nullptr;
+    const auto* tag = std::get_if<std::string>(&discriminator->second.get<Scalar>());
+    if (!tag)
+        return nullptr;
+    const auto alternative = tagged.alternatives.find(*tag);
+    return alternative == tagged.alternatives.end() ? nullptr : alternative->second.get();
+}
+
+/** @internal @brief Walks defaults without copying values, checking constraints, or callbacks. */
+inline void validate_default_termination(const Value& value, const Type& type, const Schema& owner,
+                                         std::string_view path, const DefaultExpansion* defaults,
+                                         const Schema* scope);
+
+inline void validate_table_default_termination(const TableValue& table, const Schema& schema,
+                                               std::string_view path,
+                                               const DefaultExpansion* defaults,
+                                               const Schema* scope)
+{
+    scope = definition_scope(schema, scope);
+    if (schema.tagged)
+    {
+        if (const auto* selected = default_alternative(table, *schema.tagged))
+            validate_table_default_termination(table, *selected, path, defaults, scope);
+        return;
+    }
+
+    for (const auto& field : schema.fields)
+    {
+        const auto entry = table.find(field.m_name);
+        const auto field_path = child_parameter_path(path, field.m_name);
+        if (entry != table.end())
+            validate_default_termination(entry->second, field.m_type, schema, field_path, defaults,
+                                         scope);
+        else if (field.m_default_value)
+        {
+            if (defaults && defaults->contains(field, scope))
+                throw Error(field_path + ": recursive default expansion cannot terminate.");
+            const DefaultExpansion expansion{&field, defaults, scope};
+            validate_default_termination(*field.m_default_value, field.m_type, schema, field_path,
+                                         &expansion, scope);
+        }
+    }
+
+    const Type* extra_type = schema.extra_entry_field  ? &schema.extra_entry_field->m_type
+                             : schema.extra_entry_type ? &*schema.extra_entry_type
+                                                       : nullptr;
+    if (schema.allow_extra_entries && extra_type)
+    {
+        const auto known = schema.known_names();
+        for (const auto& name : sorted_names(table))
+            if (!known.contains(name))
+                validate_default_termination(table.at(name), *extra_type, schema,
+                                             child_parameter_path(path, name), defaults, scope);
+    }
+}
+
+inline void validate_default_termination(const Value& value, const Type& type, const Schema& owner,
+                                         std::string_view path, const DefaultExpansion* defaults,
+                                         const Schema* scope)
+{
+    // Malformed values still receive the usual shape/type errors when validated.
+    // This pass only detects default expansion that would never finish.
+    if (type.holds<ArrayType>() && value.holds<ArrayValue>())
+    {
+        const auto& array = value.get<ArrayValue>();
+        for (std::size_t i = 0; i < array.size(); ++i)
+            validate_default_termination(array[i], *type.get<ArrayType>().element_type, owner,
+                                         std::string{path} + "[" + std::to_string(i) + "]",
+                                         defaults, scope);
+    }
+    else if (value.holds<TableValue>())
+    {
+        const auto& table = value.get<TableValue>();
+        if (type.holds<RefType>())
+            validate_table_default_termination(
+                table, resolve_reference(type.get<RefType>(), &owner, scope, path), path, defaults,
+                scope);
+        else if (type.holds<TableType>())
+            validate_table_default_termination(table, *type.get<TableType>().schema, path, defaults,
+                                               scope);
+        else if (type.holds<TaggedTableType>())
+            if (const auto* selected = default_alternative(table, type.get<TaggedTableType>()))
+                validate_table_default_termination(table, *selected, path, defaults, scope);
+    }
+}
+
+/** @internal @brief Checks table keys, validators, recursion, and alternative or map declarations.
+ */
+inline void validate_schema_definition(const Schema& schema, std::string_view path,
+                                       DefinitionGraph& graph, const Schema* scope)
+{
+    scope = definition_scope(schema, scope);
+    if (!graph.add(schema, scope, path))
+        return;
+    for (const auto& name : sorted_names(schema.definitions))
+    {
+        const auto& definition = schema.definitions.at(name);
+        if (name.empty() || !definition)
+            throw Error("Schema definitions need nonempty names and non-null schemas");
+        validate_schema_definition(*definition, child_parameter_path(path, "<" + name + ">"), graph,
+                                   scope);
+    }
     std::unordered_set<std::string> names;
     names.reserve(schema.fields.size());
 
@@ -2263,7 +2718,8 @@ inline void validate_schema_definition(const Schema& schema, std::string_view pa
             throw Error("Tagged schema at '" + std::string{path} +
                         "' must define fields and extra-entry rules in its alternatives");
         validate_type_definition(
-            Type::tagged(schema.tagged->discriminator, schema.tagged->alternatives), path);
+            Type::tagged(schema.tagged->discriminator, schema.tagged->alternatives), path, graph,
+            schema, scope);
         return;
     }
 
@@ -2275,7 +2731,7 @@ inline void validate_schema_definition(const Schema& schema, std::string_view pa
                         "'");
         }
 
-        validate_field_definition(field, path, false);
+        validate_field_definition(field, path, false, graph, schema, scope);
     }
 
     if (!schema.allow_extra_entries &&
@@ -2288,16 +2744,19 @@ inline void validate_schema_definition(const Schema& schema, std::string_view pa
     if (schema.extra_entry_field.has_value())
     {
         validate_field_definition(*schema.extra_entry_field,
-                                  child_parameter_path(path, "<map entry>"), true);
+                                  child_parameter_path(path, "<map entry>"), true, graph, schema,
+                                  scope);
     }
     else if (schema.extra_entry_type.has_value())
     {
         validate_type_definition(schema.extra_entry_type.value(),
-                                 child_parameter_path(path, "<map entry>"));
+                                 child_parameter_path(path, "<map entry>"), graph, schema, scope);
     }
 }
 
-inline void validate_type_definition(const Type& type, std::string_view path)
+inline void validate_type_definition(const Type& type, std::string_view path,
+                                     DefinitionGraph& graph, const Schema& owner,
+                                     const Schema* scope)
 {
     type.visit(
         [&](const auto& value)
@@ -2306,28 +2765,128 @@ inline void validate_type_definition(const Type& type, std::string_view path)
 
             if constexpr (std::is_same_v<T, ArrayType>)
             {
-                validate_type_definition(*value.element_type, path);
+                validate_type_definition(*value.element_type, path, graph, owner, scope);
             }
             else if constexpr (std::is_same_v<T, TableType>)
             {
-                validate_schema_definition(*value.schema, path);
+                validate_schema_definition(*value.schema, path, graph, scope);
+            }
+            else if constexpr (std::is_same_v<T, RefType>)
+            {
+                validate_schema_definition(resolve_reference(value, &owner, scope, path), path,
+                                           graph, scope);
             }
             else if constexpr (std::is_same_v<T, TaggedTableType>)
             {
                 for (const auto& tag : sorted_names(value.alternatives))
                 {
                     validate_schema_definition(*value.alternatives.at(tag),
-                                               child_parameter_path(path, tag));
+                                               child_parameter_path(path, tag), graph, scope);
                 }
             }
         });
+}
+
+/** @internal @brief Whether a required value can terminate using currently finite schemas. */
+inline bool finite_type(const Type& type, const Field* field, const Schema& owner,
+                        const Schema* scope, const DefinitionGraph& graph)
+{
+    if (type.holds<ArrayType>())
+    {
+        const auto& array = type.get<ArrayType>();
+        if (array.exact_elements.value_or(0) == 0 &&
+            (!field || field->m_min_elements.value_or(0) == 0))
+            return true;
+        return finite_type(*array.element_type,
+                           field ? field->m_array_element_field.get() : nullptr, owner, scope,
+                           graph);
+    }
+    if (type.holds<RefType>())
+        return graph.finite(resolve_reference(type.get<RefType>(), &owner, scope, ""), scope);
+    if (type.holds<TableType>())
+        return graph.finite(*type.get<TableType>().schema, scope);
+    if (type.holds<TaggedTableType>())
+    {
+        for (const auto& [tag, alternative] : type.get<TaggedTableType>().alternatives)
+            if (graph.finite(*alternative, scope))
+                return true;
+        return false;
+    }
+    return true;
+}
+
+inline void validate_termination(DefinitionGraph& graph)
+{
+    // Least fixed point: leaf schemas become finite first, then their dependents.
+    // A tagged choice needs one finite alternative; a table needs all required fields.
+    bool changed;
+    do
+    {
+        changed = false;
+        for (auto& node : graph.nodes)
+        {
+            if (node.finite)
+                continue;
+            const auto& schema = *node.schema;
+            bool finite = true;
+            if (schema.tagged)
+            {
+                finite = false;
+                for (const auto& [tag, alternative] : schema.tagged->alternatives)
+                    finite |= graph.finite(*alternative, node.scope);
+            }
+            else
+                for (const auto& field : schema.fields)
+                    if ((!field.m_optional || field.m_default_value) &&
+                        !finite_type(field.m_type, &field, schema, node.scope, graph))
+                    {
+                        finite = false;
+                        break;
+                    }
+            if (finite)
+                changed = node.finite = true;
+        }
+    } while (changed);
+
+    // Report the innermost offending declaration before a containing schema.
+    for (auto entry = graph.nodes.rbegin(); entry != graph.nodes.rend(); ++entry)
+    {
+        const auto& node = *entry;
+        if (!node.finite)
+        {
+            auto path = node.path;
+            for (const auto& field : node.schema->fields)
+                if ((!field.m_optional || field.m_default_value) &&
+                    !finite_type(field.m_type, &field, *node.schema, node.scope, graph))
+                {
+                    path = child_parameter_path(path, field.m_name);
+                    break;
+                }
+            throw Error("Schema field '" + path +
+                        "' requires infinite recursion through schema references; no finite value "
+                        "is possible.");
+        }
+    }
+
+    for (const auto& node : graph.nodes)
+        for (const auto& field : node.schema->fields)
+            if (field.m_default_value)
+            {
+                const DefaultExpansion expansion{&field, nullptr, node.scope};
+                validate_default_termination(
+                    *field.m_default_value, field.m_type, *node.schema,
+                    child_parameter_path(node.path, field.m_name) + " (default)", &expansion,
+                    node.scope);
+            }
 }
 
 }  // namespace detail
 
 inline void Schema::validate() const
 {
-    detail::validate_schema_definition(*this, "");
+    detail::DefinitionGraph graph;
+    detail::validate_schema_definition(*this, "", graph, nullptr);
+    detail::validate_termination(graph);
 }
 
 }  // namespace tiny_schema
@@ -2648,7 +3207,9 @@ inline TableValue run_schema_validators(TableValue values, const Schema& schema,
 
 /** @internal @brief Normalizes each table entry once, then runs this table's validators. */
 inline TableValue normalize_table_against_schema(const TableValue& raw_values, const Schema& schema,
-                                                 std::string_view path, ValidationErrors& errors);
+                                                 std::string_view path, ValidationErrors& errors,
+                                                 const DefaultExpansion* defaults = nullptr,
+                                                 const Schema* definitions = nullptr);
 
 /** @internal @brief Checks a discriminator and returns the selected schema without copying it. */
 inline const Schema& select_tagged_schema(const TableValue& table, const TaggedTableType& tagged,
@@ -2671,8 +3232,16 @@ inline const Schema& select_tagged_schema(const TableValue& table, const TaggedT
 template <bool Normalize>
 inline std::conditional_t<Normalize, Value, void> normalize_value(
     const Value& value, const Type& type, std::string_view path, ValidationErrors& errors,
-    const Field* field, const FieldConstraints* inherited, ArrayShape* shape, std::size_t depth)
+    const Field* field, const FieldConstraints* inherited, ArrayShape* shape, std::size_t depth,
+    NormalizationContext context)
 {
+    if (type.holds<AnyType>())
+    {
+        if constexpr (Normalize)
+            return value;
+        else
+            return;
+    }
     if (!shape && type.holds<ArrayType>())
     {
         // One observation set per array field, shared through its recursive walk.
@@ -2683,9 +3252,9 @@ inline std::conditional_t<Normalize, Value, void> normalize_value(
         {
             if constexpr (Normalize)
             {
-                auto result =
-                    normalize_value(value, type, path, errors, field, inherited, &observed, 0);
-                if (errors.messages.size() != first_error && scalar_leaf_kind(type))
+                auto result = normalize_value(value, type, path, errors, field, inherited,
+                                              &observed, 0, context);
+                if (errors.messages.size() != first_error && scalar_leaf_type(type))
                 {
                     const auto context = expected_shape(type);
                     for (auto i = first_error; i < errors.messages.size(); ++i)
@@ -2695,23 +3264,26 @@ inline std::conditional_t<Normalize, Value, void> normalize_value(
             }
             else
                 return normalize_value<false>(value, type, path, errors, field, inherited,
-                                              &observed, 0);
+                                              &observed, 0, context);
         }
         catch (const ValueError& error)
         {
-            if (scalar_leaf_kind(type))
+            if (scalar_leaf_type(type))
                 throw ValueError(format_error(error) + expected_shape(type));
             throw;
         }
     }
-    if (type.holds<SingleType>())
+    if (type.holds<SingleType>() || type.holds<ScalarType>())
     {
         if (!errors.check(
                 [&]
                 {
                     if (!value.holds<Scalar>())
                         throw ValueError(type_mismatch(path, parameter_type_name(type), value));
-                    validate_scalar(type.get<SingleType>().kind, value.get<Scalar>(), path);
+                    const auto& scalar = value.get<Scalar>();
+                    if (!accepts_scalar_kind(type, raw_single_to_kind(scalar)))
+                        throw ValueError(type_mismatch(path, parameter_type_name(type), value));
+                    validate_scalar(raw_single_to_kind(scalar), scalar, path);
                 }))
         {
             if constexpr (Normalize)
@@ -2764,11 +3336,11 @@ inline std::conditional_t<Normalize, Value, void> normalize_value(
             if constexpr (Normalize)
                 result.push_back(normalize_value(
                     array[index], *declaration.element_type, element_path, errors, element_field,
-                    field ? &constraints : inherited, shape, depth + 1));
+                    field ? &constraints : inherited, shape, depth + 1, context));
             else
                 normalize_value<false>(array[index], *declaration.element_type, element_path,
                                        errors, element_field, field ? &constraints : inherited,
-                                       shape, depth + 1);
+                                       shape, depth + 1, context);
         }
         if constexpr (Normalize)
             return Value{std::move(result)};
@@ -2784,13 +3356,22 @@ inline std::conditional_t<Normalize, Value, void> normalize_value(
             return;
     }
     const auto& table = value.get<TableValue>();
+    // Definition checks inspect only the shape of table defaults. A self marker
+    // is a leaf in the declaration, so checking it never unfolds the schema.
+    if constexpr (!Normalize)
+        if (type.holds<RefType>())
+            return;
     const Schema* schema = nullptr;
     if (!errors.check(
             [&]
             {
-                schema = type.holds<TaggedTableType>()
-                             ? &select_tagged_schema(table, type.get<TaggedTableType>(), path)
-                             : type.get<TableType>().schema.get();
+                if (type.holds<RefType>())
+                    schema = &resolve_reference(type.get<RefType>(), context.self_schema,
+                                                context.definitions, path);
+                else
+                    schema = type.holds<TaggedTableType>()
+                                 ? &select_tagged_schema(table, type.get<TaggedTableType>(), path)
+                                 : type.get<TableType>().schema.get();
             }))
     {
         if constexpr (Normalize)
@@ -2800,12 +3381,16 @@ inline std::conditional_t<Normalize, Value, void> normalize_value(
     }
     // Table children start their own field constraints; array bounds never cross into tables.
     if constexpr (Normalize)
-        return Value{normalize_table_against_schema(table, *schema, path, errors)};
+        return Value{normalize_table_against_schema(table, *schema, path, errors, context.defaults,
+                                                    context.definitions)};
 }
 
 inline TableValue normalize_table_against_schema(const TableValue& raw_values, const Schema& schema,
-                                                 std::string_view path, ValidationErrors& errors)
+                                                 std::string_view path, ValidationErrors& errors,
+                                                 const DefaultExpansion* defaults,
+                                                 const Schema* definitions)
 {
+    definitions = definition_scope(schema, definitions);
     // This table may still be valid when an earlier sibling failed. Only its own
     // subtree's errors prevent callbacks from observing a partial configuration.
     const auto first_error = errors.messages.size();
@@ -2815,7 +3400,8 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
         if (!errors.check([&]
                           { selected = &select_tagged_schema(raw_values, *schema.tagged, path); }))
             return {};
-        auto values = normalize_table_against_schema(raw_values, *selected, path, errors);
+        auto values = normalize_table_against_schema(raw_values, *selected, path, errors, defaults,
+                                                     definitions);
         if (errors.messages.size() != first_error)
             return values;
         return run_schema_validators(std::move(values), schema, path, errors);
@@ -2830,10 +3416,20 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
         const auto it = raw_values.find(desc.m_name);
 
         const Value* value;
+        const DefaultExpansion expansion{&desc, defaults, definitions};
+        NormalizationContext context{&schema, defaults, definitions};
         if (it != raw_values.end())
             value = &it->second;
         else if (desc.m_default_value.has_value())
+        {
+            if (defaults && defaults->contains(desc, definitions))
+            {
+                errors.add(field_path + ": recursive default expansion cannot terminate.");
+                continue;
+            }
             value = &*desc.m_default_value;
+            context.defaults = &expansion;
+        }
         else if (desc.m_optional)
             continue;
         else
@@ -2843,8 +3439,8 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
             continue;
         }
 
-        values_out.emplace(desc.m_name,
-                           normalize_value(*value, desc.m_type, field_path, errors, &desc));
+        values_out.emplace(desc.m_name, normalize_value(*value, desc.m_type, field_path, errors,
+                                                        &desc, nullptr, nullptr, 0, context));
     }
 
     // Declared entries are already normalized. Sort only the remaining entries,
@@ -2875,12 +3471,15 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
             const auto entry_path = child_parameter_path(path, name);
             values_out.emplace(
                 name, normalize_value(value, schema.extra_entry_field->m_type, entry_path, errors,
-                                      &*schema.extra_entry_field));
+                                      &*schema.extra_entry_field, nullptr, nullptr, 0,
+                                      {&schema, defaults, definitions}));
         }
         else if (schema.extra_entry_type.has_value())
         {
-            values_out.emplace(name, normalize_value(value, schema.extra_entry_type.value(),
-                                                     child_parameter_path(path, name), errors));
+            values_out.emplace(
+                name, normalize_value(value, schema.extra_entry_type.value(),
+                                      child_parameter_path(path, name), errors, nullptr, nullptr,
+                                      nullptr, 0, {&schema, defaults, definitions}));
         }
         else
         {
@@ -3404,6 +4003,25 @@ auto make_converter(Read read, Write write)
     return ValueConverter<T, Read, Write>{std::move(read), std::move(write)};
 }
 
+/**
+ * @brief Resolves a converter only when reading or writing, allowing mutual recursion.
+ * @tparam T Converted record type, explicit so its binding can be forward-declared.
+ * @param factory Copyable callable returning a converter or a reference to one.
+ * The factory is never called during binding construction. It must return a completed
+ * converter when used; any captured references must outlive this adapter.
+ * Returned converters follow the usual read/write contract and container composition.
+ * @code
+ * auto child = defer_converter<Child>([]() -> const auto& { return child_binding(); });
+ * @endcode
+ */
+template <typename T, typename Factory>
+auto defer_converter(Factory factory)
+{
+    return make_converter<T>(
+        [factory](ValueView view) -> T { return std::invoke(factory).read(view); },
+        [factory](const T& value) -> Value { return std::invoke(factory).write(value); });
+}
+
 namespace detail
 {
 /**
@@ -3676,6 +4294,216 @@ inline TableValue detail::run_schema_validators(TableValue values, const Schema&
     }
 
     return std::move(config.values_);
+}
+
+}  // namespace tiny_schema
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Moritz Sallermann
+
+
+namespace tiny_schema
+{
+
+/** @brief Version of the table representation produced by export_schema(). */
+inline constexpr std::int64_t exported_schema_format_version = 1;
+
+inline Schema exported_schema_schema()
+{
+    static const Schema result = []
+    {
+        Schema field{Field::String("name"),
+                     Field::Table("type", Schema::ref("type")),
+                     Field::Bool("unnamed"),
+                     Field::Bool("optional"),
+                     Field::String("label").optional(),
+                     Field::String("description").optional(),
+                     Field::Any("default_value").optional(),
+                     Field::Number("min").optional(),
+                     Field::Number("max").optional(),
+                     Field::Bool("min_exclusive").optional(),
+                     Field::Bool("max_exclusive").optional(),
+                     Field::Int("min_elements").min(0).optional(),
+                     Field::Int("max_elements").min(0).optional(),
+                     Field::Scalar("allowed_values").array().optional(),
+                     Field::Table("array_element_field", Schema::self).optional()};
+
+        return Schema::Definitions(
+            "schema",
+            {{"schema", Schema{Field::Int("format_version")
+                                   .allowed_values({Scalar{exported_schema_format_version}}),
+                               Field::Array("fields", Schema::ref("field")),
+                               Field::Bool("allow_extra_entries"),
+                               Field::Table("tagged", Schema::ref("tagged")).optional(),
+                               Field::Table("extra_entry_type", Schema::ref("type")).optional(),
+                               Field::Table("extra_entry_field", Schema::ref("field")).optional(),
+                               Field::Map("definitions", Schema::ref("schema")).optional()}},
+             {"field", std::move(field)},
+             {"tagged", Schema{Field::String("discriminator"),
+                               Field::Map("alternatives", Schema::ref("schema"))}},
+             {"type",
+              Schema::Tagged(
+                  "kind",
+                  {{"Float", Schema{}},
+                   {"Int", Schema{}},
+                   {"Bool", Schema{}},
+                   {"String", Schema{}},
+                   {"Any", Schema{}},
+                   {"Scalar", Schema{Field::String("kinds").array().min_elements(1).allowed_values(
+                                  {"Float", "Int", "Bool", "String"})}},
+                   {"Self", Schema{}},
+                   {"Ref", Schema{Field::String("name")}},
+                   {"Array", Schema{Field::Table("element_type", Schema::ref("type")),
+                                    Field::Bool("rectangular"),
+                                    Field::Int("exact_elements").min(0).optional()}},
+                   {"Table", Schema{Field::Table("schema", Schema::ref("schema"))}},
+                   {"TaggedTable", Schema{Field::Table("tagged", Schema::ref("tagged"))}}})}});
+    }();
+    return result;
+}
+
+inline TableValue export_schema(const Schema& schema)
+{
+    const auto export_tagged = [](const TaggedTableType& tagged)
+    {
+        TableValue alternatives;
+        alternatives.reserve(tagged.alternatives.size());
+        for (const auto& [tag, alternative] : tagged.alternatives)
+            alternatives.emplace(tag, export_schema(*alternative));
+        TableValue result;
+        result.reserve(2);
+        result.emplace("discriminator", Scalar{tagged.discriminator});
+        result.emplace("alternatives", std::move(alternatives));
+        return result;
+    };
+
+    const auto export_type = [&](const auto& self, const Type& type) -> TableValue
+    {
+        return type.visit(
+            [&](const auto& descriptor) -> TableValue
+            {
+                using T = std::decay_t<decltype(descriptor)>;
+                TableValue result;
+                result.reserve(4);
+                if constexpr (std::is_same_v<T, SingleType>)
+                {
+                    result.emplace("kind", Scalar{std::visit([](const auto& kind)
+                                                             { return std::string{kind.name}; },
+                                                             descriptor.kind)});
+                }
+                else if constexpr (std::is_same_v<T, AnyType>)
+                {
+                    result.emplace("kind", Scalar{std::string{"Any"}});
+                }
+                else if constexpr (std::is_same_v<T, ScalarType>)
+                {
+                    result.emplace("kind", Scalar{std::string{"Scalar"}});
+                    ArrayValue kinds;
+                    for (const auto& kind : detail::scalar_kinds)
+                        if (descriptor.accepts(kind))
+                            kinds.emplace_back(Scalar{std::visit(
+                                [](const auto& tag) { return std::string{tag.name}; }, kind)});
+                    result.emplace("kinds", std::move(kinds));
+                }
+                else if constexpr (std::is_same_v<T, ArrayType>)
+                {
+                    result.emplace("kind", Scalar{std::string{"Array"}});
+                    result.emplace("element_type", self(self, *descriptor.element_type));
+                    result.emplace("rectangular", Scalar{descriptor.rectangular});
+                    if (descriptor.exact_elements)
+                    {
+                        if (*descriptor.exact_elements >
+                            static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))
+                            throw Error("Array extent is too large to export as an integer");
+                        result.emplace(
+                            "exact_elements",
+                            Scalar{static_cast<std::int64_t>(*descriptor.exact_elements)});
+                    }
+                }
+                else if constexpr (std::is_same_v<T, TableType>)
+                {
+                    result.emplace("kind", Scalar{std::string{"Table"}});
+                    result.emplace("schema", export_schema(*descriptor.schema));
+                }
+                else if constexpr (std::is_same_v<T, RefType>)
+                {
+                    result.emplace("kind", Scalar{std::string{descriptor.name ? "Ref" : "Self"}});
+                    if (descriptor.name)
+                        result.emplace("name", Scalar{*descriptor.name});
+                }
+                else
+                {
+                    result.emplace("kind", Scalar{std::string{"TaggedTable"}});
+                    result.emplace("tagged", export_tagged(descriptor));
+                }
+                return result;
+            });
+    };
+
+    const auto export_field = [&](const auto& self, const Field& field) -> TableValue
+    {
+        TableValue result;
+        result.reserve(15);
+        result.emplace("name", Scalar{field.m_name});
+        result.emplace("type", export_type(export_type, field.m_type));
+        result.emplace("unnamed", Scalar{field.m_unnamed});
+        result.emplace("optional", Scalar{field.m_optional});
+        if (field.m_label)
+            result.emplace("label", Scalar{*field.m_label});
+        if (field.m_description)
+            result.emplace("description", Scalar{*field.m_description});
+        if (field.m_default_value)
+            result.emplace("default_value", *field.m_default_value);
+        if (field.m_min)
+        {
+            result.emplace("min", *field.m_min);
+            result.emplace("min_exclusive", Scalar{field.m_min_exclusive});
+        }
+        if (field.m_max)
+        {
+            result.emplace("max", *field.m_max);
+            result.emplace("max_exclusive", Scalar{field.m_max_exclusive});
+        }
+        if (field.m_min_elements)
+            result.emplace("min_elements", Scalar{std::int64_t{*field.m_min_elements}});
+        if (field.m_max_elements)
+            result.emplace("max_elements", Scalar{std::int64_t{*field.m_max_elements}});
+        if (field.m_allowed_values)
+        {
+            ArrayValue allowed;
+            allowed.reserve(field.m_allowed_values->size());
+            for (const auto& value : *field.m_allowed_values) allowed.emplace_back(value);
+            result.emplace("allowed_values", std::move(allowed));
+        }
+        if (field.m_array_element_field)
+            result.emplace("array_element_field", self(self, *field.m_array_element_field));
+        return result;
+    };
+
+    ArrayValue fields;
+    fields.reserve(schema.fields.size());
+    for (const auto& field : schema.fields) fields.emplace_back(export_field(export_field, field));
+
+    // Runtime validator callbacks have no portable Value representation.
+    TableValue result;
+    result.reserve(6);
+    result.emplace("format_version", Scalar{exported_schema_format_version});
+    result.emplace("fields", std::move(fields));
+    result.emplace("allow_extra_entries", Scalar{schema.allow_extra_entries});
+    if (schema.tagged)
+        result.emplace("tagged", export_tagged(*schema.tagged));
+    if (schema.extra_entry_type)
+        result.emplace("extra_entry_type", export_type(export_type, *schema.extra_entry_type));
+    if (schema.extra_entry_field)
+        result.emplace("extra_entry_field", export_field(export_field, *schema.extra_entry_field));
+    if (!schema.definitions.empty())
+    {
+        TableValue definitions;
+        definitions.reserve(schema.definitions.size());
+        for (const auto& [name, definition] : schema.definitions)
+            definitions.emplace(name, export_schema(*definition));
+        result.emplace("definitions", std::move(definitions));
+    }
+    return result;
 }
 
 }  // namespace tiny_schema
@@ -4241,10 +5069,32 @@ struct converter<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
 
 namespace tiny_schema
 {
+namespace detail
+{
+/** @internal @brief A new declaration or the name of a field in an existing schema. */
+struct BindingField
+{
+    std::variant<Field, std::string> source;
+
+    BindingField(Field field) : source(std::move(field)) {}
+    BindingField(std::string name) : source(std::move(name)) {}
+    BindingField(const char* name) : source(std::string{name}) {}
+    BindingField(std::string_view name) : source(std::string{name}) {}
+
+    const std::string& name() const
+    {
+        if (const auto* field = std::get_if<Field>(&source))
+            return field->m_name;
+        return std::get<std::string>(source);
+    }
+};
+}  // namespace detail
+
 /**
  * @brief Explicit payload schema and bidirectional conversion for a record type.
  *
- * Create with bind<T>(), then declare named fields. Without construct(), loading
+ * Create with bind<T>(), then declare named fields, or use bind<T>(schema)
+ * and map existing fields by name. Without construct(), loading
  * creates T{} and assigns writable fields in declaration order; mapping uses names,
  * not constructor argument positions. Missing optional fields retain C++ defaults.
  * Callbacks and converters are owned by value and must be copyable; captured
@@ -4255,7 +5105,10 @@ namespace tiny_schema
  * Choose field(declaration, member) for direct storage, field(declaration, getter,
  * setter) for properties, and a converter overload for application-specific value
  * representations. Each declaration's name is its config key; the C++ member name
- * is independent. Fluent methods mutate this binding and return a reference to it.
+ * is independent. Fields can also name an existing schema declaration.
+ * When no default converter exists, recursive members use this binding through the
+ * ordinary container converters. Explicit converters take precedence.
+ * Fluent methods mutate this binding and return a reference to it.
  */
 template <typename T>
 class RecordBinding
@@ -4263,18 +5116,33 @@ class RecordBinding
    public:
     using value_type = T;
 
+    RecordBinding() = default;
+
+    /**
+     * @brief Maps an existing table schema, including its named definitions.
+     * Use field("name", accessor...) to reuse declarations without duplicating them.
+     * The complete schema is checked immediately, including reference termination.
+     * Tagged roots need a tagged binding or a custom converter instead.
+     */
+    explicit RecordBinding(Schema schema) : schema_(std::move(schema))
+    {
+        schema_.validate();
+        if (schema_.tagged)
+            throw Error("A record binding needs a field-based table schema");
+    }
+
     /**
      * @brief Declares a field using a member pointer or getter and default conversion.
      * @tparam Getter Member pointer or copyable callable, inferred from getter.
-     * @param declaration Config key, value type, defaults, and constraints to add.
+     * @param declaration New Field declaration, or a name in the supplied schema.
      * @param getter Member pointer or callable accepting const T& when writing.
      *               Its value type, with references and cv-qualifiers removed,
-     *               selects converter<Member>.
+     *               selects converter<Member>, falling back to this binding for recursion.
      * @return This binding, for further field declarations or validators.
      *
      * A writable member pointer supports both directions. A callable also supports
      * automatic loading if invoking it on T& returns an assignable lvalue reference
-     * and its value type has a bidirectional default converter. A getter returning
+     * and its value type has a default or recursive converter. A getter returning
      * a value or a const reference supports serialization; supply construct() to
      * load a record containing such a field, or use the getter/setter overload.
      *
@@ -4297,21 +5165,33 @@ class RecordBinding
      * @endcode
      */
     template <typename Getter>
-    RecordBinding& field(Field declaration, Getter getter)
+    RecordBinding& field(detail::BindingField declaration, Getter getter)
     {
         using Reference = std::invoke_result_t<Getter&, T&>;
         using Member = std::remove_cvref_t<Reference>;
         Access access;
-        access.get = [getter](const T& value)
-        { return converter<Member>{}.write(std::invoke(getter, value)); };
+        access.get = [getter](const T& value, const RecordBinding& binding)
+        {
+            if constexpr (detail::WritableAs<Member, converter<Member>>)
+                return to_value(std::invoke(getter, value));
+            else
+                return to_value(std::invoke(getter, value), binding);
+        };
         if constexpr (std::is_lvalue_reference_v<Reference> &&
                       std::is_assignable_v<Reference, Member> &&
-                      ValueConverterFor<converter<Member>, Member>)
+                      (detail::ReadableAs<Member, converter<Member>> ||
+                       detail::ReadableAs<Member, RecordBinding>))
         {
-            access.set = [getter, name = declaration.m_name](T& value, const Config& config)
+            access.set = [getter, name = declaration.name()](T& value, const Config& config,
+                                                             const RecordBinding& binding)
             {
                 if (config.contains(name))
-                    std::invoke(getter, value) = config.get<Member>(name);
+                {
+                    if constexpr (detail::ReadableAs<Member, converter<Member>>)
+                        std::invoke(getter, value) = config.get<Member>(name);
+                    else
+                        std::invoke(getter, value) = config.get<Member>(name, binding);
+                }
             };
         }
         return add_field(std::move(declaration), std::move(access));
@@ -4321,7 +5201,7 @@ class RecordBinding
      * @brief Binds a property using the getter's value type and its default converter.
      * @tparam Getter Copyable getter callable or const member-function pointer.
      * @tparam Setter Copyable setter callable or member-function pointer.
-     * @param declaration Config key, type, defaults, and constraints for the property.
+     * @param declaration New Field declaration, or a name in the supplied schema.
      * @param getter Invoked on const T& during serialization; its unqualified return
      *               type selects the value type and converter<Member>.
      * @param setter Invoked on T& and the converted value during automatic loading.
@@ -4348,11 +5228,25 @@ class RecordBinding
     template <typename Getter, typename Setter>
         requires std::invocable<Setter&, T&,
                                 std::remove_cvref_t<std::invoke_result_t<Getter&, const T&>>>
-    RecordBinding& field(Field declaration, Getter getter, Setter setter)
+    RecordBinding& field(detail::BindingField declaration, Getter getter, Setter setter)
     {
         using Member = std::remove_cvref_t<std::invoke_result_t<Getter&, const T&>>;
-        return field(std::move(declaration), std::move(getter), std::move(setter),
-                     converter<Member>{});
+        if constexpr (ValueConverterFor<converter<Member>, Member>)
+            return field(std::move(declaration), std::move(getter), std::move(setter),
+                         converter<Member>{});
+        else
+        {
+            Access access;
+            access.get = [getter = std::move(getter)](const T& value, const RecordBinding& binding)
+            { return to_value(std::invoke(getter, value), binding); };
+            access.set = [setter = std::move(setter), name = declaration.name()](
+                             T& value, const Config& config, const RecordBinding& binding) mutable
+            {
+                if (config.contains(name))
+                    std::invoke(setter, value, config.get<Member>(name, binding));
+            };
+            return add_field(std::move(declaration), std::move(access));
+        }
     }
 
     /**
@@ -4360,7 +5254,7 @@ class RecordBinding
      * @tparam Getter Copyable getter accepting const T&.
      * @tparam Setter Copyable setter accepting T& and the getter's value type.
      * @tparam Conversion Copyable conversion policy, inferred from conversion.
-     * @param declaration Schema for the serialized representation, not the C++ type.
+     * @param declaration New Field for the serialized value, or an existing field name.
      * @param getter Provides the application value to serialize.
      * @param setter Receives the converted application value when the key is present.
      * @param conversion Reader and writer for the complete property, or an element
@@ -4389,14 +5283,15 @@ class RecordBinding
     template <typename Getter, typename Setter, typename Conversion>
         requires std::invocable<Setter&, T&,
                                 std::remove_cvref_t<std::invoke_result_t<Getter&, const T&>>>
-    RecordBinding& field(Field declaration, Getter getter, Setter setter, Conversion conversion)
+    RecordBinding& field(detail::BindingField declaration, Getter getter, Setter setter,
+                         Conversion conversion)
     {
         using Member = std::remove_cvref_t<std::invoke_result_t<Getter&, const T&>>;
         Access access;
-        access.get = [conversion, getter = std::move(getter)](const T& value)
+        access.get = [conversion, getter = std::move(getter)](const T& value, const RecordBinding&)
         { return to_value(std::invoke(getter, value), conversion); };
-        access.set = [conversion, setter = std::move(setter), name = declaration.m_name](
-                         T& value, const Config& config) mutable
+        access.set = [conversion, setter = std::move(setter), name = declaration.name()](
+                         T& value, const Config& config, const RecordBinding&) mutable
         {
             if (config.contains(name))
                 std::invoke(setter, value, config.get<Member>(name, conversion));
@@ -4410,7 +5305,7 @@ class RecordBinding
      * @tparam Owner Class declaring the member; T or an accessible base of T.
      * @tparam Conversion Copyable policy supporting reads and writes for Member,
      *                    directly or through supported container composition.
-     * @param declaration Schema for the member's serialized representation.
+     * @param declaration New Field for the serialized value, or an existing field name.
      * @param member Writable data-member pointer. Reading assigns the converted
      *               value to this member; writing borrows it from const T&.
      * @param conversion Local converter or binding, copied into this binding.
@@ -4432,7 +5327,8 @@ class RecordBinding
     template <typename Member, typename Owner, typename Conversion>
         requires std::is_assignable_v<Member&, Member> && detail::ReadableAs<Member, Conversion> &&
                  detail::WritableAs<Member, Conversion>
-    RecordBinding& field(Field declaration, Member Owner::* member, Conversion conversion)
+    RecordBinding& field(detail::BindingField declaration, Member Owner::* member,
+                         Conversion conversion)
     {
         return field(
             std::move(declaration), member, [member](T& value, Member child)
@@ -4443,7 +5339,7 @@ class RecordBinding
      * @brief Maps one named config field to an element of an indexed data member.
      * @tparam Member Member container type, inferred from member.
      * @tparam Owner Class declaring the member; T or an accessible base of T.
-     * @param declaration Schema for this one element, including its config key.
+     * @param declaration New Field for this element, or an existing field name.
      * @param member Pointer to a member supporting std::size() and operator[].
      * @param index Zero-based element position, captured by value.
      * @return This binding, for chaining.
@@ -4464,7 +5360,8 @@ class RecordBinding
      * @endcode
      */
     template <typename Member, typename Owner>
-    RecordBinding& field(Field declaration, Member Owner::* member, std::size_t index)
+    RecordBinding& field(detail::BindingField declaration, Member Owner::* member,
+                         std::size_t index)
     {
         return field(std::move(declaration),
                      [member, index](auto& value) -> decltype(auto)
@@ -4630,7 +5527,7 @@ class RecordBinding
                         "A record binding with fields that cannot be assigned automatically "
                         "needs a construct callback");
             T value{};
-            for (const auto& access : accessors_) access.set(value, validated);
+            for (const auto& access : accessors_) access.set(value, validated, *this);
             return value;
         }
         else
@@ -4645,25 +5542,40 @@ class RecordBinding
     {
         TableValue payload;
         payload.reserve(accessors_.size());
-        for (std::size_t i = 0; i < accessors_.size(); ++i)
-            payload.emplace(schema_.fields[i].m_name, accessors_[i].get(value));
+        for (const auto& access : accessors_)
+            payload.emplace(access.name, access.get(value, *this));
         return payload;
     }
 
     /** @internal @brief Stores the getter and optional assignment operation for one field. */
     struct Access
     {
-        std::function<Value(const T&)> get;
-        std::function<void(T&, const Config&)> set;
+        std::string name;
+        std::function<Value(const T&, const RecordBinding&)> get;
+        std::function<void(T&, const Config&, const RecordBinding&)> set;
     };
     /** @internal @brief Checks a candidate declaration before changing the binding. */
-    RecordBinding& add_field(Field declaration, Access access)
+    RecordBinding& add_field(detail::BindingField declaration, Access access)
     {
-        auto candidate = schema_;
-        candidate.fields.push_back(std::move(declaration));
-        candidate.validate();
-        accessors_.push_back(std::move(access));
-        schema_ = std::move(candidate);
+        access.name = declaration.name();
+        for (const auto& existing : accessors_)
+            if (existing.name == access.name)
+                throw Error("Duplicate binding field '" + access.name + "'");
+        if (auto* field = std::get_if<Field>(&declaration.source))
+        {
+            auto candidate = schema_;
+            candidate.fields.push_back(std::move(*field));
+            candidate.validate();
+            accessors_.push_back(std::move(access));
+            schema_ = std::move(candidate);
+        }
+        else
+        {
+            if (std::none_of(schema_.fields.begin(), schema_.fields.end(),
+                             [&](const Field& field) { return field.m_name == access.name; }))
+                throw Error("Unknown binding field '" + access.name + "'");
+            accessors_.push_back(std::move(access));
+        }
         return *this;
     }
 
@@ -4692,6 +5604,22 @@ template <typename T>
 RecordBinding<T> bind()
 {
     return {};
+}
+
+/**
+ * @brief Binds fields of an existing schema by name, keeping its definitions and constraints.
+ * @code
+ * auto mapping = bind<Node>(node_schema)
+ *     .field("value", &Node::value)
+ *     .field("children", &Node::children);
+ * @endcode
+ * Unmapped fields are still validated; serialization supplies only mapped getters,
+ * so unmapped required fields need schema defaults. No schema is inferred from T.
+ */
+template <typename T>
+RecordBinding<T> bind(Schema schema)
+{
+    return RecordBinding<T>{std::move(schema)};
 }
 
 /**

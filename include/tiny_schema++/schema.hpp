@@ -16,5 +16,6 @@
 #include "impl/conversion.hpp"
 #include "impl/normalization.hpp"
 #include "impl/config.hpp"
+#include "impl/schema_export.hpp"
 #include "impl/default_value_converters.hpp"
 #include "impl/binding.hpp"

@@ -11,10 +11,32 @@
 
 namespace tiny_schema
 {
+namespace detail
+{
+/** @internal @brief A new declaration or the name of a field in an existing schema. */
+struct BindingField
+{
+    std::variant<Field, std::string> source;
+
+    BindingField(Field field) : source(std::move(field)) {}
+    BindingField(std::string name) : source(std::move(name)) {}
+    BindingField(const char* name) : source(std::string{name}) {}
+    BindingField(std::string_view name) : source(std::string{name}) {}
+
+    const std::string& name() const
+    {
+        if (const auto* field = std::get_if<Field>(&source))
+            return field->m_name;
+        return std::get<std::string>(source);
+    }
+};
+}  // namespace detail
+
 /**
  * @brief Explicit payload schema and bidirectional conversion for a record type.
  *
- * Create with bind<T>(), then declare named fields. Without construct(), loading
+ * Create with bind<T>(), then declare named fields, or use bind<T>(schema)
+ * and map existing fields by name. Without construct(), loading
  * creates T{} and assigns writable fields in declaration order; mapping uses names,
  * not constructor argument positions. Missing optional fields retain C++ defaults.
  * Callbacks and converters are owned by value and must be copyable; captured
@@ -25,7 +47,10 @@ namespace tiny_schema
  * Choose field(declaration, member) for direct storage, field(declaration, getter,
  * setter) for properties, and a converter overload for application-specific value
  * representations. Each declaration's name is its config key; the C++ member name
- * is independent. Fluent methods mutate this binding and return a reference to it.
+ * is independent. Fields can also name an existing schema declaration.
+ * When no default converter exists, recursive members use this binding through the
+ * ordinary container converters. Explicit converters take precedence.
+ * Fluent methods mutate this binding and return a reference to it.
  */
 template <typename T>
 class RecordBinding
@@ -33,18 +58,33 @@ class RecordBinding
    public:
     using value_type = T;
 
+    RecordBinding() = default;
+
+    /**
+     * @brief Maps an existing table schema, including its named definitions.
+     * Use field("name", accessor...) to reuse declarations without duplicating them.
+     * The complete schema is checked immediately, including reference termination.
+     * Tagged roots need a tagged binding or a custom converter instead.
+     */
+    explicit RecordBinding(Schema schema) : schema_(std::move(schema))
+    {
+        schema_.validate();
+        if (schema_.tagged)
+            throw Error("A record binding needs a field-based table schema");
+    }
+
     /**
      * @brief Declares a field using a member pointer or getter and default conversion.
      * @tparam Getter Member pointer or copyable callable, inferred from getter.
-     * @param declaration Config key, value type, defaults, and constraints to add.
+     * @param declaration New Field declaration, or a name in the supplied schema.
      * @param getter Member pointer or callable accepting const T& when writing.
      *               Its value type, with references and cv-qualifiers removed,
-     *               selects converter<Member>.
+     *               selects converter<Member>, falling back to this binding for recursion.
      * @return This binding, for further field declarations or validators.
      *
      * A writable member pointer supports both directions. A callable also supports
      * automatic loading if invoking it on T& returns an assignable lvalue reference
-     * and its value type has a bidirectional default converter. A getter returning
+     * and its value type has a default or recursive converter. A getter returning
      * a value or a const reference supports serialization; supply construct() to
      * load a record containing such a field, or use the getter/setter overload.
      *
@@ -67,21 +107,33 @@ class RecordBinding
      * @endcode
      */
     template <typename Getter>
-    RecordBinding& field(Field declaration, Getter getter)
+    RecordBinding& field(detail::BindingField declaration, Getter getter)
     {
         using Reference = std::invoke_result_t<Getter&, T&>;
         using Member = std::remove_cvref_t<Reference>;
         Access access;
-        access.get = [getter](const T& value)
-        { return converter<Member>{}.write(std::invoke(getter, value)); };
+        access.get = [getter](const T& value, const RecordBinding& binding)
+        {
+            if constexpr (detail::WritableAs<Member, converter<Member>>)
+                return to_value(std::invoke(getter, value));
+            else
+                return to_value(std::invoke(getter, value), binding);
+        };
         if constexpr (std::is_lvalue_reference_v<Reference> &&
                       std::is_assignable_v<Reference, Member> &&
-                      ValueConverterFor<converter<Member>, Member>)
+                      (detail::ReadableAs<Member, converter<Member>> ||
+                       detail::ReadableAs<Member, RecordBinding>))
         {
-            access.set = [getter, name = declaration.m_name](T& value, const Config& config)
+            access.set = [getter, name = declaration.name()](T& value, const Config& config,
+                                                             const RecordBinding& binding)
             {
                 if (config.contains(name))
-                    std::invoke(getter, value) = config.get<Member>(name);
+                {
+                    if constexpr (detail::ReadableAs<Member, converter<Member>>)
+                        std::invoke(getter, value) = config.get<Member>(name);
+                    else
+                        std::invoke(getter, value) = config.get<Member>(name, binding);
+                }
             };
         }
         return add_field(std::move(declaration), std::move(access));
@@ -91,7 +143,7 @@ class RecordBinding
      * @brief Binds a property using the getter's value type and its default converter.
      * @tparam Getter Copyable getter callable or const member-function pointer.
      * @tparam Setter Copyable setter callable or member-function pointer.
-     * @param declaration Config key, type, defaults, and constraints for the property.
+     * @param declaration New Field declaration, or a name in the supplied schema.
      * @param getter Invoked on const T& during serialization; its unqualified return
      *               type selects the value type and converter<Member>.
      * @param setter Invoked on T& and the converted value during automatic loading.
@@ -118,11 +170,25 @@ class RecordBinding
     template <typename Getter, typename Setter>
         requires std::invocable<Setter&, T&,
                                 std::remove_cvref_t<std::invoke_result_t<Getter&, const T&>>>
-    RecordBinding& field(Field declaration, Getter getter, Setter setter)
+    RecordBinding& field(detail::BindingField declaration, Getter getter, Setter setter)
     {
         using Member = std::remove_cvref_t<std::invoke_result_t<Getter&, const T&>>;
-        return field(std::move(declaration), std::move(getter), std::move(setter),
-                     converter<Member>{});
+        if constexpr (ValueConverterFor<converter<Member>, Member>)
+            return field(std::move(declaration), std::move(getter), std::move(setter),
+                         converter<Member>{});
+        else
+        {
+            Access access;
+            access.get = [getter = std::move(getter)](const T& value, const RecordBinding& binding)
+            { return to_value(std::invoke(getter, value), binding); };
+            access.set = [setter = std::move(setter), name = declaration.name()](
+                             T& value, const Config& config, const RecordBinding& binding) mutable
+            {
+                if (config.contains(name))
+                    std::invoke(setter, value, config.get<Member>(name, binding));
+            };
+            return add_field(std::move(declaration), std::move(access));
+        }
     }
 
     /**
@@ -130,7 +196,7 @@ class RecordBinding
      * @tparam Getter Copyable getter accepting const T&.
      * @tparam Setter Copyable setter accepting T& and the getter's value type.
      * @tparam Conversion Copyable conversion policy, inferred from conversion.
-     * @param declaration Schema for the serialized representation, not the C++ type.
+     * @param declaration New Field for the serialized value, or an existing field name.
      * @param getter Provides the application value to serialize.
      * @param setter Receives the converted application value when the key is present.
      * @param conversion Reader and writer for the complete property, or an element
@@ -159,14 +225,15 @@ class RecordBinding
     template <typename Getter, typename Setter, typename Conversion>
         requires std::invocable<Setter&, T&,
                                 std::remove_cvref_t<std::invoke_result_t<Getter&, const T&>>>
-    RecordBinding& field(Field declaration, Getter getter, Setter setter, Conversion conversion)
+    RecordBinding& field(detail::BindingField declaration, Getter getter, Setter setter,
+                         Conversion conversion)
     {
         using Member = std::remove_cvref_t<std::invoke_result_t<Getter&, const T&>>;
         Access access;
-        access.get = [conversion, getter = std::move(getter)](const T& value)
+        access.get = [conversion, getter = std::move(getter)](const T& value, const RecordBinding&)
         { return to_value(std::invoke(getter, value), conversion); };
-        access.set = [conversion, setter = std::move(setter), name = declaration.m_name](
-                         T& value, const Config& config) mutable
+        access.set = [conversion, setter = std::move(setter), name = declaration.name()](
+                         T& value, const Config& config, const RecordBinding&) mutable
         {
             if (config.contains(name))
                 std::invoke(setter, value, config.get<Member>(name, conversion));
@@ -180,7 +247,7 @@ class RecordBinding
      * @tparam Owner Class declaring the member; T or an accessible base of T.
      * @tparam Conversion Copyable policy supporting reads and writes for Member,
      *                    directly or through supported container composition.
-     * @param declaration Schema for the member's serialized representation.
+     * @param declaration New Field for the serialized value, or an existing field name.
      * @param member Writable data-member pointer. Reading assigns the converted
      *               value to this member; writing borrows it from const T&.
      * @param conversion Local converter or binding, copied into this binding.
@@ -202,7 +269,8 @@ class RecordBinding
     template <typename Member, typename Owner, typename Conversion>
         requires std::is_assignable_v<Member&, Member> && detail::ReadableAs<Member, Conversion> &&
                  detail::WritableAs<Member, Conversion>
-    RecordBinding& field(Field declaration, Member Owner::* member, Conversion conversion)
+    RecordBinding& field(detail::BindingField declaration, Member Owner::* member,
+                         Conversion conversion)
     {
         return field(
             std::move(declaration), member, [member](T& value, Member child)
@@ -213,7 +281,7 @@ class RecordBinding
      * @brief Maps one named config field to an element of an indexed data member.
      * @tparam Member Member container type, inferred from member.
      * @tparam Owner Class declaring the member; T or an accessible base of T.
-     * @param declaration Schema for this one element, including its config key.
+     * @param declaration New Field for this element, or an existing field name.
      * @param member Pointer to a member supporting std::size() and operator[].
      * @param index Zero-based element position, captured by value.
      * @return This binding, for chaining.
@@ -234,7 +302,8 @@ class RecordBinding
      * @endcode
      */
     template <typename Member, typename Owner>
-    RecordBinding& field(Field declaration, Member Owner::* member, std::size_t index)
+    RecordBinding& field(detail::BindingField declaration, Member Owner::* member,
+                         std::size_t index)
     {
         return field(std::move(declaration),
                      [member, index](auto& value) -> decltype(auto)
@@ -400,7 +469,7 @@ class RecordBinding
                         "A record binding with fields that cannot be assigned automatically "
                         "needs a construct callback");
             T value{};
-            for (const auto& access : accessors_) access.set(value, validated);
+            for (const auto& access : accessors_) access.set(value, validated, *this);
             return value;
         }
         else
@@ -415,25 +484,40 @@ class RecordBinding
     {
         TableValue payload;
         payload.reserve(accessors_.size());
-        for (std::size_t i = 0; i < accessors_.size(); ++i)
-            payload.emplace(schema_.fields[i].m_name, accessors_[i].get(value));
+        for (const auto& access : accessors_)
+            payload.emplace(access.name, access.get(value, *this));
         return payload;
     }
 
     /** @internal @brief Stores the getter and optional assignment operation for one field. */
     struct Access
     {
-        std::function<Value(const T&)> get;
-        std::function<void(T&, const Config&)> set;
+        std::string name;
+        std::function<Value(const T&, const RecordBinding&)> get;
+        std::function<void(T&, const Config&, const RecordBinding&)> set;
     };
     /** @internal @brief Checks a candidate declaration before changing the binding. */
-    RecordBinding& add_field(Field declaration, Access access)
+    RecordBinding& add_field(detail::BindingField declaration, Access access)
     {
-        auto candidate = schema_;
-        candidate.fields.push_back(std::move(declaration));
-        candidate.validate();
-        accessors_.push_back(std::move(access));
-        schema_ = std::move(candidate);
+        access.name = declaration.name();
+        for (const auto& existing : accessors_)
+            if (existing.name == access.name)
+                throw Error("Duplicate binding field '" + access.name + "'");
+        if (auto* field = std::get_if<Field>(&declaration.source))
+        {
+            auto candidate = schema_;
+            candidate.fields.push_back(std::move(*field));
+            candidate.validate();
+            accessors_.push_back(std::move(access));
+            schema_ = std::move(candidate);
+        }
+        else
+        {
+            if (std::none_of(schema_.fields.begin(), schema_.fields.end(),
+                             [&](const Field& field) { return field.m_name == access.name; }))
+                throw Error("Unknown binding field '" + access.name + "'");
+            accessors_.push_back(std::move(access));
+        }
         return *this;
     }
 
@@ -462,6 +546,22 @@ template <typename T>
 RecordBinding<T> bind()
 {
     return {};
+}
+
+/**
+ * @brief Binds fields of an existing schema by name, keeping its definitions and constraints.
+ * @code
+ * auto mapping = bind<Node>(node_schema)
+ *     .field("value", &Node::value)
+ *     .field("children", &Node::children);
+ * @endcode
+ * Unmapped fields are still validated; serialization supplies only mapped getters,
+ * so unmapped required fields need schema defaults. No schema is inferred from T.
+ */
+template <typename T>
+RecordBinding<T> bind(Schema schema)
+{
+    return RecordBinding<T>{std::move(schema)};
 }
 
 /**

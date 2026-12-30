@@ -95,6 +95,25 @@ auto make_converter(Read read, Write write)
     return ValueConverter<T, Read, Write>{std::move(read), std::move(write)};
 }
 
+/**
+ * @brief Resolves a converter only when reading or writing, allowing mutual recursion.
+ * @tparam T Converted record type, explicit so its binding can be forward-declared.
+ * @param factory Copyable callable returning a converter or a reference to one.
+ * The factory is never called during binding construction. It must return a completed
+ * converter when used; any captured references must outlive this adapter.
+ * Returned converters follow the usual read/write contract and container composition.
+ * @code
+ * auto child = defer_converter<Child>([]() -> const auto& { return child_binding(); });
+ * @endcode
+ */
+template <typename T, typename Factory>
+auto defer_converter(Factory factory)
+{
+    return make_converter<T>(
+        [factory](ValueView view) -> T { return std::invoke(factory).read(view); },
+        [factory](const T& value) -> Value { return std::invoke(factory).write(value); });
+}
+
 namespace detail
 {
 /**

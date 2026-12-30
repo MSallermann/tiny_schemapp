@@ -23,6 +23,30 @@ struct FieldConstraints
     const FieldConstraints* parent;
 };
 
+/** @internal @brief Tracks defaults being expanded along the current value branch. */
+struct DefaultExpansion
+{
+    const Field* field;
+    const DefaultExpansion* parent;
+    const Schema* definitions = nullptr;
+
+    bool contains(const Field& candidate, const Schema* scope) const
+    {
+        for (auto active = this; active; active = active->parent)
+            if (active->field == &candidate && active->definitions == scope)
+                return true;
+        return false;
+    }
+};
+
+/** @internal @brief Reference scope and default expansion state for a value traversal. */
+struct NormalizationContext
+{
+    const Schema* self_schema = nullptr;
+    const DefaultExpansion* defaults = nullptr;
+    const Schema* definitions = nullptr;
+};
+
 /**
  * @internal
  * @brief Checks shape and constraints while producing owned, normalized values.
@@ -35,7 +59,7 @@ template <bool Normalize = true>
 inline std::conditional_t<Normalize, Value, void> normalize_value(
     const Value& value, const Type& type, std::string_view path, ValidationErrors& errors,
     const Field* field = nullptr, const FieldConstraints* inherited = nullptr,
-    ArrayShape* shape = nullptr, std::size_t depth = 0);
+    ArrayShape* shape = nullptr, std::size_t depth = 0, NormalizationContext context = {});
 
 /** @internal @brief Checks one scalar's declared kind and rejects non-finite floating values. */
 inline void validate_scalar(const SingleParameterKind& expected, const Scalar& scalar,
@@ -59,6 +83,45 @@ inline void validate_scalar(const SingleParameterKind& expected, const Scalar& s
     }
 }
 
+/** @internal @brief Compares an integer and a double without rounding the integer or overflowing.
+ */
+inline std::partial_ordering compare_integer_float(std::int64_t integer, double real)
+{
+    const auto bits = std::bit_cast<std::uint64_t>(real);
+    if ((bits & UINT64_C(0x7ff0000000000000)) == UINT64_C(0x7ff0000000000000) &&
+        (bits & UINT64_C(0x000fffffffffffff)) != 0)
+        return std::partial_ordering::unordered;
+    if (real >= 0x1p63)
+        return std::partial_ordering::less;
+    if (real < -0x1p63)
+        return std::partial_ordering::greater;
+    const auto truncated = static_cast<std::int64_t>(real);
+    if (integer != truncated)
+        return integer <=> truncated;
+    return static_cast<double>(integer) <=> real;
+}
+
+inline std::partial_ordering compare_numbers(const Scalar& left, const Scalar& right)
+{
+    return std::visit(
+        [](const auto& a, const auto& b) -> std::partial_ordering
+        {
+            using A = std::decay_t<decltype(a)>;
+            using B = std::decay_t<decltype(b)>;
+            constexpr bool a_number = std::same_as<A, double> || std::same_as<A, std::int64_t>;
+            constexpr bool b_number = std::same_as<B, double> || std::same_as<B, std::int64_t>;
+            if constexpr (!a_number || !b_number)
+                return std::partial_ordering::unordered;
+            else if constexpr (std::same_as<A, B>)
+                return a <=> b;
+            else if constexpr (std::same_as<A, std::int64_t>)
+                return compare_integer_float(a, b);
+            else
+                return 0 <=> compare_integer_float(b, a);
+        },
+        left, right);
+}
+
 /** @internal @brief Applies one field's allowed values and numeric bounds to one scalar leaf. */
 inline void validate_scalar_constraints(const Field& field, const Scalar& scalar,
                                         std::string_view path, ValidationErrors& errors)
@@ -76,36 +139,28 @@ inline void validate_scalar_constraints(const Field& field, const Scalar& scalar
     }
     if (!field.m_min && !field.m_max)
         return;
-    std::visit(
-        [&](const auto& x)
-        {
-            using T = std::decay_t<decltype(x)>;
-            if constexpr (std::same_as<T, double> || std::same_as<T, std::int64_t>)
-            {
-                if (field.m_min)
-                {
-                    const auto bound = read_scalar<T>(*field.m_min, path);
-                    if (field.m_min_exclusive ? x <= bound : x < bound)
-                        errors.add(value_location(path) + ": expected a value " +
-                                   (field.m_min_exclusive ? "> " : ">= ") +
-                                   scalar_to_string(*field.m_min) + ", got " +
-                                   scalar_to_string(scalar) + ".");
-                }
-                if (field.m_max)
-                {
-                    const auto bound = read_scalar<T>(*field.m_max, path);
-                    if (field.m_max_exclusive ? x >= bound : x > bound)
-                        errors.add(value_location(path) + ": expected a value " +
-                                   (field.m_max_exclusive ? "< " : "<= ") +
-                                   scalar_to_string(*field.m_max) + ", got " +
-                                   scalar_to_string(scalar) + ".");
-                }
-            }
-            else
-                errors.add(value_location(path) + ": numeric bounds require a number, got " +
-                           scalar_description(scalar) + ".");
-        },
-        scalar);
+    if (!is_numeric_kind(raw_single_to_kind(scalar)))
+    {
+        errors.add(value_location(path) + ": numeric bounds require a number, got " +
+                   scalar_description(scalar) + ".");
+        return;
+    }
+    if (field.m_min)
+    {
+        const auto order = compare_numbers(scalar, *field.m_min);
+        if (field.m_min_exclusive ? order <= 0 : order < 0)
+            errors.add(value_location(path) + ": expected a value " +
+                       (field.m_min_exclusive ? "> " : ">= ") + scalar_to_string(*field.m_min) +
+                       ", got " + scalar_to_string(scalar) + ".");
+    }
+    if (field.m_max)
+    {
+        const auto order = compare_numbers(scalar, *field.m_max);
+        if (field.m_max_exclusive ? order >= 0 : order > 0)
+            errors.add(value_location(path) + ": expected a value " +
+                       (field.m_max_exclusive ? "< " : "<= ") + scalar_to_string(*field.m_max) +
+                       ", got " + scalar_to_string(scalar) + ".");
+    }
 }
 
 /** @internal @brief Checks the declaring field's length limits without revisiting its elements. */

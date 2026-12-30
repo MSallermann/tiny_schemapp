@@ -21,7 +21,8 @@ inline constexpr NoNameTag no_name{};
 /**
  * @brief One named table field, including its type, defaults, and constraints.
  *
- * Float, Int, Bool, and String declare scalars; Table declares fixed nested keys;
+ * Float, Int, Bool, and String declare concrete scalars; Scalar and Number accept
+ * several scalar kinds; Any accepts raw value trees. Table declares fixed nested keys;
  * Map declares arbitrary string keys with a shared value type; Array (or array())
  * declares repeated values. Fields without defaults are required unless optional.
  * Fluent modifiers mutate this Field and return Field& for chaining. Factories
@@ -39,13 +40,13 @@ struct Field
     std::optional<std::string> m_label = std::nullopt;
     std::optional<std::string> m_description = std::nullopt;
     std::optional<Value> m_default_value = std::nullopt;
-    std::optional<Scalar> m_min = std::nullopt;
-    std::optional<Scalar> m_max = std::nullopt;
+    std::optional<tiny_schema::Scalar> m_min = std::nullopt;
+    std::optional<tiny_schema::Scalar> m_max = std::nullopt;
     bool m_min_exclusive = false;
     bool m_max_exclusive = false;
     std::optional<int> m_min_elements = std::nullopt;
     std::optional<int> m_max_elements = std::nullopt;
-    std::optional<std::vector<Scalar>> m_allowed_values = std::nullopt;
+    std::optional<std::vector<tiny_schema::Scalar>> m_allowed_values = std::nullopt;
 
     /**
      * @brief Declares a named entry using a reusable type description.
@@ -63,6 +64,43 @@ struct Field
      */
     Field(NoNameTag, Type type) : m_type(std::move(type)), m_unnamed(true) {}
 
+    /** @brief Declares an arbitrary value tree, copied unchanged during normalization. */
+    static Field Any(const std::string& name)
+    {
+        return Field{name, Type::any()};
+    }
+
+    /** @brief Declares a scalar of any kind, without scalar-kind coercion. */
+    static Field Scalar(const std::string& name)
+    {
+        return Field{name, Type::scalar()};
+    }
+
+    /** @brief Declares a scalar accepting any of the supplied kinds. */
+    static Field Scalar(const std::string& name, std::initializer_list<SingleParameterKind> kinds)
+    {
+        return Field{name, Type::scalar(kinds)};
+    }
+
+    /** @brief Declares an unnamed scalar choice for constrained arrays or maps. */
+    static Field Scalar(NoNameTag, std::initializer_list<SingleParameterKind> kinds = {
+                                       FloatKind{}, IntKind{}, BoolKind{}, StringKind{}})
+    {
+        return Field{no_name, Type::scalar(kinds)};
+    }
+
+    /** @brief Declares an integer or floating-point scalar; booleans are rejected. */
+    static Field Number(const std::string& name)
+    {
+        return Field{name, Type::number()};
+    }
+
+    /** @brief Declares an unnamed numeric scalar choice for constrained arrays or maps. */
+    static Field Number(NoNameTag)
+    {
+        return Field{no_name, Type::number()};
+    }
+
     /**
      * @brief Declares a nested table with its own fields, defaults, and validators.
      * @param name Key of the containing table entry.
@@ -74,6 +112,18 @@ struct Field
     static Field Table(const std::string& name, const Schema& schema)
     {
         return Field{name, Type::table(schema)};
+    }
+
+    /**
+     * @brief Declares a table using a symbolic schema reference.
+     * @param name Key of the recursive child table.
+     * @param reference Schema::self or Schema::ref(name). Use optional() to end a chain.
+     */
+    template <typename Reference>
+        requires std::same_as<Reference, RefType>
+    static Field Table(const std::string& name, Reference reference)
+    {
+        return Field{name, Type::table(std::move(reference))};
     }
 
     /**
@@ -112,6 +162,14 @@ struct Field
         return Field{name, Type::table(detail::make_open_table_schema(Type::table(schema)))};
     }
 
+    /** @brief Declares a map of referenced tables; self denotes the implicit map schema. */
+    template <typename Ref>
+        requires std::same_as<Ref, RefType>
+    static Field Map(const std::string& name, Ref reference)
+    {
+        return Map(name, Type::table(std::move(reference)));
+    }
+
     /**
      * @brief Declares an ordered array with a reusable element type.
      * @param name Key of the array in its containing table.
@@ -144,6 +202,19 @@ struct Field
     static Field Array(const std::string& name, const Schema& schema)
     {
         return Field{name, Type::array(Type::table(schema))};
+    }
+
+    /**
+     * @brief Declares child tables using a symbolic schema reference.
+     * @param name Key of the recursive array.
+     * @param reference Schema::self or Schema::ref(name). Empty arrays terminate recursion.
+     * Example: Field::Array("children", Schema::self).default_empty().
+     */
+    template <typename Reference>
+        requires std::same_as<Reference, RefType>
+    static Field Array(const std::string& name, Reference reference)
+    {
+        return Field{name, Type::array(Type::table(std::move(reference)))};
     }
 
     /**
@@ -341,7 +412,7 @@ struct Field
     {
         if (extents.empty())
             throw Error("A tensor field needs at least one extent");
-        if (!m_type.holds<SingleType>())
+        if (!m_type.holds<SingleType>() && !m_type.holds<ScalarType>())
             throw Error("The fluent `tensor` modifier can only be used on a scalar field");
 
         std::vector<Extent> reversed(extents);
@@ -431,11 +502,11 @@ struct Field
 
     /**
      * @brief Sets the scalar inserted when this field's key is absent.
-     * @param value Scalar with exactly the declared kind; copied into the field.
+     * @param value Scalar of an accepted kind; copied into the field.
      * @return This field. A default is used even if optional() is also set.
      * Schema validation checks its kind and constraints; the setter does not coerce it.
      */
-    Field& default_value(const Scalar& value)
+    Field& default_value(const tiny_schema::Scalar& value)
     {
         m_default_value = Value{value};
         return *this;
@@ -448,7 +519,7 @@ struct Field
      */
     Field& default_value(std::string value)
     {
-        return default_value(Scalar{std::move(value)});
+        return default_value(tiny_schema::Scalar{std::move(value)});
     }
 
     /**
@@ -465,18 +536,18 @@ struct Field
     {
         if constexpr (std::is_same_v<T, bool>)
         {
-            return default_value(Scalar{value});
+            return default_value(tiny_schema::Scalar{value});
         }
         else if constexpr (std::is_floating_point_v<T>)
         {
-            return default_value(Scalar{static_cast<double>(value)});
+            return default_value(tiny_schema::Scalar{static_cast<double>(value)});
         }
         else
         {
             if (!std::in_range<std::int64_t>(value))
                 throw Error(
                     "Integral value is outside tiny_schema's supported signed 64-bit range");
-            return default_value(Scalar{static_cast<std::int64_t>(value)});
+            return default_value(tiny_schema::Scalar{static_cast<std::int64_t>(value)});
         }
     }
 
@@ -516,16 +587,17 @@ struct Field
 
     /**
      * @brief Sets an inclusive lower bound on every numeric scalar leaf.
-     * @param min Bound of the same scalar kind, or std::nullopt to remove the bound.
+     * @param min Bound of an accepted numeric kind, or std::nullopt to remove it.
      * @return This field; replaces any previous min()/greater_than() bound.
      * Applies through scalar arrays, not across tables. Use min(0.0) for Float and
-     * min(0) for Int. Comparisons are exact, without a tolerance.
-     * @throws Error Immediately for a nonempty bound on a table-valued field.
+     * min(0) for Int. Number accepts either numeric bound kind. Comparisons are exact,
+     * without a tolerance and without rounding large integers to floating point.
+     * @throws Error Immediately for a nonempty bound on a field without scalar leaves.
      * Schema validation also rejects nonnumeric fields and mismatched bound kinds.
      */
-    Field& min(std::optional<Scalar> min)
+    Field& min(std::optional<tiny_schema::Scalar> min)
     {
-        if (min.has_value() && !detail::scalar_leaf_kind(m_type))
+        if (min.has_value() && !detail::scalar_leaf_type(m_type))
             throw Error("`min` is not valid for table-valued parameter '" + m_name + "'");
         this->m_min = std::move(min);
         m_min_exclusive = false;
@@ -534,15 +606,16 @@ struct Field
 
     /**
      * @brief Sets an inclusive upper bound on every numeric scalar leaf.
-     * @param max Bound of the same scalar kind, or std::nullopt to remove the bound.
+     * @param max Bound of an accepted numeric kind, or std::nullopt to remove it.
      * @return This field; replaces any previous max()/less_than() bound.
-     * Applies recursively through scalar arrays; use max(1.0) for floating leaves.
-     * @throws Error Immediately for a nonempty bound on a table-valued field.
+     * Applies through scalar arrays; use max(1.0) for Float. Number accepts either
+     * numeric bound kind.
+     * @throws Error Immediately for a nonempty bound on a field without scalar leaves.
      * Schema validation also rejects nonnumeric fields and mismatched bound kinds.
      */
-    Field& max(std::optional<Scalar> max)
+    Field& max(std::optional<tiny_schema::Scalar> max)
     {
-        if (max.has_value() && !detail::scalar_leaf_kind(m_type))
+        if (max.has_value() && !detail::scalar_leaf_type(m_type))
             throw Error("`max` is not valid for table-valued parameter '" + m_name + "'");
         this->m_max = std::move(max);
         m_max_exclusive = false;
@@ -551,11 +624,11 @@ struct Field
 
     /**
      * @brief Sets an exclusive lower bound on numeric scalar leaves.
-     * @param bound Same-kind scalar that every leaf must exceed, or std::nullopt to clear.
+     * @param bound Accepted numeric scalar that every leaf must exceed, or std::nullopt.
      * @return This field; replaces min() or a prior greater_than().
      * Has min()'s type rules and errors. Example: Float("scale").greater_than(0.0).
      */
-    Field& greater_than(std::optional<Scalar> bound)
+    Field& greater_than(std::optional<tiny_schema::Scalar> bound)
     {
         min(std::move(bound));
         m_min_exclusive = true;
@@ -564,11 +637,11 @@ struct Field
 
     /**
      * @brief Sets an exclusive upper bound on numeric scalar leaves.
-     * @param bound Same-kind scalar that every leaf must be below, or std::nullopt to clear.
+     * @param bound Accepted numeric scalar that every leaf must be below, or std::nullopt.
      * @return This field; replaces max() or a prior less_than().
      * Has max()'s type rules and errors. Example: Float("fraction").less_than(1.0).
      */
-    Field& less_than(std::optional<Scalar> bound)
+    Field& less_than(std::optional<tiny_schema::Scalar> bound)
     {
         max(std::move(bound));
         m_max_exclusive = true;
@@ -608,19 +681,19 @@ struct Field
 
     /**
      * @brief Restricts each scalar leaf to an explicit set of values.
-     * @param values Same-kind scalars copied into the declaration; an empty list
+     * @param values Scalars of accepted kinds copied into the declaration; an empty list
      *               rejects every scalar leaf. Matching compares both kind and value.
      * @return This field, replacing any previous allowed set.
-     * @throws Error Immediately for table-valued fields; schema validation rejects
-     *               entries with a different scalar kind. Applies through scalar arrays.
+     * @throws Error Immediately for fields without scalar leaves; schema validation rejects
+     *               entries with a disallowed scalar kind. Applies through scalar arrays.
      * Example: Int("order").allowed_values({1, 2, 4}).
      */
-    Field& allowed_values(std::initializer_list<Scalar> values)
+    Field& allowed_values(std::initializer_list<tiny_schema::Scalar> values)
     {
-        if (!detail::scalar_leaf_kind(m_type))
+        if (!detail::scalar_leaf_type(m_type))
             throw Error("`allowed_values` is not valid for table-valued parameter '" + m_name +
                         "'");
-        this->m_allowed_values = std::vector<Scalar>{values};
+        this->m_allowed_values = std::vector<tiny_schema::Scalar>{values};
         return *this;
     }
 
@@ -633,7 +706,7 @@ struct Field
      */
     Field& allowed_values(std::initializer_list<const char*> values)
     {
-        std::vector<Scalar> converted;
+        std::vector<tiny_schema::Scalar> converted;
         converted.reserve(values.size());
         for (const char* value : values) converted.emplace_back(std::string{value});
         return allowed_values(std::move(converted));
@@ -641,14 +714,14 @@ struct Field
 
     /**
      * @brief Sets a runtime-built set of permitted scalar values.
-     * @param values Same-kind scalars moved into the declaration; duplicates are harmless.
+     * @param values Scalars of accepted kinds; duplicates are harmless.
      * @return This field. The set applies to each scalar leaf, including inside arrays.
-     * @throws Error Immediately for table-valued fields; schema validation rejects
-     *               a mismatched scalar kind. An empty set permits no scalar value.
+     * @throws Error Immediately for fields without scalar leaves; schema validation rejects
+     *               a disallowed scalar kind. An empty set permits no scalar value.
      */
-    Field& allowed_values(std::vector<Scalar> values)
+    Field& allowed_values(std::vector<tiny_schema::Scalar> values)
     {
-        if (!detail::scalar_leaf_kind(m_type))
+        if (!detail::scalar_leaf_type(m_type))
             throw Error("`allowed_values` is not valid for table-valued parameter '" + m_name +
                         "'");
         this->m_allowed_values = std::move(values);
@@ -662,7 +735,7 @@ inline Field Field::Array(const std::string& name, const Field& element_field)
         throw Error("An array element field must be created with `no_name` as its name");
     if (element_field.m_default_value.has_value() || element_field.m_optional)
         throw Error("An unnamed field cannot have a default or be optional");
-    if (!detail::scalar_leaf_kind(element_field.m_type))
+    if (!detail::scalar_leaf_type(element_field.m_type))
         throw Error("A constrained array element must contain scalar values or arrays");
 
     Field result{name, Type::array(element_field.m_type)};

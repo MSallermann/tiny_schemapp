@@ -142,6 +142,73 @@ inline Value arbitrary_value(Input& input, std::size_t& remaining, unsigned dept
     return Value{std::move(result)};
 }
 
+template <typename Operation>
+bool accepts(Operation operation);
+
+/** Generates a finite recursive table accepted by both self and named references. */
+inline TableValue recursive_table(Input& input, unsigned depth)
+{
+    TableValue result;
+    result.emplace("value", to_value(input.integer()));
+    if (depth == 0)
+        return result;
+
+    ArrayValue children;
+    for (std::size_t i = 0, count = input.choose(3); i < count; ++i)
+        children.emplace_back(recursive_table(input, depth - 1));
+    if (input.choose(2) == 0)
+        result.emplace("children", Value{std::move(children)});
+    if (input.choose(3) == 0)
+        result.emplace("next", Value{recursive_table(input, depth - 1)});
+    return result;
+}
+
+/** Exercises finite recursion, defaults, named references, and recursive export. */
+inline void generated_recursion(Input& input)
+{
+    const auto depth = static_cast<unsigned>(input.choose(7));
+    const auto raw = recursive_table(input, depth);
+    const Schema self_schema{Field::Int("value"),
+                             Field::Array("children", Schema::self).default_empty(),
+                             Field::Table("next", Schema::self).optional()};
+    const auto named_schema = Schema::Definitions(
+        "node", {{"node", Schema{Field::Int("value"),
+                                 Field::Array("children", Schema::ref("node")).default_empty(),
+                                 Field::Table("next", Schema::ref("node")).optional()}}});
+
+    const auto check = [&](const Schema& schema)
+    {
+        const Config config(raw, schema, "recursive");
+        const Config again(config.values(), schema, "recursive");
+        require(equal(Value{config.values()}, Value{again.values()}),
+                "recursive normalization is not idempotent");
+        require(config.contains("children"), "recursive array default was not inserted");
+        const auto meta = exported_schema_schema();
+        const auto exported = export_schema(schema);
+        const Config exported_config(exported, meta, "exported");
+        require(
+            exported_config.get<std::int64_t>("format_version") == exported_schema_format_version,
+            "recursive export has the wrong format version");
+        require(exported_config.contains("definitions") == !schema.definitions.empty(),
+                "recursive export lost definitions");
+    };
+    check(self_schema);
+    check(named_schema);
+
+    require(!accepts([] { Schema{Field::Table("next", Schema::self)}.validate(); }),
+            "mandatory self recursion was accepted");
+    require(!accepts(
+                []
+                {
+                    Schema::Definitions("a", {{"a", Schema{Field::Table("b", Schema::ref("b"))}},
+                                              {"b", Schema{Field::Table("a", Schema::ref("a"))}}})
+                        .validate();
+                }),
+            "mandatory named recursion was accepted");
+    require(!accepts([] { Schema{Field::Array("children", Schema::ref("missing"))}.validate(); }),
+            "missing recursive reference was accepted");
+}
+
 /** Builds known-valid integer tensors independently of Tensor's writer. */
 inline Value rectangular_value(Input& input, std::span<const std::size_t> shape)
 {
@@ -474,7 +541,7 @@ inline void generated_report(Input& input)
 inline void exercise(std::span<const std::uint8_t> bytes)
 {
     Input input{bytes};
-    switch (input.choose(3))
+    switch (input.choose(4))
     {
         case 0:
             switch (input.choose(4))
@@ -498,6 +565,9 @@ inline void exercise(std::span<const std::uint8_t> bytes)
             break;
         case 2:
             generated_report(input);
+            break;
+        case 3:
+            generated_recursion(input);
             break;
     }
 }

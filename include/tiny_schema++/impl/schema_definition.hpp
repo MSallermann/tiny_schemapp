@@ -22,10 +22,47 @@ struct Config;
  */
 struct Schema
 {
+    /**
+     * @brief Refers to the schema containing a Field::Table or Field::Array declaration.
+     * The marker owns no schema. Copies resolve it against themselves, and explicit
+     * nested schemas (including tagged payloads) establish their own scope.
+     */
+    inline static constexpr RefType self{};
+
+    /** @brief Refers to a named table definition without creating an ownership cycle. */
+    static RefType ref(std::string name)
+    {
+        if (name.empty())
+            throw Error("A schema reference needs a nonempty name");
+        return RefType{std::move(name)};
+    }
+
+    /**
+     * @brief Builds a reusable, self-contained collection of mutually recursive definitions.
+     * @param root Name of the definition used for the outer table.
+     * @param definitions Named schemas; forward references use Schema::ref(name).
+     * The collection owns its definitions. Copies/moves keep references valid.
+     * Nested collections establish independent namespaces; ordinary child schemas inherit one.
+     * Missing references and nonterminating recursion are checked by validate() and Config.
+     */
+    static Schema Definitions(const std::string& root,
+                              std::unordered_map<std::string, Schema> definitions);
+
+    /**
+     * @brief Selects another root from this collection, retaining its reference namespace.
+     * Returns a schema copy suitable for Config or bind<T>(schema). A selected
+     * definition with its own collection keeps that inner namespace instead.
+     * @throws Error If the name does not exist in this collection.
+     */
+    Schema definition(const std::string& name) const;
+
     /// Named fields in normalization order; names must be nonempty and unique.
     std::vector<Field> fields;
     /// Alternative schemas for this table; mutually exclusive with fields and extra-entry rules.
     std::optional<TaggedTableType> tagged;
+
+    /// Named definitions visible throughout this collection, including its ordinary children.
+    std::unordered_map<std::string, std::shared_ptr<Schema>> definitions;
 
     /// Retain undeclared entries when true; otherwise reject them.
     bool allow_extra_entries = false;
@@ -102,10 +139,12 @@ struct Schema
     /**
      * @brief Checks whether this schema's declarations can be used consistently.
      * @throws Error For invalid names, duplicate keys, incompatible constraints,
-     *               malformed entry rules, empty validators, or invalid default shapes/scalars.
+     *               malformed entry rules, empty validators, invalid default shapes/scalars,
+     *               unavoidable self recursion, or nonterminating default expansion.
      * Recurses into nested schema definitions. It does not normalize a table or run
-     * cross-field validators. Table defaults receive their child-schema validation
-     * when applied to a Config. Config construction calls this check automatically.
+     * cross-field validators. Table default expansion is checked for termination;
+     * their child values receive full validation when applied to a Config.
+     * Config construction calls this check before processing input values.
      */
     void validate() const;
 
@@ -139,6 +178,30 @@ struct Schema
 
 namespace detail
 {
+inline const Schema* definition_scope(const Schema& schema, const Schema* inherited)
+{
+    return schema.definitions.empty() ? inherited : &schema;
+}
+
+inline const Schema& resolve_reference(const RefType& reference, const Schema* owner,
+                                       const Schema* scope, std::string_view path)
+{
+    if (!reference.name)
+    {
+        if (owner)
+            return *owner;
+        throw Error("Schema::self needs a containing schema at '" + std::string{path} + "'");
+    }
+    if (scope)
+    {
+        const auto found = scope->definitions.find(*reference.name);
+        if (found != scope->definitions.end() && found->second)
+            return *found->second;
+    }
+    throw Error("Unknown schema reference '" + *reference.name + "' at '" + std::string{path} +
+                "'");
+}
+
 /** @internal @brief Represents arbitrary map keys using a schema with one extra-entry type. */
 inline std::shared_ptr<Schema> make_open_table_schema(const Type& value_type)
 {
@@ -161,6 +224,32 @@ inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field)
 }
 
 }  // namespace detail
+
+inline Schema Schema::definition(const std::string& name) const
+{
+    auto result = detail::resolve_reference(ref(name), this, this, "");
+    if (result.definitions.empty())
+        result.definitions = definitions;
+    return result;
+}
+
+inline Schema Schema::Definitions(const std::string& root,
+                                  std::unordered_map<std::string, Schema> definitions)
+{
+    const auto selected = definitions.find(root);
+    if (selected == definitions.end())
+        throw Error("Unknown root schema definition '" + root + "'");
+    Schema result = selected->second;
+    if (!result.definitions.empty())
+        throw Error("The root definition already owns a definitions collection");
+    for (auto& [name, definition] : definitions)
+    {
+        if (name.empty())
+            throw Error("Schema definition names cannot be empty");
+        result.definitions.emplace(name, std::make_shared<Schema>(std::move(definition)));
+    }
+    return result;
+}
 
 inline Schema& Schema::add_case(const std::string& tag, const Schema& payload)
 {
@@ -210,7 +299,7 @@ inline Field Field::Map(const std::string& name, const Field& entry_field)
         throw Error("A map entry field must be created with `no_name` as its name");
     if (entry_field.m_default_value.has_value() || entry_field.m_optional)
         throw Error("An unnamed field cannot have a default or be optional");
-    if (!detail::scalar_leaf_kind(entry_field.m_type))
+    if (!detail::scalar_leaf_type(entry_field.m_type))
         throw Error("A constrained map entry must contain scalar values or arrays");
 
     return Field{name, Type::table(detail::make_open_table_schema(entry_field))};
@@ -218,17 +307,49 @@ inline Field Field::Map(const std::string& name, const Field& entry_field)
 
 namespace detail
 {
+/** @internal @brief Visits each schema once per definitions namespace. */
+struct DefinitionGraph
+{
+    struct Node
+    {
+        const Schema* schema;
+        const Schema* scope;
+        std::string path;
+        bool finite = false;
+    };
+    std::vector<Node> nodes;
+    std::unordered_map<const Schema*, std::unordered_map<const Schema*, std::size_t>> indices;
+
+    bool add(const Schema& schema, const Schema* scope, std::string_view path)
+    {
+        if (!indices[&schema].emplace(scope, nodes.size()).second)
+            return false;
+        nodes.push_back(Node{&schema, scope, std::string{path}});
+        return true;
+    }
+
+    bool finite(const Schema& schema, const Schema* scope) const
+    {
+        scope = definition_scope(schema, scope);
+        return nodes[indices.at(&schema).at(scope)].finite;
+    }
+};
+
 /** @internal @brief Checks nested schema declarations before any values are normalized. */
-inline void validate_type_definition(const Type& type, std::string_view path);
+inline void validate_type_definition(const Type& type, std::string_view path,
+                                     DefinitionGraph& graph, const Schema& owner,
+                                     const Schema* scope);
 
 /** @internal @brief Checks field constraints, element declarations, and defaults for consistency.
  */
-inline void validate_field_definition(const Field& field, std::string_view path, bool allow_unnamed)
+inline void validate_field_definition(const Field& field, std::string_view path, bool allow_unnamed,
+                                      DefinitionGraph& graph, const Schema& owner,
+                                      const Schema* scope)
 {
     const std::string field_path =
         field.m_unnamed ? std::string{path} : child_parameter_path(path, field.m_name);
 
-    const auto leaf_kind = scalar_leaf_kind(field.m_type);
+    const auto* leaf_type = scalar_leaf_type(field.m_type);
     if (field.m_unnamed)
     {
         if (!allow_unnamed)
@@ -237,7 +358,7 @@ inline void validate_field_definition(const Field& field, std::string_view path,
             throw Error("An unnamed schema field cannot also have a name");
         if (field.m_default_value.has_value() || field.m_optional)
             throw Error("An unnamed field cannot have a default or be optional");
-        if (!leaf_kind)
+        if (!leaf_type)
             throw Error("Unnamed fields are only valid for scalar map entries or array elements");
     }
     else if (field.m_name.empty())
@@ -249,13 +370,13 @@ inline void validate_field_definition(const Field& field, std::string_view path,
     {
         if (!bound.has_value())
             return;
-        if (!leaf_kind.has_value() || !is_numeric_kind(*leaf_kind))
+        if (!leaf_type || !is_numeric_type(*leaf_type))
         {
             throw Error("Schema field '" + field_path + "' has a " + std::string{bound_name} +
                         " bound but is not numeric");
         }
 
-        if (!is_same_kind(*leaf_kind, raw_single_to_kind(*bound)))
+        if (!accepts_scalar_kind(*leaf_type, raw_single_to_kind(*bound)))
         {
             throw Error("Schema field '" + field_path + "' has a " + std::string{bound_name} +
                         " bound with the wrong scalar type");
@@ -290,18 +411,18 @@ inline void validate_field_definition(const Field& field, std::string_view path,
 
     if (field.m_allowed_values.has_value())
     {
-        if (!leaf_kind.has_value())
+        if (!leaf_type)
             throw Error("Schema field '" + field_path + "' has allowed values but is not scalar");
 
         for (const auto& allowed : field.m_allowed_values.value())
         {
-            if (!is_same_kind(*leaf_kind, raw_single_to_kind(allowed)))
+            if (!accepts_scalar_kind(*leaf_type, raw_single_to_kind(allowed)))
                 throw Error("Schema field '" + field_path +
                             "' has an allowed value with the wrong scalar type");
         }
     }
 
-    validate_type_definition(field.m_type, field_path);
+    validate_type_definition(field.m_type, field_path, graph, owner, scope);
 
     if (field.m_array_element_field)
     {
@@ -309,7 +430,7 @@ inline void validate_field_definition(const Field& field, std::string_view path,
             throw Error("Schema field '" + field_path +
                         "' has an array element field but is not an array");
         validate_field_definition(*field.m_array_element_field, field_path + " <array element>",
-                                  true);
+                                  true, graph, owner, scope);
     }
 
     if (field.m_default_value.has_value())
@@ -320,9 +441,113 @@ inline void validate_field_definition(const Field& field, std::string_view path,
     }
 }
 
-/** @internal @brief Checks table keys, validators, and alternative or map declarations. */
-inline void validate_schema_definition(const Schema& schema, std::string_view path)
+/** @internal @brief Selects a default's tagged payload if its discriminator is usable. */
+inline const Schema* default_alternative(const TableValue& table, const TaggedTableType& tagged)
 {
+    const auto discriminator = table.find(tagged.discriminator);
+    if (discriminator == table.end() || !discriminator->second.holds<Scalar>())
+        return nullptr;
+    const auto* tag = std::get_if<std::string>(&discriminator->second.get<Scalar>());
+    if (!tag)
+        return nullptr;
+    const auto alternative = tagged.alternatives.find(*tag);
+    return alternative == tagged.alternatives.end() ? nullptr : alternative->second.get();
+}
+
+/** @internal @brief Walks defaults without copying values, checking constraints, or callbacks. */
+inline void validate_default_termination(const Value& value, const Type& type, const Schema& owner,
+                                         std::string_view path, const DefaultExpansion* defaults,
+                                         const Schema* scope);
+
+inline void validate_table_default_termination(const TableValue& table, const Schema& schema,
+                                               std::string_view path,
+                                               const DefaultExpansion* defaults,
+                                               const Schema* scope)
+{
+    scope = definition_scope(schema, scope);
+    if (schema.tagged)
+    {
+        if (const auto* selected = default_alternative(table, *schema.tagged))
+            validate_table_default_termination(table, *selected, path, defaults, scope);
+        return;
+    }
+
+    for (const auto& field : schema.fields)
+    {
+        const auto entry = table.find(field.m_name);
+        const auto field_path = child_parameter_path(path, field.m_name);
+        if (entry != table.end())
+            validate_default_termination(entry->second, field.m_type, schema, field_path, defaults,
+                                         scope);
+        else if (field.m_default_value)
+        {
+            if (defaults && defaults->contains(field, scope))
+                throw Error(field_path + ": recursive default expansion cannot terminate.");
+            const DefaultExpansion expansion{&field, defaults, scope};
+            validate_default_termination(*field.m_default_value, field.m_type, schema, field_path,
+                                         &expansion, scope);
+        }
+    }
+
+    const Type* extra_type = schema.extra_entry_field  ? &schema.extra_entry_field->m_type
+                             : schema.extra_entry_type ? &*schema.extra_entry_type
+                                                       : nullptr;
+    if (schema.allow_extra_entries && extra_type)
+    {
+        const auto known = schema.known_names();
+        for (const auto& name : sorted_names(table))
+            if (!known.contains(name))
+                validate_default_termination(table.at(name), *extra_type, schema,
+                                             child_parameter_path(path, name), defaults, scope);
+    }
+}
+
+inline void validate_default_termination(const Value& value, const Type& type, const Schema& owner,
+                                         std::string_view path, const DefaultExpansion* defaults,
+                                         const Schema* scope)
+{
+    // Malformed values still receive the usual shape/type errors when validated.
+    // This pass only detects default expansion that would never finish.
+    if (type.holds<ArrayType>() && value.holds<ArrayValue>())
+    {
+        const auto& array = value.get<ArrayValue>();
+        for (std::size_t i = 0; i < array.size(); ++i)
+            validate_default_termination(array[i], *type.get<ArrayType>().element_type, owner,
+                                         std::string{path} + "[" + std::to_string(i) + "]",
+                                         defaults, scope);
+    }
+    else if (value.holds<TableValue>())
+    {
+        const auto& table = value.get<TableValue>();
+        if (type.holds<RefType>())
+            validate_table_default_termination(
+                table, resolve_reference(type.get<RefType>(), &owner, scope, path), path, defaults,
+                scope);
+        else if (type.holds<TableType>())
+            validate_table_default_termination(table, *type.get<TableType>().schema, path, defaults,
+                                               scope);
+        else if (type.holds<TaggedTableType>())
+            if (const auto* selected = default_alternative(table, type.get<TaggedTableType>()))
+                validate_table_default_termination(table, *selected, path, defaults, scope);
+    }
+}
+
+/** @internal @brief Checks table keys, validators, recursion, and alternative or map declarations.
+ */
+inline void validate_schema_definition(const Schema& schema, std::string_view path,
+                                       DefinitionGraph& graph, const Schema* scope)
+{
+    scope = definition_scope(schema, scope);
+    if (!graph.add(schema, scope, path))
+        return;
+    for (const auto& name : sorted_names(schema.definitions))
+    {
+        const auto& definition = schema.definitions.at(name);
+        if (name.empty() || !definition)
+            throw Error("Schema definitions need nonempty names and non-null schemas");
+        validate_schema_definition(*definition, child_parameter_path(path, "<" + name + ">"), graph,
+                                   scope);
+    }
     std::unordered_set<std::string> names;
     names.reserve(schema.fields.size());
 
@@ -339,7 +564,8 @@ inline void validate_schema_definition(const Schema& schema, std::string_view pa
             throw Error("Tagged schema at '" + std::string{path} +
                         "' must define fields and extra-entry rules in its alternatives");
         validate_type_definition(
-            Type::tagged(schema.tagged->discriminator, schema.tagged->alternatives), path);
+            Type::tagged(schema.tagged->discriminator, schema.tagged->alternatives), path, graph,
+            schema, scope);
         return;
     }
 
@@ -351,7 +577,7 @@ inline void validate_schema_definition(const Schema& schema, std::string_view pa
                         "'");
         }
 
-        validate_field_definition(field, path, false);
+        validate_field_definition(field, path, false, graph, schema, scope);
     }
 
     if (!schema.allow_extra_entries &&
@@ -364,16 +590,19 @@ inline void validate_schema_definition(const Schema& schema, std::string_view pa
     if (schema.extra_entry_field.has_value())
     {
         validate_field_definition(*schema.extra_entry_field,
-                                  child_parameter_path(path, "<map entry>"), true);
+                                  child_parameter_path(path, "<map entry>"), true, graph, schema,
+                                  scope);
     }
     else if (schema.extra_entry_type.has_value())
     {
         validate_type_definition(schema.extra_entry_type.value(),
-                                 child_parameter_path(path, "<map entry>"));
+                                 child_parameter_path(path, "<map entry>"), graph, schema, scope);
     }
 }
 
-inline void validate_type_definition(const Type& type, std::string_view path)
+inline void validate_type_definition(const Type& type, std::string_view path,
+                                     DefinitionGraph& graph, const Schema& owner,
+                                     const Schema* scope)
 {
     type.visit(
         [&](const auto& value)
@@ -382,28 +611,128 @@ inline void validate_type_definition(const Type& type, std::string_view path)
 
             if constexpr (std::is_same_v<T, ArrayType>)
             {
-                validate_type_definition(*value.element_type, path);
+                validate_type_definition(*value.element_type, path, graph, owner, scope);
             }
             else if constexpr (std::is_same_v<T, TableType>)
             {
-                validate_schema_definition(*value.schema, path);
+                validate_schema_definition(*value.schema, path, graph, scope);
+            }
+            else if constexpr (std::is_same_v<T, RefType>)
+            {
+                validate_schema_definition(resolve_reference(value, &owner, scope, path), path,
+                                           graph, scope);
             }
             else if constexpr (std::is_same_v<T, TaggedTableType>)
             {
                 for (const auto& tag : sorted_names(value.alternatives))
                 {
                     validate_schema_definition(*value.alternatives.at(tag),
-                                               child_parameter_path(path, tag));
+                                               child_parameter_path(path, tag), graph, scope);
                 }
             }
         });
+}
+
+/** @internal @brief Whether a required value can terminate using currently finite schemas. */
+inline bool finite_type(const Type& type, const Field* field, const Schema& owner,
+                        const Schema* scope, const DefinitionGraph& graph)
+{
+    if (type.holds<ArrayType>())
+    {
+        const auto& array = type.get<ArrayType>();
+        if (array.exact_elements.value_or(0) == 0 &&
+            (!field || field->m_min_elements.value_or(0) == 0))
+            return true;
+        return finite_type(*array.element_type,
+                           field ? field->m_array_element_field.get() : nullptr, owner, scope,
+                           graph);
+    }
+    if (type.holds<RefType>())
+        return graph.finite(resolve_reference(type.get<RefType>(), &owner, scope, ""), scope);
+    if (type.holds<TableType>())
+        return graph.finite(*type.get<TableType>().schema, scope);
+    if (type.holds<TaggedTableType>())
+    {
+        for (const auto& [tag, alternative] : type.get<TaggedTableType>().alternatives)
+            if (graph.finite(*alternative, scope))
+                return true;
+        return false;
+    }
+    return true;
+}
+
+inline void validate_termination(DefinitionGraph& graph)
+{
+    // Least fixed point: leaf schemas become finite first, then their dependents.
+    // A tagged choice needs one finite alternative; a table needs all required fields.
+    bool changed;
+    do
+    {
+        changed = false;
+        for (auto& node : graph.nodes)
+        {
+            if (node.finite)
+                continue;
+            const auto& schema = *node.schema;
+            bool finite = true;
+            if (schema.tagged)
+            {
+                finite = false;
+                for (const auto& [tag, alternative] : schema.tagged->alternatives)
+                    finite |= graph.finite(*alternative, node.scope);
+            }
+            else
+                for (const auto& field : schema.fields)
+                    if ((!field.m_optional || field.m_default_value) &&
+                        !finite_type(field.m_type, &field, schema, node.scope, graph))
+                    {
+                        finite = false;
+                        break;
+                    }
+            if (finite)
+                changed = node.finite = true;
+        }
+    } while (changed);
+
+    // Report the innermost offending declaration before a containing schema.
+    for (auto entry = graph.nodes.rbegin(); entry != graph.nodes.rend(); ++entry)
+    {
+        const auto& node = *entry;
+        if (!node.finite)
+        {
+            auto path = node.path;
+            for (const auto& field : node.schema->fields)
+                if ((!field.m_optional || field.m_default_value) &&
+                    !finite_type(field.m_type, &field, *node.schema, node.scope, graph))
+                {
+                    path = child_parameter_path(path, field.m_name);
+                    break;
+                }
+            throw Error("Schema field '" + path +
+                        "' requires infinite recursion through schema references; no finite value "
+                        "is possible.");
+        }
+    }
+
+    for (const auto& node : graph.nodes)
+        for (const auto& field : node.schema->fields)
+            if (field.m_default_value)
+            {
+                const DefaultExpansion expansion{&field, nullptr, node.scope};
+                validate_default_termination(
+                    *field.m_default_value, field.m_type, *node.schema,
+                    child_parameter_path(node.path, field.m_name) + " (default)", &expansion,
+                    node.scope);
+            }
 }
 
 }  // namespace detail
 
 inline void Schema::validate() const
 {
-    detail::validate_schema_definition(*this, "");
+    detail::DefinitionGraph graph;
+    detail::validate_schema_definition(*this, "", graph, nullptr);
+    detail::validate_termination(graph);
 }
 
 }  // namespace tiny_schema

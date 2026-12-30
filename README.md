@@ -147,7 +147,8 @@ fields retain their initial values. For other object layouts, bindings support:
 Fields use the same converters as `Config::get<T>()` and value builders. See
 [bindings and domain types](docs/reference.md#bindings-and-domain-types) for
 complete examples and [field shapes](docs/reference.md#arrays-tensors-maps-and-tables)
-for container conversion.
+for container conversion. An existing schema can be mapped without repeating its
+declarations: `bind<T>(schema).field("name", &T::member)`.
 
 The following examples use the same header and `using namespace tiny_schema;`.
 
@@ -419,6 +420,16 @@ underlying row-major `std::vector<double>`. Add another tensor extent and use
 Arrays and maps can also contain structured settings types. See the
 [domain-type examples](docs/reference.md#domain-types) and
 [tagged tables](docs/reference.md#tagged-tables) for configurations with variants.
+
+For recursive trees, use `Field::Array("children", Schema::self).default_empty()`;
+for optional recursive links, use `Field::Table("next", Schema::self).optional()`.
+The marker refers to the schema containing the field. See
+[recursive schemas](docs/reference.md#recursive-schemas) for scope and default rules,
+[reading recursive values](docs/reference.md#reading-recursive-values) for traversal,
+and [recursive record bindings](docs/reference.md#recursive-record-bindings) for
+loading and saving C++ trees with `bind<T>()`.
+For mutual recursion, use `Schema::ref("name")` inside a `Schema::Definitions`
+collection. Self and named references share the same validation and termination checks.
 
 ## Important behavior
 

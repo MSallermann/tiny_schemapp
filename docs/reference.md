@@ -8,6 +8,8 @@ Unless shown otherwise, C++ snippets use `<tiny_schema++/tiny_schema.hpp>` and
 - [Headers and value model](#headers-and-value-model)
 - [Scalar types](#scalar-types)
 - [Fields and shapes](#fields-and-shapes)
+- [Recursive schemas](#recursive-schemas)
+- [Reading recursive values](#reading-recursive-values)
 - [Field options](#field-options)
 - [Nested arrays and tensors](#nested-arrays-and-tensors)
 - [Constrained array and map entries](#constrained-array-and-map-entries)
@@ -17,6 +19,7 @@ Unless shown otherwise, C++ snippets use `<tiny_schema++/tiny_schema.hpp>` and
 - [Reading validated values](#reading-validated-values)
 - [Domain types](#domain-types)
 - [Bindings and domain types](#bindings-and-domain-types)
+- [Recursive record bindings](#recursive-record-bindings)
 - [Constructing values](#constructing-values)
 - [TOML I/O](#toml-io)
 - [Errors](#errors)
@@ -79,8 +82,8 @@ and map key order is not.
 | `Field::Bool("enabled")` | `bool` | `enabled = true` |
 | `Field::String("file")` | `std::string` | `file = "trajectory.xyz"` |
 
-Types are strict. An integer does not satisfy a float field, and a float does
-not satisfy an integer field. Numeric bounds and allowed values must use the
+These concrete types are strict. An integer does not satisfy a float field, and a float does
+not satisfy an integer field. Their bounds and allowed values must use the
 field's scalar type: `.min(0.0)` for a float, `.min(0)` for an integer.
 
 Integer values use the full signed 64-bit range. Ordinary integer literals work
@@ -104,6 +107,56 @@ The integer alternative of `Scalar` is `std::int64_t`. For direct variant access
 use `std::get<std::int64_t>(scalar)` or `std::holds_alternative<std::int64_t>(scalar)`.
 Use `get<T>()` for checked conversion to another integer type.
 
+### Accepting several value types
+
+Use these declarations when a field intentionally accepts more than one type:
+
+| Declaration | Accepted values |
+| --- | --- |
+| `Field::Number("limit")` | An integer or a finite floating-point number. |
+| `Field::Scalar("setting")` | Any scalar: integer, finite float, boolean, or string. |
+| `Field::Scalar("mode", {IntKind{}, StringKind{}})` | Only the listed scalar kinds. |
+| `Field::Any("payload")` | Any raw value tree: scalar, array, or table. |
+
+`Number` is a scalar choice accepting `IntKind{}` and `FloatKind{}`. It rejects
+booleans and preserves the input kind: `1` stays an integer and `1.0` stays a float.
+Its numeric bounds may use either kind, so `.min(0).max(1.5)` accepts both integer
+and floating values in that range. Comparisons preserve integer precision,
+including values larger than a double can represent exactly. Concrete `Int` and
+`Float` declarations keep their strict bound types.
+
+Scalar choices also preserve their input kind. An empty kind list is rejected.
+`allowed_values()` compares both kind and value: allowing integer `1` does not
+also allow float `1.0`. Numeric bounds require a choice containing only numeric
+kinds, so they cannot be applied to unrestricted `Field::Scalar`.
+
+These fields compose with arrays and maps through the existing API:
+
+```cpp
+const Schema flexible{
+    Field::Any("default_value").optional(),
+    Field::Number("min").optional(),
+    Field::Number("max").optional(),
+    Field::Scalar("allowed_values").array().optional(),
+    Field::Map("thresholds", Field::Number(no_name).min(0))};
+```
+
+Use `get<Scalar>()` to retrieve a scalar choice without selecting its kind, or
+`get<Value>()` for an arbitrary value. Inspect the variant or use a typed accessor
+when the actual kind is known; validation does not make `get<double>()` accept
+an integer.
+
+`Any` copies its value unchanged, including nested tables and arrays. It applies
+no child schemas or defaults, and does not check floating-point finiteness inside
+that raw tree. Presence, field defaults, and outer array-length constraints still
+work. Scalar bounds and allowed-value constraints do not apply to `Any`.
+
+For reusable type descriptions, use `Type::number()`, `Type::scalar(kinds)`, and
+`Type::any()`. `Number` and scalar choices share `ScalarType`; arbitrary values
+use `AnyType`. Custom `Type::visit` visitors must handle these descriptors.
+Export represents a choice as `{kind = "Scalar", kinds = ["Float", "Int", ...]}`
+and an arbitrary value as `{kind = "Any"}`.
+
 ## Fields and shapes
 
 `Schema` holds named `Field` definitions. Named fields must have nonempty, unique
@@ -114,7 +167,7 @@ names. A table normally rejects keys that are not declared in its schema.
 | `Field::Float("temperature")` | One scalar. |
 | `Field::Table("output", child_schema)` | A fixed group of named fields. |
 | `Field::String("labels").array()` | An ordered array of scalar values. |
-g| `Field::Table("entries", child_schema).array()` | An ordered array of tables. |
+| `Field::Table("entries", child_schema).array()` | An ordered array of tables. |
 | `Field::Map("presets", child_schema)` | Arbitrary names, each mapping to a table with the same schema. |
 | `Field::Float("matrix").array().array()` | Nested scalar arrays. |
 | `Field::Float("box").tensor({3, 3})` | Rectangular nested scalar arrays with exact extents. |
@@ -133,6 +186,161 @@ const Schema schema{
 `Type::single(kind)`, `Type::array(element_type)`, and `Type::table(schema)`
 build reusable type descriptions. Use the field-based overloads below when
 array elements or map values also need constraints.
+
+## Recursive schemas
+
+Use `Schema::self` when a child table follows the schema containing its field:
+
+```cpp
+const Schema node{
+    Field::Int("value"),
+    Field::Array("children", Schema::self).default_empty(),
+    Field::Table("next", Schema::self).optional()};
+
+const Config tree(make_table({
+    {"value", 1},
+    {"children", ArrayValue{make_table_value({{"value", 2}})}},
+    {"next", make_table_value({{"value", 3}})}}), node);
+```
+
+Each child receives the same field checks, defaults, and cross-field validators.
+Errors include the complete path, such as `children[0].value`. Empty child arrays
+and absent optional tables terminate branches. `Schema::validate()` rejects
+unavoidable self recursion before any input is processed. This includes required
+self tables and required arrays whose every dimension must be nonempty (through
+exact lengths or `.min_elements()`). An empty dimension can terminate a nested
+array. Defaults take precedence over `.optional()`, so a self table with a default
+still has no stopping point. These checks also apply to nested schemas and each
+tagged alternative. `Config` invokes them automatically before normalizing input.
+
+```cpp
+const Schema impossible{Field::Table("next", Schema::self)};
+impossible.validate();  // throws Error: requires infinite recursion through schema references
+```
+
+The marker is stored without an owning pointer. Copying or moving a schema keeps
+its self references relative to that schema. Array wrappers preserve the scope;
+an explicit nested schema establishes a new scope. Within a tagged alternative,
+`self` refers to that alternative's payload schema, including its inserted
+discriminator field, rather than selecting among the other alternatives.
+
+`Field::Table("children", Schema::self).array()` is equivalent to the array
+factory above. For low-level type composition, use `Type::table(Schema::self)`.
+An extra-entry type resolves `self` against its owning schema too; the implicit
+schema created by `Field::Map` therefore establishes a new scope.
+
+Defaults must also terminate. For example, a self table defaulting to `{}` would
+keep inserting another copy of that default. Definition validation checks default
+expansion without constructing a configuration or running callbacks. Repeated
+expansion of the same field's default along a branch throws `Error`, even if an
+explicit input could override the offending default. Finite defaults and reuse
+of a default in separate sibling branches are allowed. A runtime guard remains
+in place as well. This termination check does not evaluate arbitrary validator
+callbacks or replace the usual type and constraint checks on default contents.
+
+`export_schema(node)` represents each reference as a type with `kind = "Self"`,
+so recursive definitions remain finite when exported. `exported_schema_schema()`
+accepts this marker. Both self and named references use the `RefType` descriptor:
+an absent `name` means self. Custom `Type::visit` visitors must handle `RefType`
+in addition to the existing scalar, array, table, and tagged types.
+
+For mutually recursive schemas, declare a named collection and choose its root:
+
+```cpp
+const auto expression = Schema::Definitions("expression", {
+    {"expression", Schema::Tagged("kind", {
+        {"number", Schema{Field::Int("value")}},
+        {"negate", Schema{Field::Table("operand", Schema::ref("expression"))}}
+    })}
+});
+```
+
+`Schema::ref(name)` works with `Field::Table`, `Field::Array`, `Field::Map`, and
+`Type::table`. References can point forward or back to any member of the
+collection. Ordinary nested schemas inherit the collection; a nested
+`Schema::Definitions` establishes an independent namespace. The collection owns
+its schemas, while references store only names, so copies and moves are safe and
+recursion creates no ownership cycles. The root is copied from the selected
+definition; subsequent edits to the root's fields affect that outer table only.
+Use `collection.definition("name")` to select another root while retaining the
+collection needed to resolve its references. This returns a schema copy and
+throws for an unknown name. A selected definition owning its own collection
+keeps that inner namespace.
+
+Self and named references share resolution, default expansion, and definition
+validation. The termination check follows the whole graph: a table needs finite
+values for all required fields; a tagged schema needs a finite alternative.
+Optional fields and arrays that can be empty provide stopping points. Every
+declared definition must be usable, even if an input would never select it.
+Unknown names, mandatory cycles, and nonterminating defaults fail `validate()`
+and fail `Config` before input validation.
+
+`exported_schema_schema()` uses four named definitions: `schema`, `field`, `type`,
+and `tagged`. For example, an array type's `element_type` refers to `type`, a table
+type's `schema` refers to `schema`, and `array_element_field` uses `self`. All
+structural recursion is declared through these references. `Field::Any` describes
+defaults, `Field::Number` describes bounds, and an array of `Field::Scalar`
+describes allowed values. The export schema needs no custom validators.
+
+The export schema can describe its own exported definition:
+
+```cpp
+const auto meta = exported_schema_schema();
+meta.validate();
+const Config exported_expression(export_schema(expression), meta);
+const Config exported_meta(export_schema(meta), meta);
+```
+
+Named references export as `{kind = "Ref", name = "..."}`. Collections export
+their named schemas in a `definitions` table. Self retains `{kind = "Self"}`;
+neither reference unfolds its target during export.
+
+### Reading recursive values
+
+After constructing `Config`, use the ordinary accessors at every depth. With
+`tree` from the first example above:
+
+```cpp
+const auto children = tree.get<std::vector<Config>>("children");
+const int child_value = children.front().get<int>("value");  // 2
+const auto grandchildren = children.front().get<std::vector<Config>>("children");
+// grandchildren is empty: the child's default has already been inserted.
+
+if (tree.contains("next")) {
+    const Config next = tree.get<Config>("next");
+    const int next_value = next.get<int>("value");  // 3
+}
+```
+
+These child configurations own copies of their subtrees. Reading them does not
+rerun validation. Optional fields without defaults remain absent; check
+`contains()` before reading them. The same accessors work for named references:
+references describe validation, while the stored values are ordinary tables and
+arrays. A `Config` retains the normalized values, not the schema or its definitions.
+
+Use borrowed views to traverse a tree without copying each subtree:
+
+```cpp
+int sum_node(TableView node)
+{
+    int total = node["value"].as<int>();
+    for (auto child : node["children"].as_array())
+        total += sum_node(child.as_table());
+    if (node.contains("next"))
+        total += sum_node(node["next"].as_table());
+    return total;
+}
+
+int total = tree.get<int>("value");
+for (auto child : tree["children"].as_array())
+    total += sum_node(child.as_table());
+if (tree.contains("next"))
+    total += sum_node(tree["next"].as_table());
+// total == 6
+```
+
+Keep `tree` alive while using its views. To construct recursive C++ objects,
+use [recursive record bindings](#recursive-record-bindings).
 
 ## Field options
 
@@ -667,6 +875,9 @@ as the [simulation example](../examples/simulation_settings.hpp) does.
 `bind<T>()` defines a local record mapping with `schema()`, `from_config(config)`,
 and `to_config(value)`. The schema is built from explicit `Field` declarations.
 Bindings own their callbacks and converters; no global registration is used.
+With `bind<T>(existing_schema)`, use `.field("name", accessor...)` to map a
+declared field while preserving its type, constraints, defaults, and definitions.
+Every field form below accepts a name in place of a new `Field` declaration.
 
 The supported field forms are:
 
@@ -685,6 +896,136 @@ The parent must be default-constructible and all fields must support assignment.
 Missing optional fields retain their C++ defaults. Setters may be member functions
 taking a value, or callables taking `(T&, value)`; no setter return value is used.
 Callbacks must be copyable.
+
+### Recursive record bindings
+
+For self recursion, declare the recursive field and map its member normally:
+
+```cpp
+struct TreeNode
+{
+    int value = 0;
+    std::vector<TreeNode> children;
+};
+
+const auto mapping = bind<TreeNode>()
+    .field(Field::Int("value").min(0), &TreeNode::value)
+    .field(Field::Array("children", Schema::self).default_empty(), &TreeNode::children);
+
+const Value raw = make_table_value({
+    {"value", 1},
+    {"children", ArrayValue{make_table_value({{"value", 2}})}}});
+const TreeNode root = mapping.read(ValueView(raw));
+// root.children.front().value == 2; its children vector is empty.
+
+const Config saved = mapping.to_config(root);
+const TreeNode restored = mapping.from_config(saved);
+const auto children = saved.get<std::vector<TreeNode>>("children", mapping);
+```
+
+When a member has no default converter, the binding supplies its own record
+conversion. This composes through supported vectors, fixed arrays, and maps,
+including nested containers. Getter/setter fields support the same fallback.
+An available default converter or an explicit converter argument takes precedence.
+No global registration occurs, so standalone `get<TreeNode>()` still needs the
+binding as its converter. Copies and moves use the receiving binding, without
+retaining a pointer to the original object.
+
+`Schema::self` still controls validation, independently of C++ conversion. For
+example, `Field::Map("children", Schema::self)` makes self refer to the map's
+implicit schema. Use a named node reference when a map's values should follow
+the enclosing node's schema.
+
+Both reading and writing validate the recursive schema. Each recursive binding
+call validates its own subtree, so descendants may be revisited and validators
+may run more than once. `read(ValueView(raw))` avoids creating and validating a
+separate input `Config` first. For traversal without repeated validation, use
+the borrowed views above or a converter that consumes normalized values directly.
+
+An optional recursive table needs an application representation and a converter
+for it. `.optional()` permits an absent key and preserves the member's initial
+value when reading. It does not define null-pointer conversion or omit an empty
+member when writing: bindings invoke every getter. Use a custom conversion or
+writer to represent an optional link; there are no default `std::optional<T>` or
+general smart-pointer converters.
+
+#### Named definitions and mutual recursion
+
+Supply the existing schema to `bind<T>(schema)` and map its fields by name.
+The binding keeps that schema's definitions and uses the same reference resolver
+and termination checks as `Config`. It checks the complete schema immediately,
+so unresolved names and mandatory recursion fail before any values are read.
+Duplicate field mappings and unknown field names also fail immediately.
+Mapping order may differ from declaration order. Unmapped fields still validate;
+when saving, unmapped required fields need defaults because only mapped getters
+supply values. Passing a new `Field` adds a new declaration; it cannot overwrite
+an existing field.
+
+Different C++ record types need their respective converters. `defer_converter<T>`
+accepts a function returning a converter or binding, and calls it only when a
+value is read or written. This avoids reentering binding initialization and
+removes the need for a handwritten forwarding converter:
+
+```cpp
+struct Leaf;
+struct Branch
+{
+    std::string label;
+    std::vector<Leaf> leaves;
+};
+struct Leaf
+{
+    int weight = 0;
+    std::vector<Branch> branches;
+};
+
+const Schema& forest_schema()
+{
+    static const auto schema = Schema::Definitions("branch", {
+        {"branch", Schema{Field::String("label"),
+                          Field::Array("leaves", Schema::ref("leaf")).default_empty()}},
+        {"leaf", Schema{Field::Int("weight").min(0),
+                        Field::Array("branches", Schema::ref("branch")).default_empty()}}
+    });
+    return schema;
+}
+
+const RecordBinding<Branch>& branch_binding();
+const RecordBinding<Leaf>& leaf_binding();
+
+const RecordBinding<Branch>& branch_binding()
+{
+    static const auto binding = bind<Branch>(forest_schema())
+        .field("label", &Branch::label)
+        .field("leaves", &Branch::leaves, defer_converter<Leaf>(leaf_binding));
+    return binding;
+}
+
+const RecordBinding<Leaf>& leaf_binding()
+{
+    static const auto binding = bind<Leaf>(forest_schema().definition("leaf"))
+        .field("weight", &Leaf::weight)
+        .field("branches", &Leaf::branches, defer_converter<Branch>(branch_binding));
+    return binding;
+}
+```
+
+Each binding initializes without calling the other one. Use the same `read`,
+`from_config`, and `to_config` operations as for the self-recursive example:
+
+```cpp
+const Branch root{"root", {Leaf{2, {Branch{"child", {}}}}}};
+const Config saved = branch_binding().to_config(root);
+const Branch restored = branch_binding().from_config(saved);
+// restored.leaves.front().branches.front().label == "child"
+```
+
+The deferred factory is owned by value. Captured references must outlive the
+converter, and the factory must return a completed converter when called.
+It follows the ordinary converter contract, including container composition and
+validation by the selected binding; it adds no reference registry or schema types.
+`bind<T>(schema)` accepts field-based table roots. Tagged roots still use a tagged
+binding or a custom converter.
 
 ### Binding validators
 

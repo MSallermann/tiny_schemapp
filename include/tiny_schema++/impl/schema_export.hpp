@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Moritz Sallermann
+
+#pragma once
+#include "schema_definition.hpp"
+#include "value_core.hpp"
+#include "config.hpp"
+
+namespace tiny_schema
+{
+
+/** @brief Version of the table representation produced by export_schema(). */
+inline constexpr std::int64_t exported_schema_format_version = 1;
+
+inline Schema exported_schema_schema()
+{
+    static const Schema result = []
+    {
+        Schema field{Field::String("name"),
+                     Field::Table("type", Schema::ref("type")),
+                     Field::Bool("unnamed"),
+                     Field::Bool("optional"),
+                     Field::String("label").optional(),
+                     Field::String("description").optional(),
+                     Field::Any("default_value").optional(),
+                     Field::Number("min").optional(),
+                     Field::Number("max").optional(),
+                     Field::Bool("min_exclusive").optional(),
+                     Field::Bool("max_exclusive").optional(),
+                     Field::Int("min_elements").min(0).optional(),
+                     Field::Int("max_elements").min(0).optional(),
+                     Field::Scalar("allowed_values").array().optional(),
+                     Field::Table("array_element_field", Schema::self).optional()};
+
+        return Schema::Definitions(
+            "schema",
+            {{"schema", Schema{Field::Int("format_version")
+                                   .allowed_values({Scalar{exported_schema_format_version}}),
+                               Field::Array("fields", Schema::ref("field")),
+                               Field::Bool("allow_extra_entries"),
+                               Field::Table("tagged", Schema::ref("tagged")).optional(),
+                               Field::Table("extra_entry_type", Schema::ref("type")).optional(),
+                               Field::Table("extra_entry_field", Schema::ref("field")).optional(),
+                               Field::Map("definitions", Schema::ref("schema")).optional()}},
+             {"field", std::move(field)},
+             {"tagged", Schema{Field::String("discriminator"),
+                               Field::Map("alternatives", Schema::ref("schema"))}},
+             {"type",
+              Schema::Tagged(
+                  "kind",
+                  {{"Float", Schema{}},
+                   {"Int", Schema{}},
+                   {"Bool", Schema{}},
+                   {"String", Schema{}},
+                   {"Any", Schema{}},
+                   {"Scalar", Schema{Field::String("kinds").array().min_elements(1).allowed_values(
+                                  {"Float", "Int", "Bool", "String"})}},
+                   {"Self", Schema{}},
+                   {"Ref", Schema{Field::String("name")}},
+                   {"Array", Schema{Field::Table("element_type", Schema::ref("type")),
+                                    Field::Bool("rectangular"),
+                                    Field::Int("exact_elements").min(0).optional()}},
+                   {"Table", Schema{Field::Table("schema", Schema::ref("schema"))}},
+                   {"TaggedTable", Schema{Field::Table("tagged", Schema::ref("tagged"))}}})}});
+    }();
+    return result;
+}
+
+inline TableValue export_schema(const Schema& schema)
+{
+    const auto export_tagged = [](const TaggedTableType& tagged)
+    {
+        TableValue alternatives;
+        alternatives.reserve(tagged.alternatives.size());
+        for (const auto& [tag, alternative] : tagged.alternatives)
+            alternatives.emplace(tag, export_schema(*alternative));
+        TableValue result;
+        result.reserve(2);
+        result.emplace("discriminator", Scalar{tagged.discriminator});
+        result.emplace("alternatives", std::move(alternatives));
+        return result;
+    };
+
+    const auto export_type = [&](const auto& self, const Type& type) -> TableValue
+    {
+        return type.visit(
+            [&](const auto& descriptor) -> TableValue
+            {
+                using T = std::decay_t<decltype(descriptor)>;
+                TableValue result;
+                result.reserve(4);
+                if constexpr (std::is_same_v<T, SingleType>)
+                {
+                    result.emplace("kind", Scalar{std::visit([](const auto& kind)
+                                                             { return std::string{kind.name}; },
+                                                             descriptor.kind)});
+                }
+                else if constexpr (std::is_same_v<T, AnyType>)
+                {
+                    result.emplace("kind", Scalar{std::string{"Any"}});
+                }
+                else if constexpr (std::is_same_v<T, ScalarType>)
+                {
+                    result.emplace("kind", Scalar{std::string{"Scalar"}});
+                    ArrayValue kinds;
+                    for (const auto& kind : detail::scalar_kinds)
+                        if (descriptor.accepts(kind))
+                            kinds.emplace_back(Scalar{std::visit(
+                                [](const auto& tag) { return std::string{tag.name}; }, kind)});
+                    result.emplace("kinds", std::move(kinds));
+                }
+                else if constexpr (std::is_same_v<T, ArrayType>)
+                {
+                    result.emplace("kind", Scalar{std::string{"Array"}});
+                    result.emplace("element_type", self(self, *descriptor.element_type));
+                    result.emplace("rectangular", Scalar{descriptor.rectangular});
+                    if (descriptor.exact_elements)
+                    {
+                        if (*descriptor.exact_elements >
+                            static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))
+                            throw Error("Array extent is too large to export as an integer");
+                        result.emplace(
+                            "exact_elements",
+                            Scalar{static_cast<std::int64_t>(*descriptor.exact_elements)});
+                    }
+                }
+                else if constexpr (std::is_same_v<T, TableType>)
+                {
+                    result.emplace("kind", Scalar{std::string{"Table"}});
+                    result.emplace("schema", export_schema(*descriptor.schema));
+                }
+                else if constexpr (std::is_same_v<T, RefType>)
+                {
+                    result.emplace("kind", Scalar{std::string{descriptor.name ? "Ref" : "Self"}});
+                    if (descriptor.name)
+                        result.emplace("name", Scalar{*descriptor.name});
+                }
+                else
+                {
+                    result.emplace("kind", Scalar{std::string{"TaggedTable"}});
+                    result.emplace("tagged", export_tagged(descriptor));
+                }
+                return result;
+            });
+    };
+
+    const auto export_field = [&](const auto& self, const Field& field) -> TableValue
+    {
+        TableValue result;
+        result.reserve(15);
+        result.emplace("name", Scalar{field.m_name});
+        result.emplace("type", export_type(export_type, field.m_type));
+        result.emplace("unnamed", Scalar{field.m_unnamed});
+        result.emplace("optional", Scalar{field.m_optional});
+        if (field.m_label)
+            result.emplace("label", Scalar{*field.m_label});
+        if (field.m_description)
+            result.emplace("description", Scalar{*field.m_description});
+        if (field.m_default_value)
+            result.emplace("default_value", *field.m_default_value);
+        if (field.m_min)
+        {
+            result.emplace("min", *field.m_min);
+            result.emplace("min_exclusive", Scalar{field.m_min_exclusive});
+        }
+        if (field.m_max)
+        {
+            result.emplace("max", *field.m_max);
+            result.emplace("max_exclusive", Scalar{field.m_max_exclusive});
+        }
+        if (field.m_min_elements)
+            result.emplace("min_elements", Scalar{std::int64_t{*field.m_min_elements}});
+        if (field.m_max_elements)
+            result.emplace("max_elements", Scalar{std::int64_t{*field.m_max_elements}});
+        if (field.m_allowed_values)
+        {
+            ArrayValue allowed;
+            allowed.reserve(field.m_allowed_values->size());
+            for (const auto& value : *field.m_allowed_values) allowed.emplace_back(value);
+            result.emplace("allowed_values", std::move(allowed));
+        }
+        if (field.m_array_element_field)
+            result.emplace("array_element_field", self(self, *field.m_array_element_field));
+        return result;
+    };
+
+    ArrayValue fields;
+    fields.reserve(schema.fields.size());
+    for (const auto& field : schema.fields) fields.emplace_back(export_field(export_field, field));
+
+    // Runtime validator callbacks have no portable Value representation.
+    TableValue result;
+    result.reserve(6);
+    result.emplace("format_version", Scalar{exported_schema_format_version});
+    result.emplace("fields", std::move(fields));
+    result.emplace("allow_extra_entries", Scalar{schema.allow_extra_entries});
+    if (schema.tagged)
+        result.emplace("tagged", export_tagged(*schema.tagged));
+    if (schema.extra_entry_type)
+        result.emplace("extra_entry_type", export_type(export_type, *schema.extra_entry_type));
+    if (schema.extra_entry_field)
+        result.emplace("extra_entry_field", export_field(export_field, *schema.extra_entry_field));
+    if (!schema.definitions.empty())
+    {
+        TableValue definitions;
+        definitions.reserve(schema.definitions.size());
+        for (const auto& [name, definition] : schema.definitions)
+            definitions.emplace(name, export_schema(*definition));
+        result.emplace("definitions", std::move(definitions));
+    }
+    return result;
+}
+
+}  // namespace tiny_schema

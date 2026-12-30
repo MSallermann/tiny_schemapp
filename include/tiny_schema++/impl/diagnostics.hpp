@@ -205,11 +205,25 @@ inline std::string value_description(const Value& value)
 /** @internal @brief Describes the expected value at one level in ordinary language. */
 inline std::string parameter_type_name(const Type& type)
 {
+    if (type.holds<AnyType>())
+        return "a value";
     if (type.holds<SingleType>())
     {
         const auto& kind = type.get<SingleType>().kind;
         return (std::holds_alternative<IntKind>(kind) ? "an " : "a ") +
                std::string{single_kind_to_str(kind)};
+    }
+    if (type.holds<ScalarType>())
+    {
+        if (is_numeric_type(type))
+            return "a number";
+        std::vector<std::string> kinds;
+        for (const auto& kind : scalar_kinds)
+            if (type.get<ScalarType>().accepts(kind))
+                kinds.emplace_back(single_kind_to_str(kind));
+        return kinds.size() == scalar_kinds.size()
+                   ? "a scalar"
+                   : "a scalar of kind [" + as_comma_separated_list(std::move(kinds)) + "]";
     }
     if (!type.holds<ArrayType>())
         return "a table";
@@ -219,6 +233,10 @@ inline std::string parameter_type_name(const Type& type)
         result += std::to_string(*array.exact_elements) + " ";
     if (array.element_type->holds<SingleType>())
         result += single_kind_to_str(array.element_type->get<SingleType>().kind);
+    else if (array.element_type->holds<ScalarType>())
+        result += is_numeric_type(*array.element_type) ? "number" : "scalar";
+    else if (array.element_type->holds<AnyType>())
+        result += "value";
     else
         result += array.element_type->holds<ArrayType>() ? "array" : "table";
     if (array.exact_elements != 1)
@@ -316,8 +334,8 @@ struct ArrayShape
 };
 
 /** @internal @brief Returns keys in stable order for schema checks and diagnostics. */
-inline std::vector<std::string> sorted_names(
-    const std::unordered_map<std::string, std::shared_ptr<Schema>>& values)
+template <typename T>
+inline std::vector<std::string> sorted_names(const std::unordered_map<std::string, T>& values)
 {
     std::vector<std::string> names;
     names.reserve(values.size());

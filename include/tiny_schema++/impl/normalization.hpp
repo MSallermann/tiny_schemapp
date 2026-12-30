@@ -16,7 +16,9 @@ inline TableValue run_schema_validators(TableValue values, const Schema& schema,
 
 /** @internal @brief Normalizes each table entry once, then runs this table's validators. */
 inline TableValue normalize_table_against_schema(const TableValue& raw_values, const Schema& schema,
-                                                 std::string_view path, ValidationErrors& errors);
+                                                 std::string_view path, ValidationErrors& errors,
+                                                 const DefaultExpansion* defaults = nullptr,
+                                                 const Schema* definitions = nullptr);
 
 /** @internal @brief Checks a discriminator and returns the selected schema without copying it. */
 inline const Schema& select_tagged_schema(const TableValue& table, const TaggedTableType& tagged,
@@ -39,8 +41,16 @@ inline const Schema& select_tagged_schema(const TableValue& table, const TaggedT
 template <bool Normalize>
 inline std::conditional_t<Normalize, Value, void> normalize_value(
     const Value& value, const Type& type, std::string_view path, ValidationErrors& errors,
-    const Field* field, const FieldConstraints* inherited, ArrayShape* shape, std::size_t depth)
+    const Field* field, const FieldConstraints* inherited, ArrayShape* shape, std::size_t depth,
+    NormalizationContext context)
 {
+    if (type.holds<AnyType>())
+    {
+        if constexpr (Normalize)
+            return value;
+        else
+            return;
+    }
     if (!shape && type.holds<ArrayType>())
     {
         // One observation set per array field, shared through its recursive walk.
@@ -51,9 +61,9 @@ inline std::conditional_t<Normalize, Value, void> normalize_value(
         {
             if constexpr (Normalize)
             {
-                auto result =
-                    normalize_value(value, type, path, errors, field, inherited, &observed, 0);
-                if (errors.messages.size() != first_error && scalar_leaf_kind(type))
+                auto result = normalize_value(value, type, path, errors, field, inherited,
+                                              &observed, 0, context);
+                if (errors.messages.size() != first_error && scalar_leaf_type(type))
                 {
                     const auto context = expected_shape(type);
                     for (auto i = first_error; i < errors.messages.size(); ++i)
@@ -63,23 +73,26 @@ inline std::conditional_t<Normalize, Value, void> normalize_value(
             }
             else
                 return normalize_value<false>(value, type, path, errors, field, inherited,
-                                              &observed, 0);
+                                              &observed, 0, context);
         }
         catch (const ValueError& error)
         {
-            if (scalar_leaf_kind(type))
+            if (scalar_leaf_type(type))
                 throw ValueError(format_error(error) + expected_shape(type));
             throw;
         }
     }
-    if (type.holds<SingleType>())
+    if (type.holds<SingleType>() || type.holds<ScalarType>())
     {
         if (!errors.check(
                 [&]
                 {
                     if (!value.holds<Scalar>())
                         throw ValueError(type_mismatch(path, parameter_type_name(type), value));
-                    validate_scalar(type.get<SingleType>().kind, value.get<Scalar>(), path);
+                    const auto& scalar = value.get<Scalar>();
+                    if (!accepts_scalar_kind(type, raw_single_to_kind(scalar)))
+                        throw ValueError(type_mismatch(path, parameter_type_name(type), value));
+                    validate_scalar(raw_single_to_kind(scalar), scalar, path);
                 }))
         {
             if constexpr (Normalize)
@@ -132,11 +145,11 @@ inline std::conditional_t<Normalize, Value, void> normalize_value(
             if constexpr (Normalize)
                 result.push_back(normalize_value(
                     array[index], *declaration.element_type, element_path, errors, element_field,
-                    field ? &constraints : inherited, shape, depth + 1));
+                    field ? &constraints : inherited, shape, depth + 1, context));
             else
                 normalize_value<false>(array[index], *declaration.element_type, element_path,
                                        errors, element_field, field ? &constraints : inherited,
-                                       shape, depth + 1);
+                                       shape, depth + 1, context);
         }
         if constexpr (Normalize)
             return Value{std::move(result)};
@@ -152,13 +165,22 @@ inline std::conditional_t<Normalize, Value, void> normalize_value(
             return;
     }
     const auto& table = value.get<TableValue>();
+    // Definition checks inspect only the shape of table defaults. A self marker
+    // is a leaf in the declaration, so checking it never unfolds the schema.
+    if constexpr (!Normalize)
+        if (type.holds<RefType>())
+            return;
     const Schema* schema = nullptr;
     if (!errors.check(
             [&]
             {
-                schema = type.holds<TaggedTableType>()
-                             ? &select_tagged_schema(table, type.get<TaggedTableType>(), path)
-                             : type.get<TableType>().schema.get();
+                if (type.holds<RefType>())
+                    schema = &resolve_reference(type.get<RefType>(), context.self_schema,
+                                                context.definitions, path);
+                else
+                    schema = type.holds<TaggedTableType>()
+                                 ? &select_tagged_schema(table, type.get<TaggedTableType>(), path)
+                                 : type.get<TableType>().schema.get();
             }))
     {
         if constexpr (Normalize)
@@ -168,12 +190,16 @@ inline std::conditional_t<Normalize, Value, void> normalize_value(
     }
     // Table children start their own field constraints; array bounds never cross into tables.
     if constexpr (Normalize)
-        return Value{normalize_table_against_schema(table, *schema, path, errors)};
+        return Value{normalize_table_against_schema(table, *schema, path, errors, context.defaults,
+                                                    context.definitions)};
 }
 
 inline TableValue normalize_table_against_schema(const TableValue& raw_values, const Schema& schema,
-                                                 std::string_view path, ValidationErrors& errors)
+                                                 std::string_view path, ValidationErrors& errors,
+                                                 const DefaultExpansion* defaults,
+                                                 const Schema* definitions)
 {
+    definitions = definition_scope(schema, definitions);
     // This table may still be valid when an earlier sibling failed. Only its own
     // subtree's errors prevent callbacks from observing a partial configuration.
     const auto first_error = errors.messages.size();
@@ -183,7 +209,8 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
         if (!errors.check([&]
                           { selected = &select_tagged_schema(raw_values, *schema.tagged, path); }))
             return {};
-        auto values = normalize_table_against_schema(raw_values, *selected, path, errors);
+        auto values = normalize_table_against_schema(raw_values, *selected, path, errors, defaults,
+                                                     definitions);
         if (errors.messages.size() != first_error)
             return values;
         return run_schema_validators(std::move(values), schema, path, errors);
@@ -198,10 +225,20 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
         const auto it = raw_values.find(desc.m_name);
 
         const Value* value;
+        const DefaultExpansion expansion{&desc, defaults, definitions};
+        NormalizationContext context{&schema, defaults, definitions};
         if (it != raw_values.end())
             value = &it->second;
         else if (desc.m_default_value.has_value())
+        {
+            if (defaults && defaults->contains(desc, definitions))
+            {
+                errors.add(field_path + ": recursive default expansion cannot terminate.");
+                continue;
+            }
             value = &*desc.m_default_value;
+            context.defaults = &expansion;
+        }
         else if (desc.m_optional)
             continue;
         else
@@ -211,8 +248,8 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
             continue;
         }
 
-        values_out.emplace(desc.m_name,
-                           normalize_value(*value, desc.m_type, field_path, errors, &desc));
+        values_out.emplace(desc.m_name, normalize_value(*value, desc.m_type, field_path, errors,
+                                                        &desc, nullptr, nullptr, 0, context));
     }
 
     // Declared entries are already normalized. Sort only the remaining entries,
@@ -243,12 +280,15 @@ inline TableValue normalize_table_against_schema(const TableValue& raw_values, c
             const auto entry_path = child_parameter_path(path, name);
             values_out.emplace(
                 name, normalize_value(value, schema.extra_entry_field->m_type, entry_path, errors,
-                                      &*schema.extra_entry_field));
+                                      &*schema.extra_entry_field, nullptr, nullptr, 0,
+                                      {&schema, defaults, definitions}));
         }
         else if (schema.extra_entry_type.has_value())
         {
-            values_out.emplace(name, normalize_value(value, schema.extra_entry_type.value(),
-                                                     child_parameter_path(path, name), errors));
+            values_out.emplace(
+                name, normalize_value(value, schema.extra_entry_type.value(),
+                                      child_parameter_path(path, name), errors, nullptr, nullptr,
+                                      nullptr, 0, {&schema, defaults, definitions}));
         }
         else
         {

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <bit>
 #include <concepts>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -156,6 +157,9 @@ using SingleParameterKind = std::variant<FloatKind, IntKind, BoolKind, StringKin
 
 namespace detail
 {
+inline constexpr std::array<SingleParameterKind, 4> scalar_kinds{FloatKind{}, IntKind{}, BoolKind{},
+                                                                 StringKind{}};
+
 /** @internal @brief Maps scalar storage types to their schema kind tags. */
 template <typename T>
 struct KindOf;
@@ -197,6 +201,22 @@ struct Type;
 struct SingleType
 {
     SingleParameterKind kind;
+};
+
+/// @brief A choice of scalar kinds, represented as a bit set without allocation.
+struct ScalarType
+{
+    std::uint8_t kinds;
+
+    bool accepts(const SingleParameterKind& kind) const
+    {
+        return (kinds & (1u << kind.index())) != 0;
+    }
+};
+
+/// @brief Accepts any raw value tree without inspecting or transforming its contents.
+struct AnyType
+{
 };
 
 /// @brief Recursive array descriptor: element type, optional exact length, and row-width rule.
@@ -249,16 +269,22 @@ struct TableType
     std::shared_ptr<Schema> schema;
 };
 
+/// @brief Symbolic table reference; no name denotes the containing schema (Schema::self).
+struct RefType
+{
+    std::optional<std::string> name;
+};
+
 /**
- * @brief Recursive schema type: scalar, array, table, or tagged table.
- * Build with single(), array(), table(), or tagged(); there is no default type.
+ * @brief Schema type: scalar, scalar choice, any value, container, or schema reference.
+ * Build with single(), scalar(), number(), any(), array(), table(), or tagged().
  * Copies share nested element/schema pointers. Use Field for names and constraints.
  */
 struct Type
 {
     /**
      * @brief Tests which descriptor is active without converting it.
-     * @tparam T SingleType, ArrayType, TableType, or TaggedTableType.
+     * @tparam T SingleType, ScalarType, AnyType, ArrayType, TableType, TaggedTableType, or RefType.
      * @return True when T is the active descriptor; useful before get<T>().
      */
     template <typename T>
@@ -269,7 +295,7 @@ struct Type
 
     /**
      * @brief Borrows the active descriptor for schema introspection.
-     * @tparam T Descriptor type: SingleType, ArrayType, TableType, or TaggedTableType.
+     * @tparam T SingleType, ScalarType, AnyType, ArrayType, TableType, TaggedTableType, or RefType.
      * @return A reference tied to this Type's lifetime and current storage.
      * @throws std::bad_variant_access If this Type does not hold T.
      */
@@ -281,7 +307,7 @@ struct Type
 
     /**
      * @brief Dispatches a visitor to the active schema descriptor.
-     * @tparam Visitor Callable handling const references to all four descriptor types.
+     * @tparam Visitor Callable handling const references to all descriptor types.
      * @param visitor Invoked once; all alternatives must produce the same return type.
      * @return The visitor's result, preserving its value/reference category.
      * Visitor exceptions propagate. A returned reference may borrow this Type's storage.
@@ -300,6 +326,33 @@ struct Type
     static Type single(SingleParameterKind kind)
     {
         return Type{SingleType{kind}};
+    }
+
+    /** @brief Accepts any scalar, array, or table as an unchanged value tree. */
+    static Type any()
+    {
+        return Type{AnyType{}};
+    }
+
+    /**
+     * @brief Accepts any of the supplied scalar kinds, preserving the actual storage kind.
+     * @param kinds Nonempty set of permitted kinds; defaults to all four scalar kinds.
+     */
+    static Type scalar(std::initializer_list<SingleParameterKind> kinds = {
+                           FloatKind{}, IntKind{}, BoolKind{}, StringKind{}})
+    {
+        ScalarType result{0};
+        for (const auto& kind : kinds)
+            result.kinds |= static_cast<std::uint8_t>(1u << kind.index());
+        if (result.kinds == 0)
+            throw Error("A scalar type needs at least one kind");
+        return Type{result};
+    }
+
+    /** @brief Accepts integers or floating-point numbers; booleans are not numbers. */
+    static Type number()
+    {
+        return scalar({FloatKind{}, IntKind{}});
     }
 
     /**
@@ -325,6 +378,19 @@ struct Type
     static Type table(const Schema& schema)
     {
         return Type{TableType{std::make_shared<Schema>(schema)}};
+    }
+
+    /**
+     * @brief References a table schema without owning its target.
+     * @param reference Schema::self or Schema::ref(name). Arrays preserve self scope;
+     *                  an explicit table establishes a new self scope.
+     * The constrained overload keeps table({}) from selecting this marker.
+     */
+    template <typename Reference>
+        requires std::same_as<Reference, RefType>
+    static Type table(Reference reference)
+    {
+        return Type{std::move(reference)};
     }
 
     /**
@@ -362,12 +428,16 @@ struct Type
     }
 
    private:
-    std::variant<SingleType, ArrayType, TableType, TaggedTableType> value_;
+    std::variant<SingleType, ScalarType, AnyType, ArrayType, TableType, TaggedTableType, RefType>
+        value_;
 
     explicit Type(SingleType value) : value_(std::move(value)) {}
+    explicit Type(ScalarType value) : value_(value) {}
+    explicit Type(AnyType value) : value_(value) {}
     explicit Type(ArrayType value) : value_(std::move(value)) {}
     explicit Type(TableType value) : value_(std::move(value)) {}
     explicit Type(TaggedTableType value) : value_(std::move(value)) {}
+    explicit Type(RefType value) : value_(std::move(value)) {}
 };
 
 // We forward declare Value
@@ -595,21 +665,35 @@ constexpr bool is_same_kind(const SingleParameterKind& a, const SingleParameterK
 inline std::shared_ptr<Schema> make_open_table_schema(const Type& value_type);
 inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field);
 
-/** @internal @brief Returns the scalar kind reached through array elements, or no kind for tables.
- */
-inline std::optional<SingleParameterKind> scalar_leaf_kind(const Type& type)
+/** @internal @brief Returns the scalar declaration reached through arrays, or nullptr. */
+inline const Type* scalar_leaf_type(const Type& type)
 {
-    if (type.holds<SingleType>())
-        return type.get<SingleType>().kind;
+    if (type.holds<SingleType>() || type.holds<ScalarType>())
+        return &type;
     if (type.holds<ArrayType>())
-        return scalar_leaf_kind(*type.get<ArrayType>().element_type);
-    return std::nullopt;
+        return scalar_leaf_type(*type.get<ArrayType>().element_type);
+    return nullptr;
 }
 
 /** @internal @brief Identifies scalar kinds that support numeric bounds. */
 constexpr bool is_numeric_kind(const SingleParameterKind& kind)
 {
     return std::holds_alternative<FloatKind>(kind) || std::holds_alternative<IntKind>(kind);
+}
+
+/** @internal @brief Applies the same kind matching to concrete and choice scalar types. */
+inline bool accepts_scalar_kind(const Type& type, const SingleParameterKind& kind)
+{
+    return type.holds<SingleType>() ? is_same_kind(type.get<SingleType>().kind, kind)
+                                    : type.get<ScalarType>().accepts(kind);
+}
+
+inline bool is_numeric_type(const Type& type)
+{
+    if (type.holds<SingleType>())
+        return is_numeric_kind(type.get<SingleType>().kind);
+    const auto& kinds = type.get<ScalarType>();
+    return !kinds.accepts(BoolKind{}) && !kinds.accepts(StringKind{});
 }
 
 }  // namespace detail
