@@ -379,6 +379,19 @@ Named references export as `{kind = "Ref", name = "..."}`. Collections export
 their named schemas in a `definitions` table. Self retains `{kind = "Self"}`;
 neither reference unfolds its target during export.
 
+### Rendering an export as HTML
+
+The repository includes a dependency-free Python renderer for inspecting an
+export in a browser. Write the exported value with the TOML helper and render
+the resulting file:
+
+```bash
+python scripts/render_schema.py schema.toml --output schema.html
+```
+
+The renderer also accepts JSON. `Self` and named `Ref` types remain symbolic;
+named references link to their definition rather than expanding recursively.
+
 ## Field options
 
 Chain these methods onto a field. Without a default or `.optional()`, a field
@@ -1618,7 +1631,15 @@ from the modular headers.
 ## Build and tests
 
 The CMake interface target `tiny_schema::tiny_schema` supplies the include path,
-C++20 requirement, and toml++ dependency. It reuses an existing
+C++20 requirement, and toml++ dependency. CMake also writes
+`compile_commands.json` to the build directory by default. It contains the
+resolved include paths and compile-time definitions used by each target, so
+clangd can use the same commands as the build. Point clangd at that directory
+with `--compile-commands-dir=build`, or link `build/compile_commands.json` into
+the repository root if your editor expects it there. Set
+`-DTINY_SCHEMA_EXPORT_COMPILE_COMMANDS=OFF` to disable this export.
+
+The target reuses an existing
 `tomlplusplus::tomlplusplus` target or an installed toml++ package, otherwise
 fetches toml++ v3.4.0. There are no library source files to compile. Leave toml++
 in its default header-only mode.

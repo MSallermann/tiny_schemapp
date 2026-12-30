@@ -1,6 +1,13 @@
 cmake_minimum_required(VERSION 3.24)
 project(tiny_schema VERSION 0.1.0 LANGUAGES CXX)
 
+# Keep the compiler command database available to clangd and other tooling.
+option(TINY_SCHEMA_EXPORT_COMPILE_COMMANDS
+    "Generate compile_commands.json for clangd and other tooling" ON)
+if(TINY_SCHEMA_EXPORT_COMPILE_COMMANDS)
+    set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+endif()
+
 # A parent project may provide toml++ through FetchContent or add_subdirectory.
 if(NOT TARGET tomlplusplus::tomlplusplus)
     find_package(tomlplusplus 3.4 CONFIG QUIET)
