@@ -290,7 +290,7 @@ TEST_CASE("Binding construction failures retain the containing record location")
         "  caused by: items[0].count: 256 is outside the range of the requested integer type.";
     CHECK(report([&] { ValueView(raw, "items").as<std::vector<Item>>(item); }) == expected);
 
-    const auto tagged_item = tagged<Base>("kind").add_case("item", item);
+    const auto tagged_item = tagged<std::unique_ptr<Base>>("kind").add_case("item", item);
     const auto tagged_raw = to_value(std::vector{make_table({{"kind", "item"}, {"count", 256}})});
     CHECK(
         report(

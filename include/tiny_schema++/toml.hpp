@@ -29,7 +29,6 @@ inline TableValue to_raw_parameters(const ::toml::table& tbl);
 
 namespace detail
 {
-
 /** @internal @brief Reads a supported TOML scalar or reports its key on failure. */
 inline Scalar node_to_raw_single(const ::toml::node& node, const std::string& key)
 {
@@ -204,19 +203,19 @@ T load(std::string_view filename, const RecordBinding<T>& binding)
 }
 
 /**
- * @brief Loads and dispatches a polymorphic root table through a tagged binding.
- * @tparam Base Polymorphic base with a virtual destructor, inferred from binding.
+ * @brief Loads a root table through a tagged binding and its storage adapter.
+ * @tparam ValueType Complete application result type, inferred from binding.
+ * @tparam Storage Adapter used by the binding to wrap concrete payloads.
  * @param filename Input TOML path; the root must contain the binding's discriminator.
  * @param binding Tagged binding with at least one payload case, borrowed for the call.
- * @return A unique_ptr<Base> owning the selected concrete object.
+ * @return The selected payload in the binding's ValueType storage.
  * @throws Error On file/conversion failure, including missing or unknown tags;
  *               filename and the nested cause are preserved.
  * The selected payload's validators run before the tagged validators. Payload
  * construction receives the normalized fields with the discriminator removed.
  */
-template <typename Base>
-    requires std::has_virtual_destructor_v<Base>
-std::unique_ptr<Base> load(std::string_view filename, const TaggedBinding<Base>& binding)
+template <typename ValueType, typename Storage>
+ValueType load(std::string_view filename, const TaggedBinding<ValueType, Storage>& binding)
 {
     return detail::load_binding(filename, binding);
 }

@@ -751,7 +751,7 @@ TEST_CASE("TOML tagged binding loads validate the selected case once")
     auto payload = bind<Item>()
                        .field(Field::Int("value").default_value(3), &Item::value)
                        .add_validator([&](const Config&) { ++payload_checks; });
-    auto binding = tagged<Base>("kind")
+    auto binding = tagged<std::unique_ptr<Base>>("kind")
                        .add_case("item", payload)
                        .add_validator([&](const Config&) { ++tagged_checks; });
     TemporaryDirectory directory;
@@ -766,4 +766,31 @@ TEST_CASE("TOML tagged binding loads validate the selected case once")
     CHECK_THROWS_AS(schema_toml::load(filename, binding), Error);
     CHECK(payload_checks == 1);
     CHECK(tagged_checks == 1);
+}
+
+TEST_CASE("TOML tagged roots return their selected storage type")
+{
+    struct Item
+    {
+        int value = 0;
+    };
+    struct LocalStorage : tagged_storage<std::any>
+    {
+        explicit LocalStorage(int) {}
+    };
+    const auto item = bind<Item>().field(Field::Int("value").default_value(5), &Item::value);
+    const auto erased = tagged<std::any>("type", LocalStorage{1}).add_case("item", item);
+    const auto variant = tagged<std::variant<Item>>("type").add_case("item", item);
+    TemporaryDirectory directory;
+    const auto filename = (directory.path / "erased.toml").string();
+    schema_toml::write_file(make_table({{"type", "item"}}), filename);
+    const auto loaded = schema_toml::load(filename, erased);
+    static_assert(std::same_as<std::remove_cv_t<decltype(loaded)>, std::any>);
+    CHECK(std::any_cast<const Item&>(loaded).value == 5);
+    schema_toml::write_file(loaded, filename, erased);
+    const auto restored = schema_toml::load(filename, variant);
+    static_assert(std::same_as<std::remove_cv_t<decltype(restored)>, std::variant<Item>>);
+    CHECK(std::get<Item>(restored).value == 5);
+    schema_toml::write_file(restored, filename, variant);
+    CHECK(std::any_cast<const Item&>(schema_toml::load(filename, erased)).value == 5);
 }

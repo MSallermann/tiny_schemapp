@@ -317,7 +317,7 @@ TEST_CASE("tagged initialization sees payloads without discriminators at every n
                     return Node{config.get<int>("n") * 10};
                 })
             .add_validator([&](const Config&) { ++validations; });
-    const auto binding = tagged<Base>("kind").add_case("node", node);
+    const auto binding = tagged<std::unique_ptr<Base>>("kind").add_case("node", node);
     const Value input =
         make_table_value({{"kind", "node"},
                           {"n", 1},
@@ -332,7 +332,7 @@ TEST_CASE("tagged initialization sees payloads without discriminators at every n
     CHECK(initializations == 2);
     CHECK(validations == 2);
     validations = 0;
-    CHECK(binding.to_config(*value).get<std::string>("kind") == "node");
+    CHECK(binding.to_config(value).get<std::string>("kind") == "node");
     CHECK(validations == 2);
     CHECK(initializations == 2);
 }

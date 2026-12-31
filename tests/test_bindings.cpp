@@ -78,7 +78,7 @@ auto three_atom_binding()
 
 auto frame_binding()
 {
-    return tagged<MoleculeFrame>("kind")
+    return tagged<std::unique_ptr<MoleculeFrame>>("kind")
         .add_case("three_atom", three_atom_binding())
         .add_case("water_frame", bind<WaterFrame>()
                                      .field(Field::Int("oxygen").min(0), &WaterFrame::oxygen)
@@ -418,7 +418,7 @@ TEST_CASE("tagged binding validators see normalized cases and run on both conver
                              CHECK_FALSE(config.contains("kind"));
                              return WaterFrame{config.get<int>("oxygen")};
                          });
-    auto binding = tagged<MoleculeFrame>("kind")
+    auto binding = tagged<std::unique_ptr<MoleculeFrame>>("kind")
                        .add_validator(
                            [&](const Config& config)
                            {
@@ -438,16 +438,18 @@ TEST_CASE("tagged binding validators see normalized cases and run on both conver
     CHECK(payload_checks == 1);
     CHECK(tagged_checks == 1);
     CHECK(constructions == 1);
-    CHECK(binding.to_config(*loaded).get<int>("oxygen") == 4);
+    CHECK(binding.to_config(loaded).get<int>("oxygen") == 4);
     CHECK(payload_checks == 2);
     CHECK(tagged_checks == 2);
-    CHECK(binding.from_config(binding.to_config(ThreeAtomFrame{1, 2, 3}))->kind() == "three_atom");
+    CHECK(
+        binding.from_config(binding.to_config(std::make_unique<ThreeAtomFrame>(1, 2, 3)))->kind() ==
+        "three_atom");
     const Config invalid(make_table({{"kind", "water_frame"}, {"oxygen", 6}}),
                          Schema{Field::String("kind"), Field::Int("oxygen")});
     const auto copy = binding;
     CHECK_THROWS_AS(copy.from_config(invalid), Error);
     CHECK(constructions == 1);
-    CHECK_THROWS_AS(copy.to_config(WaterFrame{6}), Error);
+    CHECK_THROWS_AS(copy.to_config(std::make_unique<WaterFrame>(6)), Error);
     CHECK_THROWS_AS(Config(invalid.values(), copy.schema()), Error);
     CHECK_THROWS_AS(binding.add_validator({}), Error);
     CHECK(binding.schema().validators.size() == 1);
@@ -464,18 +466,20 @@ TEST_CASE("tagged binding dispatches and serializes multiple payload cases")
         Config(make_table({{"kind", "three_atom"}, {"i", 4}, {"j", 5}, {"k", 6}}), schema));
     REQUIRE(dynamic_cast<const ThreeAtomFrame*>(three.get()) != nullptr);
     CHECK(static_cast<const ThreeAtomFrame&>(*three).atoms == std::array<int, 3>{4, 5, 6});
-    const auto three_config = binding.to_config(*three);
+    const auto three_config = binding.to_config(three);
     CHECK(three_config.get<std::string>("kind") == "three_atom");
     CHECK(three_config.get<int>("k") == 6);
     const auto water =
         binding.from_config(Config(make_table({{"kind", "water_frame"}, {"oxygen", 7}}), schema));
     REQUIRE(dynamic_cast<const WaterFrame*>(water.get()) != nullptr);
     CHECK(static_cast<const WaterFrame&>(*water).oxygen == 7);
-    const auto water_config = binding.to_config(*water);
+    const auto water_config = binding.to_config(water);
     CHECK(water_config.get<std::string>("kind") == "water_frame");
     CHECK(water_config.get<int>("oxygen") == 7);
     CHECK_FALSE(three_atom_binding().to_config(ThreeAtomFrame{1, 2, 3}).contains("kind"));
-    CHECK_THROWS_AS(tagged<MoleculeFrame>("i").add_case("three_atom", three_atom_binding()), Error);
+    CHECK_THROWS_AS(
+        tagged<std::unique_ptr<MoleculeFrame>>("i").add_case("three_atom", three_atom_binding()),
+        Error);
 }
 
 TEST_CASE("tagged bindings convert nested polymorphic fields through the shared interface")
@@ -512,7 +516,7 @@ TEST_CASE("tagged binding rejects unknown tags")
             return "unknown";
         }
     };
-    CHECK_THROWS_AS(binding.to_config(UnknownFrame{}), Error);
+    CHECK_THROWS_AS(binding.to_config(std::make_unique<UnknownFrame>()), Error);
 }
 
 TEST_CASE("bindings load dynamic fixed and nested arrays through members and setters")
@@ -702,11 +706,11 @@ TEST_CASE("tagged bindings retain case schemas without exposing their field decl
     auto exported = binding.schema();
     exported.tagged->alternatives.at("water_frame")->fields.clear();
     exported.tagged->alternatives.erase("three_atom");
-    const auto saved = binding.to_config(WaterFrame{4});
+    const auto saved = binding.to_config(std::make_unique<WaterFrame>(4));
     CHECK(saved.get<int>("oxygen") == 4);
-    CHECK_THROWS_AS(binding.to_config(WaterFrame{-1}), Error);
+    CHECK_THROWS_AS(binding.to_config(std::make_unique<WaterFrame>(-1)), Error);
     CHECK(binding.schema().tagged->alternatives.size() == 2);
-    CHECK(binding.to_config(ThreeAtomFrame{1, 2, 3}).get<int>("k") == 3);
+    CHECK(binding.to_config(std::make_unique<ThreeAtomFrame>(1, 2, 3)).get<int>("k") == 3);
 
     struct CountCopies
     {
@@ -721,7 +725,7 @@ TEST_CASE("tagged bindings retain case schemas without exposing their field decl
     int validator_copies = 0;
     binding.add_validator(CountCopies{validator_copies});
     validator_copies = 0;
-    CHECK(binding.to_config(WaterFrame{2}).get<int>("oxygen") == 2);
+    CHECK(binding.to_config(std::make_unique<WaterFrame>(2)).get<int>("oxygen") == 2);
     CHECK(validator_copies == 0);
 
     int checks = 0;
@@ -734,7 +738,7 @@ TEST_CASE("tagged bindings retain case schemas without exposing their field decl
     CHECK(checks == 2);
     CHECK(ValueView(encoded).as_table()["oxygen"].as<int>() == 2);
     CHECK_THROWS_AS(binding.add_case("water_frame", three_atom_binding()), Error);
-    CHECK(binding.to_config(WaterFrame{2}).get<int>("oxygen") == 2);
+    CHECK(binding.to_config(std::make_unique<WaterFrame>(2)).get<int>("oxygen") == 2);
 }
 
 TEST_CASE("nested binding conversion enforces both field and converter constraints")

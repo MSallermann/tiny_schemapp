@@ -7,6 +7,7 @@
  * @brief Explicit record and tagged bindings that pair schemas with object conversion.
  */
 #include "default_value_converters.hpp"
+#include "tagged_storage.hpp"
 #include <iterator>
 
 namespace tiny_schema
@@ -914,8 +915,7 @@ class RecordBinding
         return *this;
     }
 
-    template <typename Base>
-        requires std::has_virtual_destructor_v<Base>
+    template <typename ValueType, typename Storage>
     friend class TaggedBinding;
 
     Schema schema_;
@@ -960,27 +960,41 @@ RecordBinding<T> bind(Schema schema)
 }
 
 /**
- * @brief Explicit tagged union of payload bindings for a polymorphic base.
+ * @brief Tagged payload bindings with customizable result storage.
  *
  * The binding owns the discriminator; concrete bindings remain payload-only.
- * Base must have a virtual destructor and kind() returning a string-like tag.
- * Serialization checks the concrete type with dynamic_cast, requiring RTTI.
- * read()/write() implement the converter contract for std::unique_ptr<Base>.
- * @tparam Base Polymorphic base with a virtual destructor and kind() for writing.
+ * Storage wraps constructed payloads and provides checked access when writing.
+ * Payload types need no shared base or kind() method. Saving requires exactly one
+ * matching case; no match or multiple matches are errors, never order-dependent.
+ * read()/write() implement the converter contract for ValueType, including move-only values.
+ * @tparam ValueType Complete application value returned by loading.
+ * @tparam Storage Copyable adapter with const wrap<T>(T) -> ValueType and
+ *                 get_if<T>(const ValueType&) -> const T* operations.
+ * @see tagged_storage
  */
-template <typename Base>
-    requires std::has_virtual_destructor_v<Base>
+template <typename ValueType, typename Storage = tagged_storage<ValueType>>
 class TaggedBinding
 {
+    static_assert(std::is_same_v<ValueType, std::remove_cvref_t<ValueType>> &&
+                      std::is_object_v<ValueType>,
+                  "tiny_schema: a tagged value must be an unqualified object type");
+    static_assert(std::is_constructible_v<ValueType, ValueType&&>,
+                  "tiny_schema: a tagged value must be movable or copyable");
+    static_assert(std::is_copy_constructible_v<Storage>,
+                  "tiny_schema: tagged storage adapters must be copy constructible");
+
    public:
+    using value_type = ValueType;
+
     /**
      * @brief Creates a tagged binding with no cases yet.
-     * @param discriminator Name of the string key used to select a concrete payload.
+     * @param discriminator Nonempty string key selecting a payload in the input.
+     * @param storage Adapter owned by this binding; copied when the binding is copied.
      * @throws Error If discriminator is empty.
-     * Add at least one case before requesting a schema or performing conversions.
-     * Normally constructed through tagged<Base>("kind").
+     * Add cases before requesting a schema or performing conversions.
      */
-    explicit TaggedBinding(std::string discriminator) : discriminator_(std::move(discriminator))
+    explicit TaggedBinding(std::string discriminator, Storage storage = {})
+        : discriminator_(std::move(discriminator)), storage_(std::move(storage))
     {
         if (discriminator_.empty())
             throw Error("A tagged table discriminator cannot be empty");
@@ -988,73 +1002,74 @@ class TaggedBinding
     }
 
     /**
-     * @brief Adds an owned payload binding for a derived type and its tag.
-     * @tparam T Publicly derived concrete type, inferred from binding.
-     * @param tag Nonempty, unique discriminator value; must match T::kind() when
-     *            an instance of T is serialized under this case.
-     * @param binding Payload-only record binding, copied/moved into this binding.
-     *                It must not declare the discriminator key itself.
-     * @return This tagged binding, for adding more cases or validators.
-     * Reading uses the tag in the config. Writing uses value.kind() and verifies
-     * that the value can be dynamic_cast to the corresponding concrete type.
-     * Later changes to the supplied record binding's top-level declarations do not
-     * add fields here; nested schema pointers retain their shared ownership.
-     * @throws Error For duplicate tags or invalid schemas, including payloads
-     *               that declare the discriminator themselves.
+     * @brief Adds a concrete payload binding and its serialized tag.
+     * @tparam T Concrete type supported by the adapter, inferred from binding.
+     * @param tag Nonempty, unique discriminator value owned by this binding.
+     * @param binding Owned payload-only record binding; must not declare the discriminator.
+     * @return This binding, for adding more cases or validators.
+     *
+     * Reading selects by tag, constructs T, and calls storage.wrap<T>(). Writing
+     * selects the unique case whose storage.get_if<T>() returns non-null. Registering
+     * the same stored type under several tags generally makes writing ambiguous;
+     * use distinct payload types when those alternatives must round-trip.
+     * Later top-level changes to the supplied binding do not affect this case;
+     * nested schema pointers retain their shared ownership.
+     * @throws Error For duplicate/empty tags or invalid case schemas. Rejection
+     *               leaves the existing binding unchanged.
      */
-    template <std::derived_from<Base> T>
+    template <typename T>
     TaggedBinding& add_case(std::string tag, RecordBinding<T> binding)
     {
-        static_assert(!std::is_abstract_v<T>,
+        constexpr bool concrete = !std::is_abstract_v<T>;
+        constexpr bool constructible = std::is_constructible_v<T, T&&>;
+        constexpr bool can_wrap = requires(const Storage& storage, T&& value) {
+            { storage.template wrap<T>(std::move(value)) } -> std::same_as<ValueType>;
+        };
+        constexpr bool can_access = requires(const Storage& storage, const ValueType& value) {
+            { storage.template get_if<T>(value) } -> std::same_as<const T*>;
+        };
+        static_assert(concrete,
                       "tiny_schema: add_case<T>() requires a concrete, non-abstract case type");
-        if constexpr (!std::is_abstract_v<T>)
+        static_assert(constructible,
+                      "tiny_schema: add_case<T>() must be able to move or copy the constructed "
+                      "case into owned storage");
+        static_assert(can_wrap,
+                      "tiny_schema: tagged storage must provide wrap<T>(T) const returning "
+                      "the tagged value type; check whether the storage supports this case type");
+        static_assert(can_access,
+                      "tiny_schema: tagged storage must provide get_if<T>(const ValueType&) const "
+                      "returning const T* (null when the case does not match)");
+        if constexpr (concrete && constructible && can_wrap && can_access)
         {
-            static_assert(std::is_constructible_v<T, T&&>,
-                          "tiny_schema: add_case<T>() must be able to move or copy the constructed "
-                          "case into owned storage");
-            if constexpr (std::is_constructible_v<T, T&&>)
-            {
-                // Reuse the schema's checks for duplicate tags and discriminator ownership.
-                auto candidate = schema_;
-                candidate.add_case(tag, binding.schema());
-                candidate.validate();
-                cases_.emplace(
-                    std::move(tag),
-                    Case{[binding, discriminator = discriminator_](
-                             Config config, const std::string& path) -> std::unique_ptr<Base>
-                         {
-                             auto payload = std::move(config).values();
-                             binding.remove_discriminator(payload, discriminator);
-                             return std::make_unique<T>(
-                                 binding.construct_normalized(Config(std::move(payload)), path));
-                         },
-                         [binding](const Base& value)
-                         {
-                             const auto* concrete = dynamic_cast<const T*>(&value);
-                             if (!concrete)
-                                 throw Error(
-                                     "Tagged binding kind does not match the concrete type");
-                             return binding.serialize_fields(*concrete);
-                         }});
-                schema_ = std::move(candidate);
-                return *this;
-            }
+            auto candidate = schema_;
+            candidate.add_case(tag, binding.schema());
+            candidate.validate();
+            cases_.emplace(
+                std::move(tag),
+                Case{
+                    [binding, discriminator = discriminator_](const Storage& storage, Config config,
+                                                              const std::string& path) -> ValueType
+                    {
+                        auto payload = std::move(config).values();
+                        binding.remove_discriminator(payload, discriminator);
+                        return storage.template wrap<T>(
+                            binding.construct_normalized(Config(std::move(payload)), path));
+                    },
+                    [](const Storage& storage, const ValueType& value) -> const void*
+                    { return storage.template get_if<T>(value); }, [binding](const void* payload)
+                    { return binding.serialize_fields(*static_cast<const T*>(payload)); }});
+            schema_ = std::move(candidate);
         }
         return *this;
     }
 
     /**
-     * @brief Adds a check of the discriminator and selected normalized payload.
-     * @param validator Copyable callable accepting const Config& with both payload
-     *                  fields and the discriminator. Throw to reject the table.
-     * @return This binding, for chaining; callbacks run in the order added.
-     *
-     * Runs after the selected case's schema validators during loading, saving,
-     * and direct use of schema(). Callbacks run only if the selected payload
-     * passed validation. Failures from all
-     * callbacks on this tagged binding are collected in one Error report.
-     * Callbacks are owned, must be copyable, and must be safe to run repeatedly.
-     * Throw to reject a config through the Error mechanism.
+     * @brief Adds a check of the selected normalized payload, including its tag.
+     * @param validator Owned, copyable callback accepting const Config&; throw to reject.
+     * @return This binding, for chaining.
+     * Runs after the selected case's validators during loading, saving, and direct
+     * schema use, only if the payload passed validation. Callback failures are
+     * collected in one Error report. Callbacks must be safe to run repeatedly.
      * @throws Error If the callback is empty.
      */
     TaggedBinding& add_validator(std::function<void(const Config&)> validator)
@@ -1065,49 +1080,42 @@ class TaggedBinding
 
     /**
      * @brief Exports a Schema::Tagged describing the discriminator and all cases.
-     * @return A schema with copied case records and validators. Immediate case fields
-     *         can be edited independently; deeper nested schema/type pointers are shared.
+     * @return A schema with independent immediate case fields; deeper schema pointers
+     *         retain shared ownership. Does not construct application objects.
      * @throws Error If no cases have been added.
-     * Use in Config construction or a containing Field::Table when only the schema
-     * is needed. This operation does not construct an application object.
      */
     Schema schema() const
     {
         require_cases();
         auto result = schema_;
-        // Alternatives are mutable public schemas. Export independent case records
-        // so editing their fields does not change this binding's assembled schema.
         for (auto& [tag, alternative] : result.tagged->alternatives)
             alternative = std::make_shared<Schema>(*alternative);
         return result;
     }
 
     /**
-     * @brief Dispatches by tag and constructs an owned concrete value.
-     * @param config Source table containing the string discriminator and payload.
-     * @return A non-null unique_ptr<Base> owning the selected derived object.
-     *
-     * Validates the selected schema once, then removes the discriminator before
-     * constructing the payload. The source config is unchanged.
-     * @throws Error For missing/invalid/unknown tags or invalid payloads.
-     * @note Also rejects an empty binding. Case constructors and setters can propagate
-     *       their own exceptions; they receive the payload without the discriminator.
+     * @brief Validates input, constructs its selected payload, and wraps it in ValueType.
+     * @param config Source table containing the discriminator and payload; left unchanged.
+     * @return The constructed payload in the adapter's storage.
+     * Validators run once before construction. Payload constructors receive normalized
+     * fields with the discriminator removed. Adapter and constructor exceptions propagate.
+     * @throws Error For an empty binding, missing/invalid/unknown tags, or invalid payloads.
      */
-    std::unique_ptr<Base> from_config(const Config& config) const
+    ValueType from_config(const Config& config) const
     {
         require_cases();
         return construct_normalized(Config(config.values(), schema_));
     }
 
     /**
-     * @brief Implements converter reading for an owned polymorphic value.
-     * @param view Borrowed table with discriminator and payload; path is used in errors.
-     * @return A unique_ptr<Base> owning the selected concrete object.
-     * @throws Error For a non-table, missing/unknown tag, invalid payload, or no cases.
-     * Case construction exceptions are nested with the input location. Used by
-     * config.get<std::unique_ptr<Base>>(name, binding); the view is not retained.
+     * @brief Implements converter reading for the selected storage type.
+     * @param view Borrowed table with discriminator and payload; not retained.
+     * @return An owned ValueType containing the constructed payload.
+     * @throws Error For invalid input or an empty binding. Construction and wrapping
+     *               failures are nested with the input location.
+     * Used by config.get<ValueType>(name, binding) and container composition.
      */
-    std::unique_ptr<Base> read(ValueView view) const
+    ValueType read(ValueView view) const
     {
         require_cases();
         view.as_table();
@@ -1118,77 +1126,83 @@ class TaggedBinding
         }
         catch (...)
         {
-            // Custom constructors can report relative paths from their payload Config.
             std::throw_with_nested(
                 detail::ValueError(detail::value_location(view.path()) + ": construction failed."));
         }
     }
 
     /**
-     * @brief Implements converter writing for a polymorphic owning pointer.
-     * @param value Non-null pointer, borrowed without transferring ownership.
-     * @return A validated, owning table Value with its discriminator inserted.
-     * @throws Error For null, an unknown kind(), a case/type mismatch, or invalid output.
-     * Calls to_config(*value); getters and converters can propagate their own exceptions.
+     * @brief Writes the unique matching case and its discriminator to an owning Value.
+     * @tparam T Deduced source type; must be exactly ValueType. This prevents implicit
+     *           wrapping of a surrounding container in storage such as std::any.
+     * @param value Stored payload, borrowed without transferring ownership.
+     * @return Validated table output, equivalent to to_config(value).
+     * @throws Error For no matching case, ambiguous cases, or invalid output.
      */
-    Value write(const std::unique_ptr<Base>& value) const
+    template <typename T>
+        requires std::same_as<T, ValueType>
+    Value write(const T& value) const
     {
-        if (!value)
-            throw Error("Cannot serialize a null tagged value");
-        return Value{to_config(*value).values()};
+        return Value{to_config(value).values()};
     }
 
     /**
-     * @brief Selects by kind(), serializes the payload, and adds the discriminator.
-     * @param value Concrete object viewed through Base; kind() must name a registered case.
-     * @return An independent Config containing the discriminator and validated payload.
-     * The selected payload's validators run before the tagged binding's validators.
-     * This overload accepts a reference; write() accepts std::unique_ptr<Base>.
-     * @throws Error For unknown tags, a tag/concrete-type mismatch, or invalid data.
+     * @brief Finds the unique matching case, serializes it, and adds its tag.
+     * @param value Stored application value, passed to the adapter's get_if<T>().
+     * @return An independent Config containing the validated payload and discriminator.
+     * All matching checks complete before any payload getters or validators run.
+     * Checked pointers are borrowed only during this call; adapters must keep them
+     * valid while the input value is alive and unchanged. Payload validators run
+     * before tagged validators. Exceptions from adapters/getters/converters propagate.
+     * @throws Error For an empty binding, no matching case, multiple matches, or invalid data.
      */
-    Config to_config(const Base& value) const
+    Config to_config(const ValueType& value) const
     {
-        constexpr bool valid_kind = requires { std::string(value.kind()); };
-        static_assert(valid_kind,
-                      "tiny_schema: tagged binding kind() must be callable on const Base& and "
-                      "return a string-compatible value");
-        if constexpr (valid_kind)
+        require_cases();
+        const Case* selected = nullptr;
+        const std::string* selected_tag = nullptr;
+        const void* selected_payload = nullptr;
+        for (const auto& [tag, entry] : cases_)
         {
-            const std::string tag(value.kind());
-            auto payload = find_case(tag).serialize(value);
-            payload.emplace(discriminator_, to_value(tag));
-            return Config(payload, schema_);
+            if (const auto* payload = entry.target(storage_, value))
+            {
+                if (selected)
+                    throw Error("Ambiguous tagged value for discriminator '" + discriminator_ +
+                                "': multiple registered cases match");
+                selected = &entry;
+                selected_tag = &tag;
+                selected_payload = payload;
+            }
         }
-        else
-            throw Error("Invalid tagged binding discriminator");
+        if (!selected)
+            throw Error("No registered case matches tagged value for discriminator '" +
+                        discriminator_ + "'");
+        auto payload = selected->serialize(selected_payload);
+        payload.emplace(discriminator_, to_value(*selected_tag));
+        return Config(payload, schema_);
     }
 
    private:
-    /** @internal @brief Dispatches an owned normalized table to its payload binding without
-     * copying.
-     */
-    std::unique_ptr<Base> construct_normalized(Config validated, const std::string& path = "") const
+    ValueType construct_normalized(Config validated, const std::string& path = "") const
     {
         const auto tag = validated.get<std::string>(discriminator_);
-        const auto& entry = find_case(tag);
-        return entry.construct(std::move(validated), path);
+        return find_case(tag).construct(storage_, std::move(validated), path);
     }
 
-    /** @internal @brief Rejects an incomplete tagged binding before schema use. */
     void require_cases() const
     {
         if (cases_.empty())
             throw Error("A tagged table needs at least one alternative");
     }
 
-    /** @internal @brief Couples construction to unvalidated field output for one case. */
     struct Case
     {
-        std::function<std::unique_ptr<Base>(Config, const std::string&)> construct;
-        std::function<TableValue(const Base&)> serialize;
+        std::function<ValueType(const Storage&, Config, const std::string&)> construct;
+        std::function<const void*(const Storage&, const ValueType&)> target;
+        // Only receives the non-null pointer returned by this same case's target.
+        std::function<TableValue(const void*)> serialize;
     };
 
-    /** @internal @brief Finds the case or reports an unknown discriminator value. */
     const Case& find_case(const std::string& tag) const
     {
         const auto it = cases_.find(tag);
@@ -1198,27 +1212,30 @@ class TaggedBinding
     }
 
     std::string discriminator_;
+    Storage storage_;
     std::unordered_map<std::string, Case> cases_;
     Schema schema_;
 };
 
 /**
- * @brief Starts a local polymorphic binding selected by a string config entry.
- * @tparam Base Base class with a virtual destructor and string-like kind() result.
+ * @brief Starts a tagged binding returning the specified application value type.
+ * @tparam ValueType Complete result type, such as std::any or std::unique_ptr<Base>.
+ * @tparam Storage Owned storage adapter, inferred when supplied explicitly.
  * @param discriminator Config key owned by this binding, commonly "kind" or "type".
- * @return An empty TaggedBinding<Base>; add at least one payload with add_case().
+ * @param storage Wraps and accesses payloads; defaults to tagged_storage<ValueType>.
+ * @return An empty binding; register payloads with add_case().
  * @throws Error If discriminator is empty.
  * @code
- * auto frames = tagged<MoleculeFrame>("kind")
+ * auto frames = tagged<std::unique_ptr<MoleculeFrame>>("kind")
  *     .add_case("three_atom", three_atom_binding())
  *     .add_case("water_frame", water_frame_binding());
  * auto frame = frames.from_config(config); // std::unique_ptr<MoleculeFrame>
- * auto saved = frames.to_config(*frame);   // Includes "kind".
+ * auto saved = frames.to_config(frame);    // Includes "kind".
  * @endcode
  */
-template <typename Base>
-TaggedBinding<Base> tagged(std::string discriminator)
+template <typename ValueType, typename Storage = tagged_storage<ValueType>>
+TaggedBinding<ValueType, Storage> tagged(std::string discriminator, Storage storage = {})
 {
-    return TaggedBinding<Base>(std::move(discriminator));
+    return TaggedBinding<ValueType, Storage>(std::move(discriminator), std::move(storage));
 }
 }  // namespace tiny_schema

@@ -138,14 +138,15 @@ TEST_CASE("recursive bindings infer their own conversion without registration")
 
 TEST_CASE("tagged recursive custom constructors receive payloads without discriminators")
 {
-    const auto binding = tagged<TaggedTreeBase>("kind").add_case("node", tagged_tree_binding());
+    const auto binding =
+        tagged<std::unique_ptr<TaggedTreeBase>>("kind").add_case("node", tagged_tree_binding());
     TaggedTreeNode root;
     root.value = 1;
     TaggedTreeNode child;
     child.value = 2;
     root.children.push_back(std::move(child));
 
-    const auto saved = binding.to_config(root);
+    const auto saved = binding.to_config(std::make_unique<TaggedTreeNode>(root));
     REQUIRE(saved.get<std::string>("kind") == "node");
     REQUIRE(ValueView(saved.get<ArrayValue>("children").front().get<TableValue>().at("kind"))
                 .as<std::string>() == "node");
@@ -383,12 +384,12 @@ TEST_CASE("Tagged bindings round trip recursive payloads without duplicate valid
             .field(Field::Int("value").min(0), &Node::value)
             .field(Field::Array("children", Schema::self).default_empty(), &Node::children)
             .add_validator([&](const Config&) { ++calls; });
-    auto binding = tagged<Base>("kind").add_case("node", payload);
+    auto binding = tagged<std::unique_ptr<Base>>("kind").add_case("node", payload);
     Node root;
     root.children.emplace_back();
     root.children.front().value = 1;
     root.children.front().children.emplace_back();
-    const auto saved = binding.to_config(root);
+    const auto saved = binding.to_config(std::make_unique<Node>(root));
     CHECK(calls == 3);
     CHECK(saved.get<std::vector<Config>>("children").front().get<std::string>("kind") == "node");
     calls = 0;

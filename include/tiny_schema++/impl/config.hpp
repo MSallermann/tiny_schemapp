@@ -195,8 +195,7 @@ struct Config
 
     friend struct converter<Config>;
     // Tagged bindings strip the discriminator from a payload they have already validated.
-    template <typename Base>
-        requires std::has_virtual_destructor_v<Base>
+    template <typename ValueType, typename Storage>
     friend class TaggedBinding;
 
     friend TableValue detail::run_schema_validators(TableValue values, const Schema& schema,
@@ -204,8 +203,7 @@ struct Config
                                                     detail::ValidationErrors& errors);
 };
 
-/** @internal @brief Runs every callback on a valid table, collecting each complete cause chain.
- */
+// Runs every callback on a valid table, collecting each complete cause chain.
 inline TableValue detail::run_schema_validators(TableValue values, const Schema& schema,
                                                 std::string_view path, ValidationErrors& errors)
 {

@@ -326,7 +326,8 @@ inline void generated_recursion(Input& input)
                              .field(Field::Int("value"), &RecursivePayload::value)
                              .field(Field::Array("children", Schema::self).default_empty(),
                                     &RecursivePayload::children);
-    const auto tagged_binding = tagged<RecursiveBase>("kind").add_case("node", payload);
+    const auto tagged_binding =
+        tagged<std::unique_ptr<RecursiveBase>>("kind").add_case("node", payload);
     auto tagged_expected = binding_expected;
     for (auto* table : recursive_tables(tagged_expected)) table->emplace("kind", to_value("node"));
     auto tagged_raw = binding_raw;

@@ -412,11 +412,11 @@ TEST_CASE("recursive bindings and tagged cases retain the same binding type")
                                CHECK_FALSE(input.contains("kind"));
                                return input[input.contains("value") ? "value" : "alias"].as<int>();
                            }));
-    const auto tagged_binding = tagged<Base>("kind").add_case("child", child);
+    const auto tagged_binding = tagged<std::unique_ptr<Base>>("kind").add_case("child", child);
     const auto tagged_value =
         read_table(tagged_binding, make_table({{"kind", "child"}, {"alias", 7}}));
     CHECK(dynamic_cast<const Child&>(*tagged_value).value == 7);
-    CHECK(tagged_binding.to_config(*tagged_value).get<int>("value") == 7);
+    CHECK(tagged_binding.to_config(tagged_value).get<int>("value") == 7);
 }
 
 TEST_CASE("explicit constructors still replace all automatic member loading")
