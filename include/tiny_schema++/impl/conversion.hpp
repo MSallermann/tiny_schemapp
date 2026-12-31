@@ -47,15 +47,17 @@ struct converter;
 template <typename T>
 Value to_value(const T& value)
 {
-    if constexpr (requires { converter<T>{}.write(value); })
+    if constexpr (requires {
+                      { converter<T>{}.write(value) } -> std::same_as<Value>;
+                  })
         return converter<T>{}.write(value);
     else
     {
-        static_assert(
-            detail::always_false_v<T>,
-            "tiny_schema: no default value writer for this type. Define converter<T>::write(), "
-            "pass an explicit converter (nested records use field(declaration, member, "
-            "nested_binding)), or use bind<T>(schema).construct(...) for load-only records.");
+        static_assert(detail::always_false_v<T>,
+                      "tiny_schema: no default value writer returning Value for this type. Define "
+                      "converter<T>::write(const T&) const -> Value or pass an explicit converter "
+                      "(nested records use field(declaration, "
+                      "member(pointer).convert_with(nested_binding))).");
         return Value{Null{}};
     }
 }
@@ -167,9 +169,20 @@ template <std::size_t Rank, typename Getter>
     requires std::invocable<Getter&, const std::array<std::size_t, Rank>&>
 Value make_tensor(const std::array<std::size_t, Rank>& shape, Getter&& getter)
 {
-    detail::tensor_element_count(shape);
-    return detail::tensor_to_nested_values(
-        shape, [&](const auto& indices) { return to_value(std::invoke(getter, indices)); });
+    using Element =
+        std::remove_cvref_t<std::invoke_result_t<Getter&, const std::array<std::size_t, Rank>&>>;
+    constexpr bool writable = requires(const Element& value) {
+        { converter<Element>{}.write(value) } -> std::same_as<Value>;
+    };
+    static_assert(writable, "tiny_schema: make_tensor() getter must return a serializable value");
+    if constexpr (writable)
+    {
+        detail::tensor_element_count(shape);
+        return detail::tensor_to_nested_values(
+            shape, [&](const auto& indices) { return to_value(std::invoke(getter, indices)); });
+    }
+    else
+        return Value{Null{}};
 }
 
 /**
@@ -303,11 +316,21 @@ template <typename Getter>
     requires std::invocable<Getter&, std::size_t>
 Value make_array(std::size_t size, Getter&& getter)
 {
-    ArrayValue values;
-    values.reserve(size);
-    for (std::size_t index = 0; index < size; ++index)
-        values.push_back(to_value(std::invoke(getter, std::size_t{index})));
-    return Value{std::move(values)};
+    using Element = std::remove_cvref_t<std::invoke_result_t<Getter&, std::size_t>>;
+    constexpr bool writable = requires(const Element& value) {
+        { converter<Element>{}.write(value) } -> std::same_as<Value>;
+    };
+    static_assert(writable, "tiny_schema: make_array() getter must return a serializable value");
+    if constexpr (writable)
+    {
+        ArrayValue values;
+        values.reserve(size);
+        for (std::size_t index = 0; index < size; ++index)
+            values.push_back(to_value(std::invoke(getter, std::size_t{index})));
+        return Value{std::move(values)};
+    }
+    else
+        return Value{Null{}};
 }
 
 }  // namespace tiny_schema

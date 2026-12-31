@@ -79,7 +79,7 @@ class ValueView
                     detail::always_false_v<T>,
                     "tiny_schema: no value reader for this type and converter. Define "
                     "converter<T>::read(), pass an explicit field converter (nested records use "
-                    "field(declaration, member, nested_binding)), or read a "
+                    "field(declaration, member(pointer).convert_with(nested_binding))), or read a "
                     "schema-only binding with bind<T>(schema).construct(...).");
                 throw Error("tiny_schema: no value reader for this type and converter");
             }

@@ -45,6 +45,39 @@ class Error : public std::runtime_error
 
 namespace detail
 {
+/** @internal @brief Tests storage membership without instantiating std::get. */
+template <typename T, typename Variant>
+inline constexpr bool variant_contains_v = false;
+
+template <typename T, typename... Alternatives>
+inline constexpr bool variant_contains_v<T, std::variant<Alternatives...>> =
+    (std::is_same_v<T, Alternatives> || ...);
+
+/** @internal @brief Checks visitor signatures before instantiating std::visit's dispatch. */
+template <typename Visitor, typename First, typename... Rest>
+decltype(auto) visit_storage(Visitor&& visitor, const std::variant<First, Rest...>& storage)
+{
+    constexpr bool callable = std::is_invocable_v<Visitor, const First&> &&
+                              (std::is_invocable_v<Visitor, const Rest&> && ...);
+    static_assert(callable,
+                  "tiny_schema: visit() requires a visitor accepting every storage alternative");
+    if constexpr (callable)
+    {
+        constexpr bool same_result = (std::is_same_v<std::invoke_result_t<Visitor, const First&>,
+                                                     std::invoke_result_t<Visitor, const Rest&>> &&
+                                      ...);
+        static_assert(same_result,
+                      "tiny_schema: visit() requires the same return type and reference category "
+                      "for every alternative");
+        if constexpr (same_result)
+            return std::visit(std::forward<Visitor>(visitor), storage);
+    }
+}
+
+/** @internal @brief Unevaluated return-conversion check, including immovable prvalues. */
+template <typename T>
+void accept_return(T);
+
 /** @internal @brief Appends nested exception messages with indentation. */
 inline void append_formatted_error(std::string& output, const std::exception& error,
                                    std::size_t depth)
@@ -308,7 +341,12 @@ struct Type
     template <typename T>
     bool holds() const
     {
-        return std::holds_alternative<T>(value_);
+        constexpr bool valid = detail::variant_contains_v<T, decltype(value_)>;
+        static_assert(valid, "tiny_schema: Type::holds<T>() requires a schema descriptor type");
+        if constexpr (valid)
+            return std::holds_alternative<T>(value_);
+        else
+            return false;
     }
 
     /**
@@ -320,7 +358,12 @@ struct Type
     template <typename T>
     const T& get() const
     {
-        return std::get<T>(value_);
+        constexpr bool valid = detail::variant_contains_v<T, decltype(value_)>;
+        static_assert(valid, "tiny_schema: Type::get<T>() requires a schema descriptor type");
+        if constexpr (valid)
+            return std::get<T>(value_);
+        else
+            throw Error("Invalid schema descriptor type");
     }
 
     /**
@@ -333,7 +376,7 @@ struct Type
     template <typename Visitor>
     decltype(auto) visit(Visitor&& visitor) const
     {
-        return std::visit(std::forward<Visitor>(visitor), value_);
+        return detail::visit_storage(std::forward<Visitor>(visitor), value_);
     }
 
     /**
@@ -569,7 +612,14 @@ struct Value
         }
         else
         {
-            return std::holds_alternative<T>(value_);
+            constexpr bool valid = detail::variant_contains_v<T, decltype(value_)>;
+            static_assert(valid,
+                          "tiny_schema: Value::holds<T>() requires a storage category (Null, "
+                          "Scalar, ArrayValue or TableValue); use Scalar for primitive values");
+            if constexpr (valid)
+                return std::holds_alternative<T>(value_);
+            else
+                return false;
         }
     }
 
@@ -595,7 +645,14 @@ struct Value
         }
         else
         {
-            return std::get<T>(value_);
+            constexpr bool valid = detail::variant_contains_v<T, decltype(value_)>;
+            static_assert(valid,
+                          "tiny_schema: Value::get<T>() requires a storage category (Null, Scalar, "
+                          "ArrayValue or TableValue); use ValueView::as<T>() for conversion");
+            if constexpr (valid)
+                return std::get<T>(value_);
+            else
+                throw Error("Invalid value storage category");
         }
     }
 
@@ -619,7 +676,14 @@ struct Value
         }
         else
         {
-            return std::get<T>(value_);
+            constexpr bool valid = detail::variant_contains_v<T, decltype(value_)>;
+            static_assert(valid,
+                          "tiny_schema: Value::get<T>() requires a storage category (Null, Scalar, "
+                          "ArrayValue or TableValue); use ValueView::as<T>() for conversion");
+            if constexpr (valid)
+                return std::get<T>(value_);
+            else
+                throw Error("Invalid value storage category");
         }
     }
 
@@ -635,7 +699,7 @@ struct Value
     template <typename Visitor>
     decltype(auto) visit(Visitor&& visitor) const
     {
-        return std::visit(std::forward<Visitor>(visitor), value_);
+        return detail::visit_storage(std::forward<Visitor>(visitor), value_);
     }
 
    private:

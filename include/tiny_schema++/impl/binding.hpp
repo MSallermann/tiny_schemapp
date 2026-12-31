@@ -276,12 +276,27 @@ template <typename Member, typename Owner>
     requires std::is_member_object_pointer_v<Member Owner::*>
 auto element(Member Owner::* pointer, std::size_t index)
 {
+    constexpr bool indexable = requires(Member& elements, const Member& const_elements) {
+        bool(index >= std::size(elements));
+        bool(index >= std::size(const_elements));
+        elements[index];
+        const_elements[index];
+    };
+    static_assert(indexable,
+                  "tiny_schema: element() requires a member supporting std::size(member) and "
+                  "member[index] for mutable and const access");
     auto getter = [pointer, index](auto& value) -> decltype(auto)
     {
-        auto& elements = value.*pointer;
-        if (index >= std::size(elements))
-            throw Error("Binding field index is outside the member's bounds");
-        return elements[index];
+        if constexpr (indexable)
+        {
+            auto& elements = value.*pointer;
+            if (index >= std::size(elements))
+                throw Error("Binding field index is outside the member's bounds");
+            return elements[index];
+        }
+        else
+            // Keep binding deduction well-formed after the failed assertion above.
+            return std::size_t{};
     };
     return FieldMapping<decltype(getter), detail::AssignThroughGetter>{std::move(getter)};
 }
@@ -364,7 +379,14 @@ class RecordBinding
         requires std::is_member_object_pointer_v<Member Owner::*>
     RecordBinding& field(detail::BindingField declaration, Member Owner::* pointer)
     {
-        return field(std::move(declaration), member(pointer));
+        constexpr bool accessible = std::is_invocable_v<Member Owner::*, const T&>;
+        static_assert(accessible,
+                      "tiny_schema: field() data member must belong to the record or an accessible "
+                      "base class");
+        if constexpr (accessible)
+            return field(std::move(declaration), member(pointer));
+        else
+            return *this;
     }
 
     /**
@@ -398,91 +420,114 @@ class RecordBinding
                          FieldMapping<Getter, Setter, Conversion, Reader> mapping)
     {
         using Member = std::remove_cvref_t<std::invoke_result_t<const Getter&, const T&>>;
-        constexpr bool default_conversion = std::same_as<Conversion, detail::DefaultConversion>;
-        constexpr bool custom_reader = !std::same_as<Reader, detail::DefaultReader>;
-        constexpr bool assign_through_getter = std::same_as<Setter, detail::AssignThroughGetter>;
-        constexpr bool writable = []
+        static_assert(!std::is_void_v<Member>,
+                      "tiny_schema: a field getter must return a value or reference, not void");
+        if constexpr (!std::is_void_v<Member>)
         {
-            if constexpr (assign_through_getter)
+            constexpr bool default_conversion = std::same_as<Conversion, detail::DefaultConversion>;
+            constexpr bool custom_reader = !std::same_as<Reader, detail::DefaultReader>;
+            constexpr bool assign_through_getter =
+                std::same_as<Setter, detail::AssignThroughGetter>;
+            constexpr bool writable = []
             {
-                using Reference = std::invoke_result_t<const Getter&, T&>;
-                return std::is_lvalue_reference_v<Reference> &&
-                       std::is_assignable_v<Reference, Member>;
-            }
-            else
-                return std::invocable<Setter&, T&, Member>;
-        }();
-        static_assert(assign_through_getter || std::same_as<Setter, detail::NoSetter> || writable,
-                      "A property setter must accept the record and the getter's value type");
-        static_assert(!custom_reader || writable, "load_from() needs a writable mapping");
-        if constexpr (custom_reader)
-            static_assert(std::same_as<std::invoke_result_t<Reader&, TableView>, Member>,
-                          "load_from() must return the mapping's exact value type");
-
-        Access access;
-        access.get = [getter = mapping.getter_, conversion = mapping.conversion_,
-                      name = declaration.name()](const T& value, const RecordBinding& binding)
-        {
-            if constexpr (!default_conversion)
-                return to_value(std::invoke(getter, value), conversion);
-            else if constexpr (detail::WritableAs<Member, converter<Member>>)
-                return to_value(std::invoke(getter, value));
-            else
-                return to_value(std::invoke(getter, value),
-                                binding.template recursive_conversion<Member>(name));
-        };
-
-        constexpr bool readable =
-            custom_reader || (default_conversion ? (detail::ReadableAs<Member, converter<Member>> ||
-                                                    detail::ReadableAs<Member, RecordBinding>)
-                                                 : detail::ReadableAs<Member, Conversion>);
-        static_assert(assign_through_getter || std::same_as<Setter, detail::NoSetter> || readable,
-                      "A writable property needs a reader or a readable conversion policy");
-        if constexpr (writable && readable)
-        {
-            access.set = [getter = std::move(mapping.getter_), setter = std::move(mapping.setter_),
-                          conversion = std::move(mapping.conversion_),
-                          reader = std::move(mapping.reader_),
-                          name = declaration.name()](T& value, const TableView& config,
-                                                     const RecordBinding& binding) mutable
-            {
-                auto assign = [&](Member loaded)
+                if constexpr (assign_through_getter && std::is_invocable_v<const Getter&, T&>)
                 {
-                    if constexpr (assign_through_getter)
-                        std::invoke(getter, value) = std::move(loaded);
-                    else
-                        std::invoke(setter, value, std::move(loaded));
-                };
-                if constexpr (custom_reader)
-                {
-                    try
-                    {
-                        assign(std::invoke(reader, config));
-                    }
-                    catch (const detail::ValueError&)
-                    {
-                        throw;
-                    }
-                    catch (...)
-                    {
-                        std::throw_with_nested(
-                            detail::ValueError(detail::child_parameter_path(config.path_, name) +
-                                               ": field loading failed."));
-                    }
+                    using Reference = std::invoke_result_t<const Getter&, T&>;
+                    return std::is_lvalue_reference_v<Reference> &&
+                           std::is_assignable_v<Reference, Member>;
                 }
-                else if (config.contains(name))
+                else
+                    return std::invocable<Setter&, T&, Member>;
+            }();
+            constexpr bool valid_setter =
+                assign_through_getter || std::same_as<Setter, detail::NoSetter> || writable;
+            constexpr bool valid_reader =
+                !custom_reader || requires(Reader& reader, const TableView& view) {
+                    { std::invoke(reader, view) } -> std::same_as<Member>;
+                };
+            constexpr bool readable =
+                custom_reader ||
+                (default_conversion ? (detail::ReadableAs<Member, converter<Member>> ||
+                                       detail::ReadableAs<Member, RecordBinding>)
+                                    : detail::ReadableAs<Member, Conversion>);
+            constexpr bool valid_conversion =
+                assign_through_getter || std::same_as<Setter, detail::NoSetter> || readable;
+            static_assert(valid_setter,
+                          "A property setter must accept the record and the getter's value type");
+            static_assert(!custom_reader || writable, "load_from() needs a writable mapping");
+            static_assert(
+                valid_reader,
+                "load_from() must accept TableView and return the mapping's exact value type");
+            static_assert(valid_conversion,
+                          "A writable property needs a reader or a readable conversion policy");
+
+            if constexpr (valid_setter && (!custom_reader || writable) && valid_reader &&
+                          valid_conversion)
+            {
+                Access access;
+                access.get =
+                    [getter = mapping.getter_, conversion = mapping.conversion_,
+                     name = declaration.name()](const T& value, const RecordBinding& binding)
                 {
                     if constexpr (!default_conversion)
-                        assign(config[name].template as<Member>(conversion));
-                    else if constexpr (detail::ReadableAs<Member, converter<Member>>)
-                        assign(config[name].template as<Member>());
+                        return to_value(std::invoke(getter, value), conversion);
+                    else if constexpr (detail::WritableAs<Member, converter<Member>>)
+                        return to_value(std::invoke(getter, value));
                     else
-                        assign(config[name].template as<Member>(
-                            binding.template recursive_conversion<Member>(name)));
+                        return to_value(std::invoke(getter, value),
+                                        binding.template recursive_conversion<Member>(name));
+                };
+
+                if constexpr (writable && readable)
+                {
+                    access.set =
+                        [getter = std::move(mapping.getter_), setter = std::move(mapping.setter_),
+                         conversion = std::move(mapping.conversion_),
+                         reader = std::move(mapping.reader_), name = declaration.name()](
+                            T& value, const TableView& config, const RecordBinding& binding) mutable
+                    {
+                        auto assign = [&](Member loaded)
+                        {
+                            if constexpr (assign_through_getter)
+                                std::invoke(getter, value) = std::move(loaded);
+                            else
+                                std::invoke(setter, value, std::move(loaded));
+                        };
+                        if constexpr (custom_reader)
+                        {
+                            try
+                            {
+                                assign(std::invoke(reader, config));
+                            }
+                            catch (const detail::ValueError&)
+                            {
+                                throw;
+                            }
+                            catch (...)
+                            {
+                                std::throw_with_nested(detail::ValueError(
+                                    detail::child_parameter_path(config.path_, name) +
+                                    ": field loading failed."));
+                            }
+                        }
+                        else if (config.contains(name))
+                        {
+                            if constexpr (!default_conversion)
+                                assign(config[name].template as<Member>(conversion));
+                            else if constexpr (detail::ReadableAs<Member, converter<Member>>)
+                                assign(config[name].template as<Member>());
+                            else
+                                assign(config[name].template as<Member>(
+                                    binding.template recursive_conversion<Member>(name)));
+                        }
+                    };
                 }
-            };
+                return add_field(std::move(declaration), std::move(access));
+            }
+            return *this;
         }
-        return add_field(std::move(declaration), std::move(access));
+        else
+            return *this;
     }
 
     /**
@@ -960,28 +1005,41 @@ class TaggedBinding
     template <std::derived_from<Base> T>
     TaggedBinding& add_case(std::string tag, RecordBinding<T> binding)
     {
-        // Reuse the schema's checks for duplicate tags and discriminator ownership.
-        auto candidate = schema_;
-        candidate.add_case(tag, binding.schema());
-        candidate.validate();
-        cases_.emplace(
-            std::move(tag),
-            Case{[binding, discriminator = discriminator_](
-                     Config config, const std::string& path) -> std::unique_ptr<Base>
-                 {
-                     auto payload = std::move(config).values();
-                     binding.remove_discriminator(payload, discriminator);
-                     return std::make_unique<T>(
-                         binding.construct_normalized(Config(std::move(payload)), path));
-                 },
-                 [binding](const Base& value)
-                 {
-                     const auto* concrete = dynamic_cast<const T*>(&value);
-                     if (!concrete)
-                         throw Error("Tagged binding kind does not match the concrete type");
-                     return binding.serialize_fields(*concrete);
-                 }});
-        schema_ = std::move(candidate);
+        static_assert(!std::is_abstract_v<T>,
+                      "tiny_schema: add_case<T>() requires a concrete, non-abstract case type");
+        if constexpr (!std::is_abstract_v<T>)
+        {
+            static_assert(std::is_constructible_v<T, T&&>,
+                          "tiny_schema: add_case<T>() must be able to move or copy the constructed "
+                          "case into owned storage");
+            if constexpr (std::is_constructible_v<T, T&&>)
+            {
+                // Reuse the schema's checks for duplicate tags and discriminator ownership.
+                auto candidate = schema_;
+                candidate.add_case(tag, binding.schema());
+                candidate.validate();
+                cases_.emplace(
+                    std::move(tag),
+                    Case{[binding, discriminator = discriminator_](
+                             Config config, const std::string& path) -> std::unique_ptr<Base>
+                         {
+                             auto payload = std::move(config).values();
+                             binding.remove_discriminator(payload, discriminator);
+                             return std::make_unique<T>(
+                                 binding.construct_normalized(Config(std::move(payload)), path));
+                         },
+                         [binding](const Base& value)
+                         {
+                             const auto* concrete = dynamic_cast<const T*>(&value);
+                             if (!concrete)
+                                 throw Error(
+                                     "Tagged binding kind does not match the concrete type");
+                             return binding.serialize_fields(*concrete);
+                         }});
+                schema_ = std::move(candidate);
+                return *this;
+            }
+        }
         return *this;
     }
 
@@ -1090,10 +1148,19 @@ class TaggedBinding
      */
     Config to_config(const Base& value) const
     {
-        const std::string tag{value.kind()};
-        auto payload = find_case(tag).serialize(value);
-        payload.emplace(discriminator_, to_value(tag));
-        return Config(payload, schema_);
+        constexpr bool valid_kind = requires { std::string(value.kind()); };
+        static_assert(valid_kind,
+                      "tiny_schema: tagged binding kind() must be callable on const Base& and "
+                      "return a string-compatible value");
+        if constexpr (valid_kind)
+        {
+            const std::string tag(value.kind());
+            auto payload = find_case(tag).serialize(value);
+            payload.emplace(discriminator_, to_value(tag));
+            return Config(payload, schema_);
+        }
+        else
+            throw Error("Invalid tagged binding discriminator");
     }
 
    private:

@@ -44,6 +44,13 @@ concept ValueConverterFor = requires(const Converter& conversion, ValueView view
 template <typename T, typename Read, typename Write>
 struct ValueConverter
 {
+    static_assert(std::is_invocable_r_v<T, const Read&, ValueView&>,
+                  "tiny_schema: make_converter<T>() reader must be callable as const with "
+                  "ValueView and return a value compatible with T");
+    static_assert(std::is_invocable_r_v<Value, const Write&, const T&>,
+                  "tiny_schema: make_converter<T>() writer must be callable as const with const T& "
+                  "and return a value compatible with Value");
+
     Read reader;
     Write writer;
     /**
@@ -55,7 +62,10 @@ struct ValueConverter
      */
     T read(ValueView view) const
     {
-        return std::invoke(reader, view);
+        if constexpr (std::is_invocable_r_v<T, const Read&, ValueView&>)
+            return std::invoke(reader, view);
+        else
+            throw Error("Invalid converter reader");
     }
     /**
      * @brief Invokes the stored writer to produce a schema value.
@@ -65,7 +75,10 @@ struct ValueConverter
      */
     Value write(const T& value) const
     {
-        return std::invoke(writer, value);
+        if constexpr (std::is_invocable_r_v<Value, const Write&, const T&>)
+            return std::invoke(writer, value);
+        else
+            throw Error("Invalid converter writer");
     }
 };
 
@@ -95,6 +108,33 @@ auto make_converter(Read read, Write write)
     return ValueConverter<T, Read, Write>{std::move(read), std::move(write)};
 }
 
+namespace detail
+{
+/** @internal @brief Keeps factory resolution deferred, with independent read/write state. */
+template <typename T, typename Factory>
+struct DeferredConverter
+{
+    Factory reader_factory;
+    Factory writer_factory;
+
+    T read(ValueView view) const
+    {
+        if constexpr (requires { accept_return<T>(std::invoke(reader_factory).read(view)); })
+            return std::invoke(reader_factory).read(view);
+        else
+            throw Error("Invalid deferred converter reader");
+    }
+
+    Value write(const T& value) const
+    {
+        if constexpr (requires { accept_return<Value>(std::invoke(writer_factory).write(value)); })
+            return std::invoke(writer_factory).write(value);
+        else
+            throw Error("Invalid deferred converter writer");
+    }
+};
+}  // namespace detail
+
 /**
  * @brief Resolves a converter only when reading or writing, allowing mutual recursion.
  * @tparam T Converted record type, explicit so its binding can be forward-declared.
@@ -107,11 +147,30 @@ auto make_converter(Read read, Write write)
  * @endcode
  */
 template <typename T, typename Factory>
-auto defer_converter(Factory factory)
+detail::DeferredConverter<T, Factory> defer_converter(Factory factory)
 {
-    return make_converter<T>(
-        [factory](ValueView view) -> T { return std::invoke(factory).read(view); },
-        [factory](const T& value) -> Value { return std::invoke(factory).write(value); });
+    if constexpr (!std::is_copy_constructible_v<Factory>)
+        static_assert(std::is_copy_constructible_v<Factory>,
+                      "tiny_schema: defer_converter<T>() factory must be copy constructible");
+    else if constexpr (!std::is_invocable_v<const Factory&>)
+        static_assert(std::is_invocable_v<const Factory&>,
+                      "tiny_schema: defer_converter<T>() factory must be callable as const with no "
+                      "arguments");
+    else if constexpr (!requires(const Factory& f, ValueView view) {
+                           detail::accept_return<T>(std::invoke(f).read(view));
+                       })
+        static_assert(
+            detail::always_false_v<Factory>,
+            "tiny_schema: defer_converter<T>() factory result must read ValueView into T");
+    else if constexpr (!requires(const Factory& f, const T& value) {
+                           detail::accept_return<Value>(std::invoke(f).write(value));
+                       })
+        static_assert(
+            detail::always_false_v<Factory>,
+            "tiny_schema: defer_converter<T>() factory result must write const T& into Value");
+    else
+        return {factory, factory};
+    throw Error("Invalid deferred converter factory");
 }
 
 namespace detail
@@ -171,9 +230,9 @@ Value to_value(const T& value, const Converter& conversion)
     {
         static_assert(detail::always_false_v<T>,
                       "tiny_schema: no value writer for this type and converter. Define "
-                      "converter<T>::write(), pass an explicit field converter (nested records use "
-                      "field(declaration, member, nested_binding)), or use "
-                      "bind<T>(schema).construct(...) for load-only records.");
+                      "converter<T>::write(const T&) const -> Value or pass a compatible converter "
+                      "(nested records use field(declaration, "
+                      "member(pointer).convert_with(nested_binding))).");
         return Value{Null{}};
     }
 }

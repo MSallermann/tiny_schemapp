@@ -421,11 +421,27 @@ struct converter<std::vector<T, Allocator>>
         requires detail::ReadableAs<T, Conversion>
     container_type read(ValueView view, const Conversion& conversion = {}) const
     {
-        const auto array = view.as_array();
-        container_type result;
-        result.reserve(array.size());
-        for (auto element : array) result.push_back(element.template as<T>(conversion));
-        return result;
+        constexpr bool default_policies = std::is_default_constructible_v<Allocator>;
+        static_assert(default_policies,
+                      "tiny_schema: vector reader requires default-constructible allocator and "
+                      "policy objects");
+        // Custom allocators may construct elements without an ordinary move/copy constructor.
+        constexpr bool insertable =
+            !std::is_same_v<Allocator, std::allocator<typename container_type::value_type>> ||
+            std::is_constructible_v<T, T&&>;
+        static_assert(insertable,
+                      "tiny_schema: vector reader with std::allocator requires elements "
+                      "constructible from their converted values");
+        if constexpr (default_policies && insertable)
+        {
+            const auto array = view.as_array();
+            container_type result;
+            result.reserve(array.size());
+            for (auto element : array) result.push_back(element.template as<T>(conversion));
+            return result;
+        }
+        else
+            throw Error("Invalid vector reader construction requirements");
     }
 
     /**
@@ -517,10 +533,27 @@ struct converter<std::map<std::string, T, Compare, Allocator>>
         requires detail::ReadableAs<T, Conversion>
     container_type read(ValueView view, const Conversion& conversion = {}) const
     {
-        container_type result;
-        for (auto entry : view.as_table())
-            result.emplace(std::string{entry.key}, entry.value.template as<T>(conversion));
-        return result;
+        constexpr bool default_policies =
+            std::is_default_constructible_v<Allocator> && std::is_default_constructible_v<Compare>;
+        static_assert(
+            default_policies,
+            "tiny_schema: map reader requires default-constructible allocator and policy objects");
+        // Custom allocators may construct elements without an ordinary move/copy constructor.
+        constexpr bool insertable =
+            !std::is_same_v<Allocator, std::allocator<typename container_type::value_type>> ||
+            std::is_constructible_v<T, T&&>;
+        static_assert(insertable,
+                      "tiny_schema: map reader with std::allocator requires elements constructible "
+                      "from their converted values");
+        if constexpr (default_policies && insertable)
+        {
+            container_type result;
+            for (auto entry : view.as_table())
+                result.emplace(std::string{entry.key}, entry.value.template as<T>(conversion));
+            return result;
+        }
+        else
+            throw Error("Invalid map reader construction requirements");
     }
 
     /**
@@ -563,12 +596,30 @@ struct converter<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
         requires detail::ReadableAs<T, Conversion>
     container_type read(ValueView view, const Conversion& conversion = {}) const
     {
-        const auto table = view.as_table();
-        container_type result;
-        result.reserve(table.size());
-        for (auto entry : table)
-            result.emplace(std::string{entry.key}, entry.value.template as<T>(conversion));
-        return result;
+        constexpr bool default_policies = std::is_default_constructible_v<Allocator> &&
+                                          std::is_default_constructible_v<Hash> &&
+                                          std::is_default_constructible_v<Equal>;
+        static_assert(default_policies,
+                      "tiny_schema: unordered_map reader requires default-constructible allocator "
+                      "and policy objects");
+        // Custom allocators may construct elements without an ordinary move/copy constructor.
+        constexpr bool insertable =
+            !std::is_same_v<Allocator, std::allocator<typename container_type::value_type>> ||
+            std::is_constructible_v<T, T&&>;
+        static_assert(insertable,
+                      "tiny_schema: unordered_map reader with std::allocator requires elements "
+                      "constructible from their converted values");
+        if constexpr (default_policies && insertable)
+        {
+            const auto table = view.as_table();
+            container_type result;
+            result.reserve(table.size());
+            for (auto entry : table)
+                result.emplace(std::string{entry.key}, entry.value.template as<T>(conversion));
+            return result;
+        }
+        else
+            throw Error("Invalid unordered_map reader construction requirements");
     }
 
     /**
