@@ -427,9 +427,8 @@ struct Field
         if (!m_type.holds<SingleType>() && !m_type.holds<ScalarType>())
             throw Error("The fluent `tensor` modifier can only be used on a scalar field");
 
-        std::vector<Extent> reversed(extents);
-        std::reverse(reversed.begin(), reversed.end());
-        for (const auto& extent : reversed) array(extent.size, true);
+        for (auto extent = extents.rbegin(); extent != extents.rend(); ++extent)
+            array(extent->size, true);
         return *this;
     }
 
