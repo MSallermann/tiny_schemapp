@@ -74,6 +74,8 @@ if(TINY_SCHEMA_BUILD_TESTS)
         tests/test_properties.cpp
         tests/test_conversion_callbacks.cpp
         tests/test_bindings.cpp
+        tests/test_initialization.cpp
+        tests/test_member_loading.cpp
         tests/test_converters.cpp
         tests/test_bounds.cpp
         tests/test_toml.cpp

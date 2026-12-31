@@ -104,7 +104,7 @@ TEST_CASE("Optional values use explicit null and compose with bindings")
 
     const auto child = bind<Child>().field(Field::Int("value"), &Child::value);
     const auto parent = bind<Parent>().field(Field::Table("child", child.schema()).optional(),
-                                             &Parent::child, child);
+                                             member(&Parent::child).convert_with(child));
     const auto restored = parent.from_config(
         Config(make_table({{"child", make_table({{"value", 3}})}}), parent.schema()));
     REQUIRE(restored.child.has_value());
@@ -163,12 +163,13 @@ TEST_CASE("local converters give the same type a different representation")
     {
         Point point;
     };
-    const auto members =
-        bind<Record>().field(Field::Table("point", point_schema), &Record::point, table_point);
+    const auto members = bind<Record>().field(Field::Table("point", point_schema),
+                                              member(&Record::point).convert_with(table_point));
     const auto properties = bind<Record>().field(
         Field::Table("point", point_schema),
-        [](const Record& value) -> const Point& { return value.point; },
-        [](Record& value, Point point) { value.point = point; }, table_point);
+        tiny_schema::property([](const Record& value) -> const Point& { return value.point; },
+                              [](Record& value, Point point) { value.point = point; })
+            .convert_with(table_point));
     CHECK(members.from_config(config).point.y == point.y);
     CHECK(properties.from_config(config).point.x == point.x);
     CHECK(properties.to_config(Record{point}).get<Point>("point", table_point).y == point.y);
@@ -199,8 +200,9 @@ TEST_CASE("container converters honor default and local element converters recur
 
     const auto point =
         bind<Point>().field(Field::Float("x"), &Point::x).field(Field::Float("y"), &Point::y);
-    const auto tables = bind<Record>().field(
-        Field::Map("points", Type::array(Type::table(point.schema()))), &Record::points, point);
+    const auto tables =
+        bind<Record>().field(Field::Map("points", Type::array(Type::table(point.schema()))),
+                             member(&Record::points).convert_with(point));
     const auto table_config = tables.to_config(Record{points});
     const Value encoded_tables = to_value(points, point);
     CHECK(ValueView(encoded_tables).as<Points>(point).at("a")[1].y == 4.0);
@@ -284,7 +286,7 @@ TEST_CASE("write-only domain converters compose in containers and record getters
     const auto binding =
         bind<Record>()
             .field(Field::Table("label", {Field::String("text")}),
-                   [](const Record& record) { return record.label; })
+                   tiny_schema::property([](const Record& record) { return record.label; }))
             .construct(
                 [](const Config& config)
                 { return Record{Label{config.get<Config>("label").get<std::string>("text")}}; });

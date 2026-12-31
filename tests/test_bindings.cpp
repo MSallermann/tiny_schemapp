@@ -8,6 +8,34 @@ using namespace tiny_schema;
 
 namespace
 {
+template <typename Binding, typename... Args>
+concept AcceptsField =
+    requires(Binding binding, Args... args) { binding.field(Field::Int("value"), args...); };
+
+struct MappingProbe
+{
+    int value = 0;
+    int get() const
+    {
+        return value;
+    }
+    void set(int n)
+    {
+        value = n;
+    }
+};
+
+// The public API has declarations, data-member shorthand, and named mappings.
+static_assert(AcceptsField<RecordBinding<MappingProbe>>);
+static_assert(AcceptsField<RecordBinding<MappingProbe>, decltype(&MappingProbe::value)>);
+static_assert(!AcceptsField<RecordBinding<MappingProbe>, decltype(&MappingProbe::get)>);
+static_assert(!AcceptsField<RecordBinding<MappingProbe>, decltype(&MappingProbe::get),
+                            decltype(&MappingProbe::set)>);
+static_assert(
+    !AcceptsField<RecordBinding<MappingProbe>, decltype(&MappingProbe::value), converter<int>>);
+static_assert(
+    !AcceptsField<RecordBinding<MappingProbe>, decltype(&MappingProbe::value), std::size_t>);
+
 struct MoleculeFrame
 {
     virtual ~MoleculeFrame() = default;
@@ -37,9 +65,9 @@ struct WaterFrame : MoleculeFrame
 auto three_atom_binding()
 {
     return bind<ThreeAtomFrame>()
-        .field(Field::Int("i").min(0), &ThreeAtomFrame::atoms, 0)
-        .field(Field::Int("j").min(0), &ThreeAtomFrame::atoms, 1)
-        .field(Field::Int("k").min(0), &ThreeAtomFrame::atoms, 2)
+        .field(Field::Int("i").min(0), element(&ThreeAtomFrame::atoms, 0))
+        .field(Field::Int("j").min(0), element(&ThreeAtomFrame::atoms, 1))
+        .field(Field::Int("k").min(0), element(&ThreeAtomFrame::atoms, 2))
         .construct(
             [](const Config& config)
             {
@@ -105,8 +133,8 @@ class Position
 auto position_binding()
 {
     return bind<Position>()
-        .field(Field::Float("x").min(0.0), &Position::x)
-        .field(Field::Float("y").min(0.0), &Position::y)
+        .field(Field::Float("x").min(0.0), tiny_schema::property(&Position::x))
+        .field(Field::Float("y").min(0.0), tiny_schema::property(&Position::y))
         .construct([](const Config& config)
                    { return Position{config.get<double>("x"), config.get<double>("y")}; });
 }
@@ -140,7 +168,7 @@ TEST_CASE("record binding round trips a non-default-constructible value")
     const auto copy = binding;
     CHECK(copy.from_config(config).atoms == restored.atoms);
     const auto invalid_index =
-        bind<ThreeAtomFrame>().field(Field::Int("i"), &ThreeAtomFrame::atoms, 3);
+        bind<ThreeAtomFrame>().field(Field::Int("i"), element(&ThreeAtomFrame::atoms, 3));
     CHECK_THROWS_AS(invalid_index.to_config(restored), Error);
 }
 
@@ -152,10 +180,10 @@ TEST_CASE("writable fields infer loading without constructor argument order")
         std::array<int, 3> atoms{};
     };
     const auto binding = bind<Frame>()
-                             .field(Field::Int("k").min(0), &Frame::atoms, 2)
+                             .field(Field::Int("k").min(0), element(&Frame::atoms, 2))
                              .field(Field::String("label"), &Frame::label)
-                             .field(Field::Int("i").min(0), &Frame::atoms, 0)
-                             .field(Field::Int("j").min(0), &Frame::atoms, 1);
+                             .field(Field::Int("i").min(0), element(&Frame::atoms, 0))
+                             .field(Field::Int("j").min(0), element(&Frame::atoms, 1));
     const auto config = binding.to_config(Frame{"sample", {4, 5, 6}});
     const auto copy = binding;
     const auto restored = copy.from_config(config);
@@ -163,19 +191,20 @@ TEST_CASE("writable fields infer loading without constructor argument order")
     CHECK(restored.atoms == std::array<int, 3>{4, 5, 6});
 
     const auto reordered = bind<Frame>()
-                               .field(Field::Int("j").min(0), &Frame::atoms, 1)
-                               .field(Field::Int("i").min(0), &Frame::atoms, 0)
+                               .field(Field::Int("j").min(0), element(&Frame::atoms, 1))
+                               .field(Field::Int("i").min(0), element(&Frame::atoms, 0))
                                .field(Field::String("label"), &Frame::label)
-                               .field(Field::Int("k").min(0), &Frame::atoms, 2);
+                               .field(Field::Int("k").min(0), element(&Frame::atoms, 2));
     CHECK(reordered.from_config(config).atoms == restored.atoms);
     CHECK(reordered.from_config(config).label == restored.label);
 
     const auto read_only =
-        bind<Frame>().field(Field::String("label"), [](const Frame& frame) { return frame.label; });
+        bind<Frame>().field(Field::String("label"),
+                            tiny_schema::property([](const Frame& frame) { return frame.label; }));
     CHECK_THROWS_AS(read_only.from_config(read_only.to_config(restored)), Error);
     const auto non_default = bind<WaterFrame>().field(Field::Int("oxygen"), &WaterFrame::oxygen);
     CHECK_THROWS_AS(non_default.from_config(non_default.to_config(WaterFrame{7})), Error);
-    const auto invalid_index = bind<Frame>().field(Field::Int("i"), &Frame::atoms, 3);
+    const auto invalid_index = bind<Frame>().field(Field::Int("i"), element(&Frame::atoms, 3));
     CHECK_THROWS_AS(
         invalid_index.from_config(Config(make_table({{"i", 1}}), invalid_index.schema())), Error);
 }
@@ -200,10 +229,12 @@ TEST_CASE("explicit field setters load properties through member functions or la
     };
     const auto binding =
         bind<Settings>()
-            .field(
-                Field::String("label"), [](const Settings& value) { return value.label; },
-                [](Settings& value, std::string label) { value.label = std::move(label); })
-            .field(Field::Int("count").min(1), &Settings::count, &Settings::set_count);
+            .field(Field::String("label"),
+                   tiny_schema::property([](const Settings& value) { return value.label; },
+                                         [](Settings& value, std::string label)
+                                         { value.label = std::move(label); }))
+            .field(Field::Int("count").min(1),
+                   tiny_schema::property(&Settings::count, &Settings::set_count));
     const auto copy = binding;
     const auto config = Config(make_table({{"count", 7}, {"label", "example"}}), binding.schema());
     const auto value = copy.from_config(config);
@@ -229,10 +260,11 @@ TEST_CASE("bindings convert domain members and properties with existing conversi
     const auto binding =
         bind<Measurement>()
             .field(Field::Table("distance", Distance::schema()), &Measurement::distance)
-            .field(
-                Field::Table("uncertainty", Distance::schema()),
-                [](const Measurement& value) -> const Distance& { return value.uncertainty; },
-                [](Measurement& value, Distance uncertainty) { value.uncertainty = uncertainty; });
+            .field(Field::Table("uncertainty", Distance::schema()),
+                   tiny_schema::property([](const Measurement& value) -> const Distance&
+                                         { return value.uncertainty; },
+                                         [](Measurement& value, Distance uncertainty)
+                                         { value.uncertainty = uncertainty; }));
     const auto saved = binding.to_config(Measurement{Distance{2.5}, Distance{0.1}});
     const auto restored = binding.from_config(saved);
     CHECK(restored.distance.value() == 2.5);
@@ -249,8 +281,9 @@ TEST_CASE("bindings convert domain members and properties with existing conversi
     // A domain wrapper can also be represented as a scalar through an explicit property.
     const auto scalar = bind<Measurement>().field(
         Field::Float("distance").min(0.0),
-        [](const Measurement& value) { return value.distance.value(); },
-        [](Measurement& value, double distance) { value.distance = Distance{distance}; });
+        tiny_schema::property([](const Measurement& value) { return value.distance.value(); },
+                              [](Measurement& value, double distance)
+                              { value.distance = Distance{distance}; }));
     const auto scalar_config = scalar.to_config(Measurement{Distance{3.5}, Distance{0.0}});
     CHECK(scalar_config.get<double>("distance") == 3.5);
     CHECK(scalar.from_config(scalar_config).distance.value() == 3.5);
@@ -282,9 +315,11 @@ TEST_CASE("explicit child bindings convert domain members and properties without
     {
         const auto position = position_binding();
         return bind<Particle>()
-            .field(Field::Table("origin", position.schema()), &Particle::origin, position)
-            .field(Field::Table("position", position.schema()), &Particle::position,
-                   &Particle::set_position, position);
+            .field(Field::Table("origin", position.schema()),
+                   member(&Particle::origin).convert_with(position))
+            .field(Field::Table("position", position.schema()),
+                   tiny_schema::property(&Particle::position, &Particle::set_position)
+                       .convert_with(position));
     }();
     const auto copy = binding;
     Particle particle;
@@ -451,7 +486,7 @@ TEST_CASE("tagged bindings convert nested polymorphic fields through the shared 
     };
     const auto frames = frame_binding();
     const auto scene = bind<Scene>().field(Field::Table("frames", frames.schema()).array(),
-                                           &Scene::frames, frames);
+                                           member(&Scene::frames).convert_with(frames));
     Scene original;
     original.frames.push_back(std::make_unique<ThreeAtomFrame>(1, 2, 3));
     original.frames.push_back(std::make_unique<WaterFrame>(4));
@@ -492,10 +527,11 @@ TEST_CASE("bindings load dynamic fixed and nested arrays through members and set
     };
     const auto binding =
         bind<Arrays>()
-            .field(
-                Field::Int("dynamic").min(0).array(),
-                [](const Arrays& value) -> const std::vector<int>& { return value.dynamic; },
-                [](Arrays& value, std::vector<int> items) { value.dynamic = std::move(items); })
+            .field(Field::Int("dynamic").min(0).array(),
+                   tiny_schema::property([](const Arrays& value) -> const std::vector<int>&
+                                         { return value.dynamic; },
+                                         [](Arrays& value, std::vector<int> items)
+                                         { value.dynamic = std::move(items); }))
             // Deliberately omit the schema extent to exercise the C++ fixed-size check.
             .field(Field::Int("fixed").array(), &Arrays::fixed)
             .field(Field::Int("pairs").array(2).array(), &Arrays::pairs)
@@ -528,8 +564,9 @@ TEST_CASE("bindings load tensors through members and setters with shape validati
         bind<Grid>().field(Field::Float("matrix").tensor({Extent::Dynamic, 2}), &Grid::matrix);
     const auto property = bind<Grid>().field(
         Field::Float("matrix").tensor({Extent::Dynamic, 2}),
-        [](const Grid& value) -> const Tensor<double, 2>& { return value.matrix; },
-        [](Grid& value, Tensor<double, 2> matrix) { value.matrix = std::move(matrix); });
+        tiny_schema::property([](const Grid& value) -> const Tensor<double, 2>&
+                              { return value.matrix; }, [](Grid& value, Tensor<double, 2> matrix)
+                              { value.matrix = std::move(matrix); }));
     const Grid input{Tensor<double, 2>{{2, 2}, {1.0, 2.0, 3.0, 4.0}}};
     const auto saved = binding.to_config(input);
     const auto restored = binding.from_config(saved);
@@ -570,11 +607,12 @@ TEST_CASE("bindings load maps and raw table fields including normalized defaults
     };
     const auto binding =
         bind<Tables>()
-            .field(
-                Field::Map("weights", Field::Float(no_name).min(0.0)),
-                [](const Tables& value) -> const std::map<std::string, double>&
-                { return value.weights; }, [](Tables& value, std::map<std::string, double> weights)
-                { value.weights = std::move(weights); })
+            .field(Field::Map("weights", Field::Float(no_name).min(0.0)),
+                   tiny_schema::property(
+                       [](const Tables& value) -> const std::map<std::string, double>&
+                       { return value.weights; },
+                       [](Tables& value, std::map<std::string, double> weights)
+                       { value.weights = std::move(weights); }))
             .field(Field::Map("groups", Field::Int(no_name).array()), &Tables::groups)
             .field(Field::Table("metadata",
                                 {Field::String("name"), Field::Int("version").default_value(1)}),
@@ -621,14 +659,16 @@ TEST_CASE("bindings recursively convert domain arrays and maps with methods or c
         bind<Domains>()
             .field(Field::Table("distances", Distance::schema()).array(), &Domains::distances)
             .field(Field::Map("distances_by_name", Distance::schema()), &Domains::distances_by_name)
-            .field(Field::Table("anchors", position.schema()).array(2), &Domains::anchors, position)
-            .field(
-                Field::Table("positions", position.schema()).array(),
-                [](const Domains& value) -> const std::vector<Position>&
-                { return value.positions; }, [](Domains& value, std::vector<Position> positions)
-                { value.positions = std::move(positions); }, position)
+            .field(Field::Table("anchors", position.schema()).array(2),
+                   member(&Domains::anchors).convert_with(position))
+            .field(Field::Table("positions", position.schema()).array(),
+                   tiny_schema::property([](const Domains& value) -> const std::vector<Position>&
+                                         { return value.positions; },
+                                         [](Domains& value, std::vector<Position> positions)
+                                         { value.positions = std::move(positions); })
+                       .convert_with(position))
             .field(Field::Map("groups", Type::array(Type::table(position.schema()))),
-                   &Domains::groups, position);
+                   member(&Domains::groups).convert_with(position));
     const Domains input{{Distance{1.5}, Distance{2.5}},
                         {{"a", Distance{3.5}}},
                         {Position{1.0, 2.0}, Position{3.0, 4.0}},
@@ -708,8 +748,9 @@ TEST_CASE("nested binding conversion enforces both field and converter constrain
         Child child;
     };
     const auto child = bind<Child>().field(Field::Int("value").min(2), &Child::value);
-    const auto parent = bind<Parent>().field(
-        Field::Table("child", Schema{Field::Int("value").max(8)}), &Parent::child, child);
+    const auto parent =
+        bind<Parent>().field(Field::Table("child", Schema{Field::Int("value").max(8)}),
+                             member(&Parent::child).convert_with(child));
     for (int bad : {1, 9})
     {
         const Value raw{make_table({{"child", make_table({{"value", bad}})}})};
@@ -719,4 +760,152 @@ TEST_CASE("nested binding conversion enforces both field and converter constrain
     const Value raw{make_table({{"child", make_table({{"value", 4}})}})};
     CHECK(parent.read(ValueView(raw)).child.value == 4);
     CHECK(ValueView(raw).as_table()["child"].as_table()["value"].as<int>() == 4);
+}
+
+TEST_CASE("named mappings own their policies and compose modifiers in either order")
+{
+    struct Amount
+    {
+        int value = 0;
+    };
+    struct Settings
+    {
+        Amount amount;
+    };
+    const auto conversion =
+        make_converter<Amount>([](ValueView view) { return Amount{view.as<int>()}; },
+                               [](const Amount& value) { return to_value(value.value); });
+    const auto original = member(&Settings::amount).convert_with(conversion);
+    const auto reader = [calls = 0](TableView input) mutable
+    { return Amount{input["offset"].as<int>() + ++calls}; };
+    const auto first = original.load_from(reader);
+    const auto second = member(&Settings::amount).load_from(reader).convert_with(conversion);
+    auto make_binding = [](auto mapping)
+    {
+        return bind<Settings>()
+            .field(Field::Int("offset").default_value(10))
+            .field(Field::Int("amount").optional(), mapping);
+    };
+    const auto a = make_binding(first);
+    const auto b = make_binding(second);
+    const Config input({}, a.schema());
+    CHECK(a.from_config(input).amount.value == 11);
+    const auto copy = a;
+    CHECK(a.from_config(input).amount.value == 12);
+    CHECK(copy.from_config(input).amount.value == 12);
+    CHECK(b.from_config(input).amount.value == 11);
+    CHECK(a.to_config(Settings{Amount{7}}).get<int>("amount") == 7);
+    CHECK(a.from_config(input).amount.value == 13);  // Writing does not call the reader.
+
+    const auto ordinary = make_binding(original);
+    CHECK(ordinary.from_config(input).amount.value == 0);
+    CHECK(
+        ordinary.from_config(input.with_values({{"amount", 4}}, ordinary.schema())).amount.value ==
+        4);
+    const auto replaced = make_binding(first.load_from([](TableView) { return Amount{99}; }));
+    CHECK(replaced.from_config(input).amount.value == 99);
+    CHECK(replaced.to_config(Settings{Amount{7}}).get<int>("amount") == 7);
+    struct Writer
+    {
+        Value write(const Amount& value) const
+        {
+            return to_value(value.value * 2);
+        }
+    };
+    const auto changed_writer = make_binding(first.convert_with(Writer{}));
+    CHECK(changed_writer.from_config(input).amount.value == 11);
+    CHECK(changed_writer.to_config(Settings{Amount{7}}).get<int>("amount") == 14);
+}
+
+TEST_CASE("property and element mappings compose conversion and config-aware loading")
+{
+    struct Amount
+    {
+        int value = 0;
+    };
+    struct Settings
+    {
+        Amount stored;
+        Amount fixed[2]{};
+        std::vector<Amount> dynamic = std::vector<Amount>(1);
+        Amount get() const
+        {
+            return stored;
+        }
+        void set(Amount value)
+        {
+            stored = value;
+        }
+    };
+    const auto conversion =
+        make_converter<Amount>([](ValueView view) { return Amount{view.as<int>()}; },
+                               [](const Amount& value) { return to_value(value.value); });
+    const auto binding =
+        bind<Settings>()
+            .field(Field::Int("input").default_value(6))
+            .field(Field::Int("property").optional(),
+                   property(&Settings::get, &Settings::set)
+                       .convert_with(conversion)
+                       .load_from([](TableView input) { return Amount{input["input"].as<int>()}; }))
+            .field(
+                Field::Int("fixed").optional(),
+                element(&Settings::fixed, 1)
+                    .load_from([](TableView input) { return Amount{input["input"].as<int>() + 1}; })
+                    .convert_with(conversion))
+            .field(Field::Int("dynamic").default_value(8),
+                   element(&Settings::dynamic, 0).convert_with(conversion));
+    const auto loaded = binding.from_config(Config({}, binding.schema()));
+    CHECK(loaded.stored.value == 6);
+    CHECK(loaded.fixed[0].value == 0);
+    CHECK(loaded.fixed[1].value == 7);
+    REQUIRE(loaded.dynamic.size() == 1);
+    CHECK(loaded.dynamic[0].value == 8);
+    const auto saved = binding.to_config(loaded);
+    CHECK(saved.get<int>("property") == 6);
+    CHECK(saved.get<int>("fixed") == 7);
+    CHECK(saved.get<int>("dynamic") == 8);
+    auto too_small = loaded;
+    too_small.dynamic.clear();
+    CHECK_THROWS_AS(binding.to_config(too_small), Error);
+    const auto out_of_bounds = bind<Settings>().field(
+        Field::Int("missing").optional(), element(&Settings::dynamic, 1)
+                                              .convert_with(conversion)
+                                              .load_from([](TableView) { return Amount{1}; }));
+    CHECK_THROWS_AS(out_of_bounds.from_config(Config({}, out_of_bounds.schema())), Error);
+}
+
+TEST_CASE("getter-only properties and const members support explicit writing policies")
+{
+    struct Immutable
+    {
+        const int value;
+        const int& get() const
+        {
+            return value;
+        }
+    };
+    struct Writer
+    {
+        Value write(int value) const
+        {
+            return to_value(value);
+        }
+    };
+    const auto binding =
+        bind<Immutable>()
+            .field(Field::Int("value"), member(&Immutable::value).convert_with(Writer{}))
+            .field(Field::Int("property"), property(&Immutable::get).convert_with(Writer{}))
+            .construct([](const Config& config) { return Immutable{config.get<int>("value")}; });
+    const auto saved = binding.to_config(Immutable{9});
+    CHECK(saved.get<int>("property") == 9);
+    CHECK(binding.from_config(saved).value == 9);
+
+    struct Mutable
+    {
+        int value = 0;
+    };
+    const auto readonly = bind<Mutable>().field(
+        Field::Int("value"),
+        property([](const Mutable& value) -> const int& { return value.value; }));
+    CHECK_THROWS_AS(readonly.from_config(readonly.to_config(Mutable{3})), Error);
 }

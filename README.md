@@ -8,7 +8,11 @@ Bindings define the schema and conversion together, without macros, reflection,
 or registration. They support nested tables, arrays, maps, tensors, and cross-field
 checks, and require no changes to your settings types.
 
-[API reference](docs/reference.md) · [Complete simulation example](examples/simulation.cpp)
+Custom converters let you load and save your own containers, domain objects, and
+matrix types. Define how a value is read and written, then use that converter in
+bindings, typed access, and value builders.
+
+[API reference](docs/reference.md) · [Custom converters and containers](#custom-converters-and-containers) · [Complete simulation example](examples/simulation.cpp)
 
 The public API lives in `tiny_schema`; TOML I/O lives in `tiny_schema::toml`.
 Namespaces named `detail` contain implementation helpers. See
@@ -80,8 +84,8 @@ int main()
         .field(Field::Float("temperature").greater_than(0.0).default_value(300.0),
                &Settings::temperature)
         .field(Field::Float("box").tensor({3, 3}), &Settings::box)
-        .field(Field::Table("output", output.schema()), &Settings::output, output)
-        .field(Field::Map("moves", move.schema()), &Settings::moves, move)
+        .field(Field::Table("output", output.schema()), member(&Settings::output).convert_with(output))
+        .field(Field::Map("moves", move.schema()), member(&Settings::moves).convert_with(move))
         .add_validator([](const Config& config) {
             if (config.get<Config>("output").get<std::int64_t>("every") >
                 config.get<std::int64_t>("steps"))
@@ -134,23 +138,96 @@ independently of declaration order. The same binding provides `schema()`,
 
 ### Other object layouts
 
-Member bindings construct `T{}` and assign the declared members. Missing optional
+By default, member bindings construct `T{}` and assign the declared members. Missing optional
 fields retain their initial values. For other object layouts, bindings support:
 
-- **Properties:** `.field(declaration, getter, setter)` reads and writes through
+- **Properties:** `.field(declaration, property(getter, setter))` reads and writes through
   member functions or lambdas.
-- **Indexed members:** `.field(declaration, &Frame::atoms, index)` binds one array
+- **Indexed members:** `.field(declaration, element(&Frame::atoms, index))` binds one array
   element, checking its bounds.
+- **Local conversion:** `.field(declaration, member(&T::value).convert_with(conversion))`
+  selects a converter or child binding.
+- **Config-aware loading:** `.field(declaration, member(&T::value).load_from(reader))`
+  loads one member from the surrounding normalized table, including sibling fields.
+  Combine it with `.convert_with(writer)` to select its serialization policy.
+- **Initialization before assignment:** `.initialize(factory)` receives a validated
+  `Config` and creates the starting object, then mapped assignments and `.load_from()`
+  readers run. Use it for types with constructor arguments or storage to prepare.
 - **Custom construction:** `.construct(factory)` receives a validated `Config`
   and replaces automatic member assignment.
+
+`.initialize()` and `.construct()` are mutually exclusive. See
+[custom construction](docs/reference.md#custom-construction) for their loading stages
+and a non-default-constructible example.
 
 Fields use the same converters as `Config::get<T>()` and value builders. See
 [bindings and domain types](docs/reference.md#bindings-and-domain-types) for
 complete examples and [field shapes](docs/reference.md#arrays-tensors-maps-and-tables)
 for container conversion. An existing schema can be mapped without repeating its
 declarations: `bind<T>(schema).field("name", &T::member)`.
+Use `.field(declaration)` to add an unmapped input, then map it by name if needed.
+The mapping modifiers also work on `property(...)` and `element(...)` and can be
+chained in either order. They return new mappings without changing the original.
+See [config-aware member loading](docs/reference.md#config-aware-member-loading)
+for alternate input sources and helper composition.
 
 The following examples use the same header and `using namespace tiny_schema;`.
+
+## Custom converters and containers
+
+The schema describes the input's shape and constraints; the converter constructs
+the C++ value your application uses. A converter can target a third-party type,
+an application-owned container, or a standard container without a built-in
+converter. It controls allocation, element insertion, and construction.
+
+For example, add support for `std::deque<int>` with two callbacks. Include `<deque>`:
+
+```cpp
+using AtomIds = std::deque<int>;
+
+auto atom_ids = make_converter<AtomIds>(
+    [](ValueView view) {
+        AtomIds ids;
+        for (auto item : view.as_array()) ids.push_back(item.as<int>());
+        return ids;
+    },
+    [](const AtomIds& ids) {
+        return make_array(ids.size(), [&](std::size_t i) { return ids[i]; });
+    });
+
+struct Frame { AtomIds atoms; };
+auto frame = bind<Frame>().field(
+    Field::Int("atoms").min(0).array(),
+    member(&Frame::atoms).convert_with(atom_ids));
+
+auto loaded = tiny_schema::toml::load("frame.toml", frame);
+tiny_schema::toml::write_file(loaded, "effective-frame.toml", frame);
+
+// The same converter works independently of a record binding.
+const Config saved = frame.to_config(loaded);
+auto ids = saved.get<AtomIds>("atoms", atom_ids);
+Value encoded = to_value(ids, atom_ids);
+```
+
+The matching `frame.toml` is:
+
+```toml
+atoms = [1, 4, 7]
+```
+
+For your own container, replace `push_back` and indexed access with its insertion
+and traversal operations. The container needs no schema methods or inheritance.
+A converter can also be a class with `read(ValueView) -> T` and
+`write(const T&) -> Value`; both operations are callable on a const converter.
+Use a local converter for a particular representation, or specialize
+`tiny_schema::converter<T>` to make it the default wherever `T` is used.
+
+Built-in arrays and maps compose element converters automatically. A custom
+container's converter defines its traversal and can delegate each element to
+another converter or binding. The reference includes a
+[complete application-owned container](docs/reference.md#external-and-local-converters),
+[reusable container adapters](docs/reference.md#composing-custom-containers-with-element-converters),
+and [matrix serialization helpers](docs/reference.md#serializing-tensors).
 
 ## Polymorphic bindings
 
@@ -223,51 +300,6 @@ type mismatches throw `tiny_schema::Error`.
 Types can also provide `schema()`, `from_config()`, and `to_config()` methods
 that delegate to a binding. The default domain converter uses those methods;
 see [domain types](docs/reference.md#domain-types).
-
-## Choose your own storage
-
-`config.get<T>(name)` reads into the type your application uses. Standard
-containers are defaults, not required storage types. To adapt a domain type
-without modifying it, specialize `tiny_schema::converter<T>` with two operations:
-
-```cpp
-template <>
-struct tiny_schema::converter<AtomList>
-{
-    AtomList read(tiny_schema::ValueView view) const
-    {
-        AtomList atoms;
-        for (auto item : view.as_array()) atoms.append(item.as<int>());
-        return atoms;
-    }
-
-    tiny_schema::Value write(const AtomList& atoms) const
-    {
-        return tiny_schema::make_array(atoms.size(),
-            [&](std::size_t i) { return atoms.at(i); });
-    }
-};
-
-auto atoms = config.get<AtomList>("atoms");
-```
-
-Here `AtomList` is an application type with `append`, `size`, and `at`; it needs
-no tiny_schema methods or standard container storage. The same converter works
-in `.field(Field::Int("atoms").array(), &Frame::atoms)` and `make_table`.
-
-For a local representation, pass a converter explicitly:
-`config.get<Output>("output", output)` or
-`.field(declaration, &Settings::output, output)`. A record binding is
-itself a converter; `make_converter<T>(read, write)` also creates one from lambdas.
-Converters compose through nested arrays and maps.
-
-For direct access, `config["atoms"].as_array()` and
-`config["options"].as_table()` provide checked, iterable views. Views borrow the
-config, which must outlive them. See [converters and views](docs/reference.md#reading-validated-values)
-for the complete contract and examples.
-
-Use `get<T>()` to select the destination type and `get<T>(name, conversion)`
-to supply a local converter.
 
 ## Use schemas directly
 

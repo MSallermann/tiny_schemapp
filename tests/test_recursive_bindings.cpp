@@ -86,7 +86,8 @@ const RecordBinding<Branch>& branch_binding()
 {
     static const auto binding =
         bind<Branch>(forest_schema())
-            .field("leaves", &Branch::leaves, defer_converter<Leaf>(leaf_binding))
+            .field("leaves",
+                   member(&Branch::leaves).convert_with(defer_converter<Leaf>(leaf_binding)))
             .field("label", &Branch::label);
     return binding;
 }
@@ -96,7 +97,8 @@ const RecordBinding<Leaf>& leaf_binding()
     static const auto binding =
         bind<Leaf>(forest_schema().definition("leaf"))
             .field("weight", &Leaf::weight)
-            .field("branches", &Leaf::branches, defer_converter<Branch>(branch_binding));
+            .field("branches",
+                   member(&Leaf::branches).convert_with(defer_converter<Branch>(branch_binding)));
     return binding;
 }
 }  // namespace
@@ -163,13 +165,14 @@ TEST_CASE("recursive binding properties and nested containers compose existing c
         int value = 0;
         std::vector<std::vector<Group>> groups;
     };
-    const auto binding = bind<Group>()
-                             .field(Field::Int("value"), &Group::value)
-                             .field(
-                                 Field::Array("groups", Schema::self).array().default_empty(),
-                                 [](const Group& group) -> const auto& { return group.groups; },
-                                 [](Group& group, std::vector<std::vector<Group>> groups)
-                                 { group.groups = std::move(groups); });
+    const auto binding =
+        bind<Group>()
+            .field(Field::Int("value"), &Group::value)
+            .field(Field::Array("groups", Schema::self).array().default_empty(),
+                   tiny_schema::property([](const Group& group) -> const auto&
+                                         { return group.groups; },
+                                         [](Group& group, std::vector<std::vector<Group>> groups)
+                                         { group.groups = std::move(groups); }));
     const auto saved = binding.to_config(Group{1, {{{2, {}}, {3, {}}}}});
     const auto restored = binding.from_config(saved);
     REQUIRE(restored.groups.size() == 1);
@@ -320,11 +323,10 @@ TEST_CASE("Automatic recursive property conversion composes vectors and fixed ar
     const auto binding =
         bind<Node>()
             .field(Field::Int("value"), &Node::value)
-            .field(
-                Field::Table("children", Schema::self).array(2).array().default_empty(),
-                [](const Node& n) -> const auto& { return n.children; },
-                [](Node& n, std::vector<std::array<Node, 2>> children)
-                { n.children = std::move(children); })
+            .field(Field::Table("children", Schema::self).array(2).array().default_empty(),
+                   tiny_schema::property([](const Node& n) -> const auto& { return n.children; },
+                                         [](Node& n, std::vector<std::array<Node, 2>> children)
+                                         { n.children = std::move(children); }))
             .add_validator([&](const Config&) { ++calls; });
     Node root;
     root.children.resize(1);

@@ -18,6 +18,8 @@ Unless shown otherwise, C++ snippets use `<tiny_schema++/tiny_schema.hpp>` and
 - [Schema options](#schema-options)
 - [Cross-field validation](#cross-field-validation)
 - [Reading validated values](#reading-validated-values)
+- [Custom converters and containers](#custom-converters-and-containers)
+- [Composing custom containers with element converters](#composing-custom-containers-with-element-converters)
 - [Domain types](#domain-types)
 - [Bindings and domain types](#bindings-and-domain-types)
 - [Recursive record bindings](#recursive-record-bindings)
@@ -48,6 +50,8 @@ Unless shown otherwise, C++ snippets use `<tiny_schema++/tiny_schema.hpp>` and
 Application code uses the first two namespaces. Customize conversion by specializing
 `tiny_schema::converter<T>` or passing a converter created with
 `tiny_schema::make_converter<T>`; neither requires using `detail`.
+See [custom converters and containers](#custom-converters-and-containers) for
+complete adapters and their use in bindings.
 
 The `impl/` headers split implementation by responsibility. Public declarations live
 there too, so a header's location does not determine API visibility: its namespace
@@ -651,7 +655,8 @@ inspect a borrowed value. Both use the same converters as binding fields.
 Defaults support scalars, `std::vector`, `std::array`, string-keyed `std::map` and
 `std::unordered_map`, `Tensor<T, Rank>`, `Value`, `Scalar`, and `Config`.
 Arrays and maps compose recursively. Standard containers are optional destination
-types, not a requirement for application storage:
+types, not a requirement for application storage. Add another destination with a
+[custom converter](#custom-converters-and-containers):
 
 ```cpp
 auto steps = config.get<int>("steps");
@@ -692,21 +697,79 @@ Keep that owner alive and do not replace its storage while using them. Creating
 a view directly from a temporary `Value`, or indexing a temporary `Config`, is
 rejected. Converter results should own their data; do not retain these views.
 
-### External and local converters
+### Creating a modified config
 
-The converter contract and callable adapters live in
-[`impl/value_converters.hpp`](../include/tiny_schema++/impl/value_converters.hpp).
-The supplied scalar, domain, and container defaults live in
-[`impl/default_value_converters.hpp`](../include/tiny_schema++/impl/default_value_converters.hpp).
-The public `schema.hpp` header includes both.
-
-A bidirectional converter provides two const operations: `read(ValueView) -> T` and
-`write(const T&) -> Value`. Specialize `tiny_schema::converter<T>` outside the
-application type for its default representation. No schema methods, inheritance,
-or global registration are required. For example, given an application-owned
-`AtomList` with `append(int)`, `size()`, and `at(index)`:
+`config.with_values(additions, destination_schema)` returns a new validated `Config`.
+The additions may be a `TableValue` or named entries using the same conversions as
+`make_table`:
 
 ```cpp
+auto config = frame_config.with_values(
+    {{"kind", "three_atom"}}, MoleculeFrameSettings::schema());
+```
+
+Matching top-level keys are replaced; other values are retained. Nested tables and
+arrays are replaced as whole values, rather than merged recursively. The complete
+result is validated against the explicit destination schema, including defaults,
+constraints, tagged-schema selection, and validators. Invalid results throw `Error`.
+The original config and additions remain unchanged. Empty additions still validate
+against the destination schema. Existing values, including defaults from the source
+config, remain present and must be accepted by that schema.
+
+Consuming a configuration with `std::move(config).values()` transfers its owned
+`TableValue`. Calling `values()` on a live lvalue borrows the table instead.
+
+## Custom converters and containers
+
+Converters connect the schema's values to application types. A destination can
+be a domain object, a container with its own storage API, or a third-party matrix.
+The converter chooses how to construct and populate it. `Field` and `Schema`
+describe the serialized representation independently of that choice.
+
+| Need | Extension |
+| --- | --- |
+| Map a record's named fields | `bind<T>()`, which is itself a converter. |
+| Define a local representation or capture construction parameters | `make_converter<T>(read, write)` or a converter object passed explicitly. |
+| Use the same representation by default wherever `T` appears | A specialization of `tiny_schema::converter<T>`, defined before first use. |
+
+The same converter serves `Config::get<T>()`, `ValueView::as<T>()`,
+`to_value(value, conversion)`, and binding mappings with `.convert_with(conversion)`.
+An external converter keeps the application type independent of tiny_schema.
+It may construct a non-default-constructible or move-only result.
+
+### External and local converters
+
+A bidirectional converter provides two const operations: `read(ValueView) -> T` and
+`write(const T&) -> Value`. Return types must match exactly. You can check both
+signatures with `ValueConverterFor<Conversion, T>`; the concept does not check
+schema compatibility or round-trip behavior. Reads only require `read()` and
+writes only require `write()`.
+
+Here is a complete application-owned container and its default converter.
+The container exposes insertion and indexed access; the converter supplies the
+array representation. Include `<cstddef>` and `<stdexcept>`:
+
+```cpp
+class AtomList
+{
+   public:
+    void append(int atom)
+    {
+        if (count_ == 4) throw std::length_error("At most four atoms fit");
+        atoms_[count_++] = atom;
+    }
+    std::size_t size() const { return count_; }
+    int at(std::size_t index) const
+    {
+        if (index >= count_) throw std::out_of_range("Atom index");
+        return atoms_[index];
+    }
+
+   private:
+    int atoms_[4]{};
+    std::size_t count_ = 0;
+};
+
 template <>
 struct tiny_schema::converter<AtomList>
 {
@@ -723,15 +786,37 @@ struct tiny_schema::converter<AtomList>
             [&](std::size_t i) { return atoms.at(i); });
     }
 };
+
+static_assert(ValueConverterFor<tiny_schema::converter<AtomList>, AtomList>);
 ```
 
-That specialization serves `config.get<AtomList>()`, `view.as<AtomList>()`,
-`to_value(atoms)`, `make_table({{"atoms", atoms}})`, and automatic binding fields.
-Declare it in a shared header before first use. Schema constraints remain explicit
-in `Field`; converters handle representation and construction. Reads require only `read()`;
-writes require only `write()`. The same rule applies when an explicit converter
-composes through nested containers. Converters are borrowed for a call, so these
-operations also accept noncopyable converter objects.
+Declare the specialization in a shared header before first use. It supplies
+`config.get<AtomList>("atoms")`, `view.as<AtomList>()`, `to_value(atoms)`,
+`make_table({{"atoms", atoms}})`, and ordinary binding fields:
+
+```cpp
+struct Frame { AtomList atoms; };
+auto frame = bind<Frame>().field(
+    Field::Int("atoms").min(0).array().max_elements(4), &Frame::atoms);
+
+auto loaded = tiny_schema::toml::load("frame.toml", frame);
+Config saved = frame.to_config(loaded);
+AtomList atoms = saved.get<AtomList>("atoms");
+Frame restored = frame.from_config(saved);
+```
+
+The matching `frame.toml` is:
+
+```toml
+atoms = [1, 4, 7]
+```
+
+The schema checks nonnegative IDs and the array length before constructing the
+container. `append()` also enforces capacity when the converter is used directly
+on a raw value. A custom type does not need iterators, `push_back()`, schema
+methods, or inheritance; its converter can use whichever operations it exposes.
+Built-in containers of this type, such as `std::vector<AtomList>`, automatically
+use the specialization for each element.
 
 Use a local converter when one type needs another representation. A converter
 object can be written directly, or assembled with `make_converter<T>(read, write)`:
@@ -751,13 +836,13 @@ Value saved = to_value(p, point);
 struct Particle { Point position; };
 auto particle = bind<Particle>().field(
     Field::Table("position", {Field::Float("x"), Field::Float("y")}),
-    &Particle::position, point);
+    member(&Particle::position).convert_with(point));
 ```
 
-Use `.field(field, getter, setter, conversion)` for properties. Local converters
-are owned by the binding and must be copyable. A local converter for the complete
-destination type takes precedence; otherwise it is applied recursively to the
-elements of vectors, fixed arrays, and string-keyed maps. The same rule applies
+Use `.field(field, property(getter, setter).convert_with(conversion))` for properties.
+Local converters are owned by the binding and must be copyable. A local converter
+for the complete destination type takes precedence; otherwise it is applied
+recursively to the elements of vectors, fixed arrays, and string-keyed maps. The same rule applies
 to `get<T>`, `as<T>`, and `to_value(value, conversion)`.
 
 A record binding implements this contract for its value type; a tagged binding
@@ -771,6 +856,110 @@ representations.
 Converters do not infer schemas. `Config` applies its explicit schema before
 extraction, and bindings validate their own schema on both conversion directions.
 Reading directly from a raw `ValueView` performs conversion checks only.
+
+`make_converter` stores its callbacks by value, and both must be callable through
+a const reference. Callbacks can capture construction parameters, an element
+binding, or application services. Captured references must outlive the converter
+and any binding that copies it. `get<T>()`, `as<T>()`, and `to_value()` borrow an
+explicit converter for the call and also accept noncopyable converter objects.
+Binding mappings own their policies, so those policies must be copyable.
+
+Readers borrow the input view and should return owning application values.
+Use the view's checked accessors to preserve locations in conversion errors;
+`ValueView::as<T>()` wraps other reader failures with the current path. A converter
+receives one selected value. For a member that depends on sibling fields, use
+[config-aware member loading](#config-aware-member-loading).
+
+The public `schema.hpp` header includes the converter contract and callable
+adapters from [`impl/value_converters.hpp`](../include/tiny_schema++/impl/value_converters.hpp)
+and the supplied implementations from
+[`impl/default_value_converters.hpp`](../include/tiny_schema++/impl/default_value_converters.hpp).
+
+### Composing custom containers with element converters
+
+There are two independent choices: how to construct the container and how to
+convert each element. The supplied vector, fixed-array, and map converters handle
+their traversal automatically. For another container, write that traversal and
+delegate elements with `item.as<Element>(conversion)` and
+`to_value(element, conversion)`.
+
+This application helper works for default-constructible containers exposing
+`value_type`, `push_back`, and iteration, including `std::deque` and `std::list`.
+It owns copies of the element policy. Other container APIs can use the same
+pattern with their own insertion and traversal methods:
+
+```cpp
+template <class Container, class ElementConversion>
+auto sequence_converter(ElementConversion conversion)
+{
+    using Element = typename Container::value_type;
+    return make_converter<Container>(
+        [conversion](ValueView view) {
+            Container result;
+            for (auto item : view.as_array())
+                result.push_back(item.template as<Element>(conversion));
+            return result;
+        },
+        [conversion](const Container& values) {
+            ArrayValue result;
+            for (const auto& value : values)
+                result.push_back(to_value(value, conversion));
+            return Value{std::move(result)};
+        });
+}
+```
+
+Use the `Point` type and local `point` converter from above. Include `<deque>`:
+
+```cpp
+using Points = std::deque<Point>;
+auto points = sequence_converter<Points>(point);
+
+struct Track { Points points; };
+auto track = bind<Track>().field(
+    Field::Table("points", {Field::Float("x"), Field::Float("y")}).array(),
+    member(&Track::points).convert_with(points));
+
+auto loaded = tiny_schema::toml::load("track.toml", track);
+Config saved = track.to_config(loaded);
+Points restored = saved.get<Points>("points", points);
+```
+
+The matching `track.toml` is:
+
+```toml
+[[points]]
+x = 1.0
+y = 2.0
+
+[[points]]
+x = 3.0
+y = 4.0
+```
+
+`points` converts the complete deque; its callbacks use `point` for each element.
+The helper also accepts a record binding or another container converter as its
+element policy. Empty sequences need no special case. Element reads use borrowed
+views, preserving array-index paths in diagnostics, and `push_back` can accept
+move-only results.
+
+The resulting converter composes inside the supplied containers too:
+
+```cpp
+using Groups = std::map<std::string, Points>;
+Groups groups{{"first", loaded.points}};
+Value encoded = to_value(groups, points);
+Groups restored_groups = ValueView(encoded).as<Groups>(points);
+```
+
+A generic `converter<Container<T>>` specialization can alternatively provide
+`read(ValueView, const ElementConversion&) -> Container<T>` and
+`write(const Container<T>&, const ElementConversion&) -> Value`. These overloads
+let `get<Container<T>>(name, element_conversion)` and `.convert_with(element_conversion)`
+pass the element policy into the specialization. Supply one-argument operations
+as well, or default the policy argument, for the default-converter path. Constrain
+each operation to the element conversions it supports. A converter for the complete
+container takes precedence over this element-policy route.
 
 ### Constructing application objects
 
@@ -826,28 +1015,6 @@ auto particle = config.get<Particle>("particle", particles);
 
 Validation runs before construction and leaves the source values unchanged.
 Passing the view's path preserves the full child location in validation errors.
-
-### Creating a modified config
-
-`config.with_values(additions, destination_schema)` returns a new validated `Config`.
-The additions may be a `TableValue` or named entries using the same conversions as
-`make_table`:
-
-```cpp
-auto config = frame_config.with_values(
-    {{"kind", "three_atom"}}, MoleculeFrameSettings::schema());
-```
-
-Matching top-level keys are replaced; other values are retained. Nested tables and
-arrays are replaced as whole values, rather than merged recursively. The complete
-result is validated against the explicit destination schema, including defaults,
-constraints, tagged-schema selection, and validators. Invalid results throw `Error`.
-The original config and additions remain unchanged. Empty additions still validate
-against the destination schema. Existing values, including defaults from the source
-config, remain present and must be accepted by that schema.
-
-Consuming a configuration with `std::move(config).values()` transfers its owned
-`TableValue`. Calling `values()` on a live lvalue borrows the table instead.
 
 ## Domain types
 
@@ -931,25 +1098,53 @@ as the [simulation example](../examples/simulation_settings.hpp) does.
 `bind<T>()` defines a local record mapping with `schema()`, `from_config(config)`,
 and `to_config(value)`. The schema is built from explicit `Field` declarations.
 Bindings own their callbacks and converters; no global registration is used.
-With `bind<T>(existing_schema)`, use `.field("name", accessor...)` to map a
+With `bind<T>(existing_schema)`, use `.field("name", mapping)` to map a
 declared field while preserving its type, constraints, defaults, and definitions.
-Every field form below accepts a name in place of a new `Field` declaration.
+Mapped fields accept a name in place of a new `Field` declaration.
 
-The supported field forms are:
+There are three field forms:
 
-| Declaration | Loading behavior |
+| Declaration | Purpose |
 | --- | --- |
-| `.field(field, &T::member)` | Assigns a writable scalar, container, tensor, table, or domain member from its named config value. |
-| `.field(field, &T::array_member, index)` | Assigns the indexed element, with bounds checking. |
-| `.field(field, getter, setter)` | Infers the conversion type from the getter and invokes the setter. |
-| `.field(field, &T::member, conversion)` | Uses a local converter (including a record binding), then assigns the member. |
-| `.field(field, getter, setter, conversion)` | Uses a local converter, then invokes the setter with the complete field value. |
-| `.field(field, getter)` | Serializes using the getter; a getter returning only a value requires custom construction for loading. |
+| `.field(declaration)` | Adds a schema field without mapping it to C++ storage. |
+| `.field(declaration, &T::value)` | Shorthand for a direct data-member mapping. |
+| `.field(declaration, mapping)` | Uses a mapping with named access and conversion policies. |
 
-Without a custom constructor, loading validates the entire config, creates `T{}`,
-and assigns the named fields. The mapping does not depend on declaration order.
-The parent must be default-constructible and all fields must support assignment.
-Missing optional fields retain their C++ defaults. Setters may be member functions
+Build a mapping with `member(&T::value)`, `property(getter, setter)`, or
+`element(&T::values, index)`. Each supports the same modifiers:
+
+```cpp
+.field(Field::Table("config", child.schema()).optional(),
+       member(&Settings::config)
+           .convert_with(child)
+           .load_from(reader))
+.field(Field::Int("count"), property(&Settings::count, &Settings::set_count))
+.field(Field::Int("first"), element(&Settings::values, 0))
+```
+
+`convert_with(conversion)` selects a local converter or child binding.
+`load_from(reader)` replaces loading with a callback over the surrounding config;
+the conversion policy still handles writing. Without modifiers, mappings use the
+value type's default converter or the recursive binding fallback. The modifiers
+can appear in either order. They return new mappings, leaving the original
+unchanged. Store or chain the returned mapping; adding a policy can change its
+C++ type. Applying a modifier again replaces only that policy.
+
+`property(getter)` is read-only and requires `construct()` for loading, as does a
+const data member. Getters must accept a const record. Indexed mappings check
+bounds during reading and writing and never resize the container; automatic
+loading needs an assignable element and enough storage in `T{}` or the object
+returned by `.initialize()`.
+
+Positional getter/setter, converter, and index arguments are not accepted by
+`field()`. Raw getters must be wrapped with `property(...)`.
+
+By default, loading validates the entire config, creates `T{}`, and assigns the
+named fields. `.initialize(factory)` supplies the starting object when `T{}` is
+unsuitable, then the same assignments run. Fields are matched by name; assignments
+run in mapping registration order. The record must be movable or copyable and all
+mapped fields must support assignment. Missing optional fields retain their initial
+C++ values. Setters may be member functions
 taking a value, or callables taking `(T&, value)`; no setter return value is used.
 Callbacks must be copyable.
 
@@ -982,7 +1177,7 @@ const auto children = saved.get<std::vector<TreeNode>>("children", mapping);
 When a member has no default converter, the binding supplies its own record
 conversion. This composes through supported vectors, fixed arrays, and maps,
 including nested containers. Getter/setter fields support the same fallback.
-An available default converter or an explicit converter argument takes precedence.
+An available default converter or a `convert_with()` policy takes precedence.
 No global registration occurs, so standalone `get<TreeNode>()` still needs the
 binding as its converter. Copies and moves use the receiving binding, without
 retaining a pointer to the original object.
@@ -1003,8 +1198,10 @@ values. The selected payload's root discriminator is removed before construction
 The optimization applies only when the reference resolves to the current binding's
 schema. Different child schemas, named definition copies, explicit converters, and
 default converters enforce their own contracts independently and can revisit
-descendants. A custom `construct()` callback receives an owning `Config`; copying
-subtrees and any explicit conversions in that callback have their usual cost.
+descendants. An `.initialize()` callback receives an owning `Config` for each node;
+recursive initialization copies normalized subtrees without rerunning validators.
+A custom `construct()` callback also receives an owning `Config`; copying subtrees
+and any explicit conversions in that callback have their usual cost.
 `read(ValueView(raw))` avoids a separate input `Config` validation. Use borrowed
 views when only traversing normalized values.
 
@@ -1063,7 +1260,7 @@ const RecordBinding<Branch>& branch_binding()
 {
     static const auto binding = bind<Branch>(forest_schema())
         .field("label", &Branch::label)
-        .field("leaves", &Branch::leaves, defer_converter<Leaf>(leaf_binding));
+        .field("leaves", member(&Branch::leaves).convert_with(defer_converter<Leaf>(leaf_binding)));
     return binding;
 }
 
@@ -1071,7 +1268,7 @@ const RecordBinding<Leaf>& leaf_binding()
 {
     static const auto binding = bind<Leaf>(forest_schema().definition("leaf"))
         .field("weight", &Leaf::weight)
-        .field("branches", &Leaf::branches, defer_converter<Branch>(branch_binding));
+        .field("branches", member(&Leaf::branches).convert_with(defer_converter<Branch>(branch_binding)));
     return binding;
 }
 ```
@@ -1128,11 +1325,136 @@ can each validate values; validators should not depend on prior calls.
 Config validation before conversion. A child binding still enforces its own
 schema independently of the containing field's schema.
 
+### Config-aware member loading
+
+Use a mapping's `.load_from(reader)` when one member depends on other entries in
+its surrounding configuration. The reader receives a borrowed `TableView` containing the complete
+normalized input and returns the member's exact C++ value type. Other members keep
+their ordinary assignment behavior:
+
+```cpp
+struct Options { int count = 0; };
+auto options = bind<Options>()
+    .field(Field::Int("legacy_count").optional())
+    .field(Field::Int("count").optional(),
+           member(&Options::count).load_from([](TableView input) {
+               return input[input.contains("count") ? "count" : "legacy_count"].as<int>();
+           }));
+```
+
+The one-argument `.field(declaration)` adds only a schema declaration. It is the
+incremental equivalent of an unmapped declaration supplied through `bind<T>(schema)`.
+It participates in validation and supplies no getter or assignment. It can later
+be mapped with `.field("legacy_count", mapping)`. Required unmapped fields
+need schema defaults if serialization is to succeed.
+
+A `load_from()` reader runs even when its own input key is absent. Mark that key
+optional when another input can supply its value. Missing required fields and
+malformed supplied fields fail validation before any reader runs. Defaults and
+schema validators also run first, so readers can use sibling defaults regardless
+of declaration order. The view reflects input values, not previously assigned
+C++ members. Views must not escape the callback.
+
+Combine `.convert_with(writer)` and `.load_from(reader)` to retain a child binding
+or local conversion for serialization. Without a conversion policy, writing uses
+the member's default converter or the ordinary recursive binding fallback.
+Properties use `property(getter, setter).load_from(reader)`; indexed elements use
+`element(pointer, index).load_from(reader)`. Readers are copied into the binding
+and may be mutable. With a custom reader, the conversion policy only needs to
+support writing.
+
+For example, an application can define its own helper that accepts either an
+inline child table or a TOML path:
+
+```cpp
+template <class Parent, class Child, class Owner>
+RecordBinding<Parent> with_file_source(
+    RecordBinding<Parent> binding, std::string key, Child Owner::* pointer,
+    RecordBinding<Child> child, std::string path_key)
+{
+    binding.field(Field::String(path_key).optional())
+        .field(Field::Table(key, child.schema()).optional(),
+               member(pointer)
+                   .convert_with(child)
+                   .load_from([child, key, path_key](TableView input) -> Child {
+                       if (input.contains(path_key)) {
+                           auto path = input[path_key].template as<std::optional<std::string>>();
+                           if (path)
+                               return tiny_schema::toml::load(*path, child);
+                       }
+                       return input[key].template as<Child>(child);
+                   }));
+    return binding;
+}
+```
+
+The helper returns an ordinary `RecordBinding<Parent>`. The path takes precedence
+when present and non-null; if neither input provides a child, loading throws.
+An invalid supplied inline table still fails validation even when a path exists.
+Use `add_validator()` if schema-only validation should also reject the absence
+of both alternatives. The helper itself performs file I/O only during member
+loading. Relative paths retain `toml::load()`'s working-directory semantics.
+
+By default, this helper writes the resolved child inline. To retain and write the
+path too, map the helper's declaration by name:
+
+```cpp
+// MyConfigSettings has a child member config and an optional<string> path_to_config.
+auto settings = with_file_source(bind<MyConfigSettings>(),
+    "config", &MyConfigSettings::config, bound_config, "path_to_config")
+    .field("path_to_config", &MyConfigSettings::path_to_config);
+```
+
+For a `bound_config` that binds a floating-point `value` and a string `name`,
+`input.toml` can supply the child inline:
+
+```toml
+[config]
+value = 1.5
+name = "example"
+```
+
+Alternatively, `input.toml` can reference a separate file:
+
+```toml
+path_to_config = "config.toml"
+```
+
+The referenced `config.toml` contains the child's fields at its root, without a
+`[config]` header:
+
+```toml
+value = 1.5
+name = "example"
+```
+
+Load either form with the same binding:
+
+```cpp
+auto loaded = tiny_schema::toml::load("input.toml", settings);
+```
+
+Input validation does not validate the C++ value returned by an arbitrary reader.
+The reader owns that value's invariants, just as a custom constructor does; the
+example uses the child binding for validation in either branch. Writing still
+uses the getter, writer, and schema normally, without calling the reader.
+`.initialize()` can create a non-default-constructible parent before these readers
+and ordinary assignments run. The same `with_file_source()` helper works with
+`bind<MyConfigSettings>().initialize(factory)` as its first argument.
+`construct()` replaces all automatic assignment, including `load_from()` readers.
+The destination member or property must be assignable when using `load_from()`.
+Generic callback failures
+include the field location and nested cause; sibling view errors retain their
+own paths, and TOML loading errors retain the filename.
+
 ### Arrays, tensors, maps, and tables
 
 The C++ member or getter type determines the conversion. `Field` defines
 the schema explicitly; a C++ container does not infer a field's constraints.
-Both direct member pointers and getter/setter pairs support these shapes:
+Both direct member pointers and getter/setter pairs support these shapes.
+[Custom converters and containers](#custom-converters-and-containers) extend this
+list to application storage types; the converter determines which serialized
+shape to declare.
 
 | C++ field type | Schema declaration | Conversion |
 | --- | --- | --- |
@@ -1143,6 +1465,7 @@ Both direct member pointers and getter/setter pairs support these shapes:
 | `std::map<std::string, double>` | `Field::Map("weights", Field::Float(no_name).min(0.0))` | String-keyed map; `std::unordered_map` is also supported. |
 | `TableValue` or `Config` | `Field::Table("options", options_schema)` | A normalized table, including defaults supplied by its schema. |
 | Domain type or container of domain types | `Field::Table(...)`, `.array()`, or `Field::Map(...)` | A default or local converter, including a record binding. |
+| Application or third-party container | Any shape chosen by its converter | `member(&T::value).convert_with(conversion)` or a default `converter<Container>` specialization. |
 
 For example:
 
@@ -1181,7 +1504,7 @@ Tensor elements can be numeric, boolean, or string scalars. Conversion checks ra
 constraints are also enforced. As with `Config::get<Tensor<T, Rank>>`, dimensions that cannot
 be observed after an empty dimension are returned as zero. The containing C++ type
 must initialize any `Tensor` or `Config` members itself to be default-constructible,
-as shown above for `matrix`, or provide a custom construction callback.
+as shown above for `matrix`, or use `.initialize()` to create the starting object.
 
 Conversion errors such as a fixed-array length mismatch or scalar range overflow
 throw `tiny_schema::Error`. Table schemas are applied before assignment, so nested
@@ -1228,8 +1551,8 @@ class Position
 };
 
 auto position = bind<Position>()
-    .field(Field::Float("x").min(0.0), &Position::x)
-    .field(Field::Float("y").min(0.0), &Position::y)
+    .field(Field::Float("x").min(0.0), property(&Position::x))
+    .field(Field::Float("y").min(0.0), property(&Position::y))
     .construct([](const Config& config) {
         return Position{config.get<double>("x"), config.get<double>("y")};
     });
@@ -1240,7 +1563,7 @@ struct Particle
 };
 
 auto particle = bind<Particle>()
-    .field(Field::Table("origin", position.schema()), &Particle::origin, position);
+    .field(Field::Table("origin", position.schema()), member(&Particle::origin).convert_with(position));
 
 Config saved = particle.to_config(Particle{Position{2.0, 3.0}});
 Particle restored = particle.from_config(saved);
@@ -1257,7 +1580,7 @@ For private properties, supply a getter, setter, and child binding instead:
 // Given const Position& Body::position() const and void Body::set_position(Position):
 auto body = bind<Body>()
     .field(Field::Table("position", position.schema()),
-           &Body::position, &Body::set_position, position);
+           property(&Body::position, &Body::set_position).convert_with(position));
 ```
 
 The same child binding can convert arrays and maps of the domain type, including
@@ -1272,14 +1595,73 @@ struct Scene
 };
 
 auto scene = bind<Scene>()
-    .field(Field::Table("points", position.schema()).array(), &Scene::points, position)
-    .field(Field::Map("landmarks", position.schema()), &Scene::landmarks, position);
+    .field(Field::Table("points", position.schema()).array(), member(&Scene::points).convert_with(position))
+    .field(Field::Map("landmarks", position.schema()), member(&Scene::landmarks).convert_with(position));
 ```
 
 For types with `from_config()` / `to_config()` methods, omit the child
 binding: automatic conversion recursively calls those methods at the domain leaves.
 
 ### Custom construction
+
+All loading paths apply the binding's schema, defaults, and validators first.
+Choose how the C++ object is created:
+
+| Policy | Creates the object | Runs mapped setters and `.load_from()` readers |
+| --- | --- | --- |
+| Default | `T{}` | Yes |
+| `.initialize(factory)` | `factory(const Config&)` | Yes |
+| `.construct(factory)` | `factory(const Config&)` | No |
+
+Use `.initialize()` for a type that needs constructor arguments but still has
+writable members. It supplies the starting object, then normal assignments run:
+
+```cpp
+struct Options
+{
+    explicit Options(int seed) : seed(seed) {}
+    int seed;
+    int count = 1;
+};
+
+auto options = bind<Options>()
+    .field(Field::Int("seed").default_value(17), &Options::seed)
+    .field(Field::Int("legacy_count").optional())
+    .field(Field::Int("count").optional(),
+           member(&Options::count).load_from([](TableView input) {
+               const auto key = input.contains("count") ? "count" : "legacy_count";
+               return input[key].as<int>();
+           }))
+    .initialize([](const Config& config) {
+        return Options{config.get<int>("seed")};
+    });
+
+const Config input(make_table({{"legacy_count", 4}}), options.schema());
+const auto loaded = options.from_config(input); // seed == 17, count == 4
+```
+
+The initializer sees all normalized values, including defaults, and can capture
+application dependencies. Its returned object must be movable or copyable; it
+need not be default-constructible or copy-assignable. Every mapped destination
+still needs to support assignment. An initializer can also prepare a container's
+size for `element()` mappings. Ordinary absent optional fields keep their values
+from the initialized object. Supplied fields and schema defaults overwrite those
+values; a `.load_from()` reader runs even when its optional field is absent.
+
+Initializers are copied into the binding, can be mutable, and run once for each
+record loaded. Registering them before or after fields has the same effect.
+Captured references must outlive the binding, and callbacks must not retain
+references to the temporary input `Config`. Initialization exceptions prevent
+member assignment and propagate through the normal loading diagnostics.
+Writing and schema-only validation do not invoke either construction factory.
+
+`.initialize()` and `.construct()` are mutually exclusive: registering both throws
+`Error` in either order. Repeating the same method replaces its previous factory.
+Empty callbacks are rejected; failed registration leaves the existing factory
+unchanged. `.construct()` remains useful for immutable or constructor-only
+objects, where the factory must assemble every field itself; it bypasses all
+mapped setters and `.load_from()` readers. Getter-only properties and const mapped
+members require this complete construction path.
 
 Domain values need not be represented as tables. A getter/setter pair can project
 a unit or identifier wrapper to a scalar, with the conversion written explicitly:
@@ -1288,14 +1670,11 @@ a unit or identifier wrapper to a scalar, with the conversion written explicitly
 // Measurement::distance is a Distance wrapper with value() and Distance(double).
 auto measurement = bind<Measurement>()
     .field(Field::Float("distance").min(0.0),
-           [](const Measurement& m) { return m.distance.value(); },
-           [](Measurement& m, double value) { m.distance = Distance{value}; });
+           property([](const Measurement& m) { return m.distance.value(); },
+                    [](Measurement& m, double value) { m.distance = Distance{value}; }));
 ```
 
-`.construct(callback)` replaces automatic field assignment. It receives a validated
-`Config` and must return `T`. Use it for immutable or non-default-constructible
-parents and for conversions not covered by automatic member assignment. Ordinary
-getters serialize through the same converters as `to_value`. Application storage
+Ordinary getters serialize through the same converters as `to_value`. Application storage
 representations can supply a converter and use automatic assignment, or use custom
 construction when the parent requires it.
 
@@ -1357,7 +1736,9 @@ the getter. Exceptions from the getter or conversion propagate to the caller.
 
 `to_value(value)` calls `converter<T>::write(value)`. The default implementations
 live in `default_value_converters.hpp`; applications can specialize `converter<T>`
-or pass a local converter to `to_value(value, conversion)`.
+or pass a local converter to `to_value(value, conversion)`. See
+[custom converters and containers](#custom-converters-and-containers) for adapters
+that use these builders to write application-owned storage.
 
 Conversion accepts `Value`, `Scalar`, `TableValue`, `Config`, scalar C++ values,
 and types with an external `converter<T>`. Objects providing `Config to_config() const`

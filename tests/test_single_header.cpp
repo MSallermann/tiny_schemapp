@@ -53,9 +53,27 @@ int main()
 
     struct Count
     {
+        explicit Count(int value) : value(value) {}
         int value;
     };
+    const auto derived_count =
+        bind<Count>()
+            .initialize([](const Config&) { return Count{0}; })
+            .field(Field::Int("legacy_count").optional())
+            .field(Field::Int("count").optional(),
+                   member(&Count::value)
+                       .load_from(
+                           [](TableView input)
+                           {
+                               return input[input.contains("count") ? "count" : "legacy_count"]
+                                   .as<int>();
+                           }));
+    const Config legacy_count(make_table({{"legacy_count", 5}}), derived_count.schema());
+    const auto resolved_count = derived_count.from_config(legacy_count);
+    if (resolved_count.value != 5 || derived_count.to_config(resolved_count).get<int>("count") != 5)
+        return 1;
     auto count = bind<Count>()
+                     .initialize([](const Config&) { return Count{0}; })
                      .field(Field::Int("count"), &Count::value)
                      .add_validator(
                          [](const Config& value)

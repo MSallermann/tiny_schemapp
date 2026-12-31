@@ -47,29 +47,270 @@ struct BindingSequence<std::array<T, N>>
 {
     using element_type = T;
 };
+
+struct DefaultConversion
+{
+};
+struct DefaultReader
+{
+};
+struct AssignThroughGetter
+{
+};
+struct NoSetter
+{
+};
 }  // namespace detail
+
+/**
+ * @brief Describes access, conversion, and loading for one value in a record binding.
+ *
+ * Create a mapping with member(), property(), or element(), store it with auto,
+ * and pass it to RecordBinding<T>::field(declaration, mapping). The declaration
+ * supplies the config key, serialized shape, constraints, and defaults; the mapping
+ * supplies access to the C++ value and its conversion policies. It does not declare
+ * a field schema or implement the read()/write() converter interface itself.
+ * Creating, modifying, or attaching a mapping does not invoke its callbacks.
+ *
+ * @tparam Getter Copyable data-member pointer or callable invoked on const T& when
+ *                writing. Its result, with references and cv-qualifiers removed,
+ *                defines the mapped value type M.
+ * @tparam Setter Copyable callable invoked with T& and a loaded M, or a factory's
+ *                internal policy for direct assignment or read-only access.
+ *                A callable setter may be mutable; its return value is ignored.
+ * @tparam Conversion Owned local converter, or the default-conversion policy.
+ *                    Explicit converter operations must be callable on const objects.
+ * @tparam Reader Owned callable accepting TableView and returning exactly M, or
+ *                the default policy that reads the field's own named value.
+ *                A custom reader may be mutable.
+ *
+ * @par Choosing access
+ * member(&T::value) accesses a data member, including one inherited from a base.
+ * property(getter, setter) uses member functions or callables. property(getter)
+ * provides read-only access. element(&T::values, index) accesses a checked index
+ * without resizing the container. Automatic loading needs T{} or an initialize()
+ * factory, and an assignable destination for every mapped field. Read-only
+ * properties and const members need RecordBinding::construct() to supply the record instead.
+ *
+ * @par Loading and writing
+ * Ordinary loading converts the field's named ValueView and assigns the result.
+ * An absent optional field keeps its C++ initial value; a schema default counts
+ * as present. Default conversion uses converter<M>, with the enclosing binding
+ * as a fallback for supported recursive members. convert_with() selects an
+ * explicit converter, including a child binding or an application container
+ * converter. Supported container converters can compose an element policy.
+ *
+ * load_from() replaces reading with a callback over the surrounding normalized
+ * TableView, retaining the selected writing policy. It runs even if this field's
+ * optional key is absent. Input validation, defaults, and schema validators all
+ * precede automatic assignment; a reader cannot rescue missing required fields
+ * or malformed input. It owns the invariants of the C++ value it returns.
+ *
+ * Saving invokes every mapped getter, including for optional fields, converts
+ * each result to Value, and validates the output through the binding's schema.
+ * It never calls a load_from() reader or an initialize() factory. An initialize()
+ * factory supplies the starting object before all mapped assignments and readers.
+ * RecordBinding::construct() replaces all automatic assignments and readers,
+ * while keeping the getters and writers.
+ * Validation and defaults still precede the constructor callback. Registering
+ * construct() before or after a mapping does not change this behavior.
+ *
+ * @par Ownership and modifiers
+ * Mappings own their accessors and policies by value. Policies used in a binding
+ * must be copyable, and captured references must outlive every mapping or binding
+ * that uses them. Input views are borrowed and must not escape a reader callback.
+ *
+ * convert_with() and load_from() are non-mutating: each returns a new mapping,
+ * potentially with a different C++ type. Store or chain the returned value;
+ * discarding it leaves the original unchanged. The modifiers work in either
+ * order. Reapplying one replaces only that policy, preserving access and the
+ * other policy. A stored mapping may be reused in independent field declarations.
+ *
+ * @code
+ * struct Count { int value = 0; };
+ * struct Settings { Count count; };
+ * const auto count_conversion = make_converter<Count>(
+ *     [](ValueView input) { return Count{input.as<int>()}; },
+ *     [](const Count& count) { return to_value(count.value); });
+ *
+ * const auto stored = member(&Settings::count).convert_with(count_conversion);
+ * const auto aliased = stored.load_from([count_conversion](TableView input) {
+ *     const auto key = input.contains("count") ? "count" : "legacy_count";
+ *     return input[key].as<Count>(count_conversion);
+ * });
+ * // 'stored' still uses ordinary named-field loading; 'aliased' uses the callback.
+ * const auto binding = bind<Settings>()
+ *     .field(Field::Int("legacy_count").optional())
+ *     .field(Field::Int("count").optional(), aliased);
+ * const Config input(make_table({{"legacy_count", 3}}), binding.schema());
+ * const auto settings = binding.from_config(input); // settings.count.value == 3
+ * const auto saved = binding.to_config(settings);  // Writes count = 3.
+ * // legacy_count is an unmapped input, so it is absent from saved.
+ * @endcode
+ * @see member, property, element, RecordBinding::field, make_converter
+ */
+template <typename Getter, typename Setter, typename Conversion = detail::DefaultConversion,
+          typename Reader = detail::DefaultReader>
+class FieldMapping
+{
+   public:
+    /** @internal @brief Prefer the member(), property(), and element() factories. */
+    FieldMapping(Getter getter, Setter setter = {}, Conversion conversion = {}, Reader reader = {})
+        : getter_(std::move(getter)),
+          setter_(std::move(setter)),
+          conversion_(std::move(conversion)),
+          reader_(std::move(reader))
+    {
+    }
+
+    /**
+     * @brief Returns a mapping using an owned local conversion policy.
+     * @tparam Policy Copyable converter type, inferred from conversion.
+     * @param conversion Converter for the complete mapped value M, or an element
+     *                   policy composed by a supported container converter. A
+     *                   record binding, tagged binding, or make_converter() result
+     *                   can be used wherever its converted type matches.
+     * @return A new mapping with this policy, preserving the getter, setter, and
+     *         any load_from() reader. The original mapping is unchanged.
+     *
+     * Automatic named-field loading needs read(ValueView) -> M, and saving needs
+     * write(const M&) -> Value, both callable through const references. Container
+     * composition may supply these operations for M from an element converter.
+     * A converter for the complete M takes precedence over element composition.
+     *
+     * With load_from(), only this policy's writer is used; the custom reader
+     * completely replaces its read operation. Read-only mappings used with
+     * construct() likewise need only writing. Schema declarations remain explicit:
+     * selecting a converter does not infer a field type or its constraints.
+     *
+     * Calling this again replaces the previous conversion policy. It may precede
+     * or follow load_from(); both orders select the same reading and writing policies.
+     */
+    template <typename Policy>
+        requires std::copy_constructible<Policy>
+    [[nodiscard]] auto convert_with(Policy conversion) const
+    {
+        return FieldMapping<Getter, Setter, Policy, Reader>{getter_, setter_, std::move(conversion),
+                                                            reader_};
+    }
+
+    /**
+     * @brief Returns a mapping that loads its value from the surrounding config.
+     * @tparam Callback Copyable callable type, inferred from reader; may be mutable.
+     * @param reader Callable accepting a borrowed TableView and returning exactly
+     *               the mapped type M, not a reference or merely a convertible type.
+     * @return A new mapping with this reader, preserving access and conversion.
+     *         The original mapping is unchanged; any previous reader is replaced.
+     *
+     * The destination must be writable: this modifier cannot make a const member
+     * or a getter-only property assignable. During automatic assignment the reader
+     * runs once for this mapping, even if its own optional key is absent. Missing
+     * required fields and malformed supplied values fail schema validation first.
+     *
+     * The view contains the complete normalized table, including sibling defaults,
+     * regardless of field assignment order. It reflects input values, not the
+     * contents of previously assigned C++ members. Views and references into them
+     * must not escape the callback. Schema validators have already run.
+     *
+     * The reader's result goes directly to the member or setter; the conversion
+     * policy's read operation is bypassed. The reader owns the returned object's
+     * invariants. No implicit serialization or validation of that C++ result is
+     * performed. A child binding may be used explicitly inside the callback when
+     * its conversion and validation are needed.
+     *
+     * An initialize() factory runs before the reader and all mapped assignments.
+     * Writing and schema-only validation do not invoke the reader. A construct()
+     * callback bypasses it along with all other automatic assignments, regardless
+     * of registration order; validation and defaults still precede construction.
+     * During loading, general reader/setter failures carry the field location and
+     * nested cause; checked view errors retain the path of the value that failed.
+     * May be combined with convert_with() in either order to select a writer.
+     */
+    template <typename Callback>
+        requires std::copy_constructible<Callback> && std::invocable<Callback&, TableView>
+    [[nodiscard]] auto load_from(Callback reader) const
+    {
+        return FieldMapping<Getter, Setter, Conversion, Callback>{getter_, setter_, conversion_,
+                                                                  std::move(reader)};
+    }
+
+   private:
+    template <typename>
+    friend class RecordBinding;
+    Getter getter_;
+    Setter setter_;
+    Conversion conversion_;
+    Reader reader_;
+};
+
+/**
+ * @brief Maps a data member of the bound type or an accessible base class.
+ * Writable members support automatic assignment; const members need construct().
+ */
+template <typename Member, typename Owner>
+    requires std::is_member_object_pointer_v<Member Owner::*>
+auto member(Member Owner::* pointer)
+{
+    return FieldMapping<Member Owner::*, detail::AssignThroughGetter>{pointer};
+}
+
+/**
+ * @brief Maps getter/setter member functions or callables.
+ * The getter accepts const T&; the setter accepts T& and the getter's value type.
+ * Omitting the setter creates a read-only property requiring construct() to load.
+ */
+template <typename Getter, typename Setter = detail::NoSetter>
+    requires std::copy_constructible<Getter> && std::copy_constructible<Setter>
+auto property(Getter getter, Setter setter = {})
+{
+    return FieldMapping<Getter, Setter>{std::move(getter), std::move(setter)};
+}
+
+/**
+ * @brief Maps one element of a data member supporting std::size() and operator[].
+ * Checks bounds when reading and writing; never resizes the container. Automatic
+ * loading requires an assignable lvalue element and a large enough container in
+ * T{} or the object returned by initialize().
+ */
+template <typename Member, typename Owner>
+    requires std::is_member_object_pointer_v<Member Owner::*>
+auto element(Member Owner::* pointer, std::size_t index)
+{
+    auto getter = [pointer, index](auto& value) -> decltype(auto)
+    {
+        auto& elements = value.*pointer;
+        if (index >= std::size(elements))
+            throw Error("Binding field index is outside the member's bounds");
+        return elements[index];
+    };
+    return FieldMapping<decltype(getter), detail::AssignThroughGetter>{std::move(getter)};
+}
 
 /**
  * @brief Explicit payload schema and bidirectional conversion for a record type.
  *
  * Create with bind<T>(), then declare named fields, or use bind<T>(schema)
- * and map existing fields by name. Without construct(), loading
- * creates T{} and assigns writable fields in declaration order; mapping uses names,
- * not constructor argument positions. Missing optional fields retain C++ defaults.
+ * and map existing fields by name. field(declaration) adds an unmapped declaration.
+ * Without construct(), loading creates T{} or calls initialize(), then assigns
+ * writable fields in mapping registration order; mapping uses names, not constructor
+ * argument positions. Missing optional fields retain their initial C++ values
+ * unless a load_from() reader is supplied; such readers always run.
  * Callbacks and converters are owned by value and must be copyable; captured
  * references must remain valid. No global registration occurs. read()/write()
  * also make the binding a converter for nested fields and Config::get<T>().
  * @tparam T Application record type; no inheritance or schema methods are required.
  *
- * Choose field(declaration, member) for direct storage, field(declaration, getter,
- * setter) for properties, and a converter overload for application-specific value
- * representations. Each declaration's name is its config key; the C++ member name
- * is independent. Fields can also name an existing schema declaration.
+ * Choose field(declaration, &T::member) for direct storage, or supply a mapping
+ * made with member(), property(), or element(). Mapping modifiers convert_with()
+ * and load_from() select conversion and reading policies. Each declaration's name
+ * is its config key, independent of the C++ member name. Fields can also name an
+ * existing schema declaration.
  * When no default converter exists, recursive members use this binding through the
  * ordinary container converters. Explicit converters take precedence.
  * Automatic recursion through vectors and fixed arrays reuses normalized child
  * values when their references resolve to this schema. Other schemas and explicit
- * converters retain their own validation; construct() retains its owning Config.
+ * converters retain their own validation. initialize() and construct() receive an
+ * owning Config; recursive initialization copies normalized subtrees without revalidation.
  * Fluent methods mutate this binding and return a reference to it.
  */
 template <typename T>
@@ -82,7 +323,7 @@ class RecordBinding
 
     /**
      * @brief Maps an existing table schema, including its named definitions.
-     * Use field("name", accessor...) to reuse declarations without duplicating them.
+     * Use field("name", mapping) to reuse declarations without duplicating them.
      * The complete schema is checked immediately, including reference termination.
      * Tagged roots need a tagged binding or a custom converter instead.
      */
@@ -94,68 +335,150 @@ class RecordBinding
     }
 
     /**
-     * @brief Declares a field using a member pointer or getter and default conversion.
-     * @tparam Getter Member pointer or copyable callable, inferred from getter.
-     * @param declaration New Field declaration, or a name in the supplied schema.
-     * @param getter Member pointer or callable accepting const T& when writing.
-     *               Its value type, with references and cv-qualifiers removed,
-     *               selects converter<Member>, falling back to this binding for recursion.
-     * @return This binding, for further field declarations or validators.
+     * @brief Adds a schema declaration without a getter or assignment operation.
+     * @param declaration New field, validated together with the existing schema.
+     * @return This binding, for further declarations or mappings.
      *
-     * A writable member pointer supports both directions. A callable also supports
-     * automatic loading if invoking it on T& returns an assignable lvalue reference
-     * and its value type has a default or recursive converter. A getter returning
-     * a value or a const reference supports serialization; supply construct() to
-     * load a record containing such a field, or use the getter/setter overload.
+     * Useful for auxiliary inputs consumed by load_from(), initialize(), or construct().
+     * Map it later with field("name", mapping) when it should also be stored/written.
+     * Unmapped fields are still validated. They produce no output, so required
+     * unmapped fields need schema defaults for serialization to succeed.
+     * @throws Error If the resulting schema is invalid, including duplicate names.
+     *               A rejected declaration leaves the binding unchanged.
+     */
+    RecordBinding& field(Field declaration)
+    {
+        auto candidate = schema_;
+        candidate.fields.push_back(std::move(declaration));
+        candidate.validate();
+        schema_ = std::move(candidate);
+        return *this;
+    }
+
+    /**
+     * @brief Shorthand for field(declaration, member(pointer)).
+     * @param declaration New Field or the name of an existing schema declaration.
+     * @param pointer Data member of T or an accessible base class.
+     */
+    template <typename Member, typename Owner>
+        requires std::is_member_object_pointer_v<Member Owner::*>
+    RecordBinding& field(detail::BindingField declaration, Member Owner::* pointer)
+    {
+        return field(std::move(declaration), member(pointer));
+    }
+
+    /**
+     * @brief Declares a field and maps its storage, conversion, and loading behavior.
+     * @param declaration New Field or the name of an existing schema declaration.
+     * @param mapping Owned mapping from member(), property(), or element().
+     * @return This binding, for chaining.
      *
-     * Loading without construct() starts with T{}, then assigns present fields by
-     * their declared names. An absent optional field keeps its C++ initial value;
-     * a schema default counts as present. Writing always invokes every getter.
-     * The getter is stored by value and must be callable on a const record.
-     * @throws Error If adding the declaration produces an invalid schema, including
-     *               a duplicate name. Accessors are not invoked by field().
+     * Default conversion uses converter<Member>, then the recursive binding fallback.
+     * convert_with() selects an explicit converter. load_from() replaces reading
+     * with a callback over the surrounding normalized table, retaining the writer.
+     * Ordinary loading skips absent optional fields; load_from() always runs.
+     * All validation precedes initialization and assignment. initialize() supplies
+     * the starting object; construct() replaces initialization and all assignments.
+     * Every mapped getter runs when writing, including for optional fields.
+     * @throws Error For invalid declarations, including duplicate or unknown names.
+     *               A rejected declaration leaves the binding unchanged.
      * @code
-     * struct Settings { int steps = 10; };
      * auto settings = bind<Settings>()
-     *     .field(Field::Int("iterations").min(0), &Settings::steps);
-     * // The config key is "iterations"; the member is Settings::steps.
-     *
-     * // A reference-returning getter can provide the same writable access:
-     * auto indirect = bind<Settings>().field(
-     *     Field::Int("iterations"),
-     *     [](auto& value) -> auto& { return value.steps; });
+     *     .field(Field::Int("count"), &Settings::count)
+     *     .field(Field::Table("child", child.schema()),
+     *            member(&Settings::child).convert_with(child))
+     *     .field(Field::Float("temperature"),
+     *            property(&Settings::temperature, &Settings::set_temperature))
+     *     .field(Field::Int("first"), element(&Settings::indices, 0));
      * @endcode
      */
-    template <typename Getter>
-    RecordBinding& field(detail::BindingField declaration, Getter getter)
+    template <typename Getter, typename Setter, typename Conversion, typename Reader>
+        requires std::invocable<const Getter&, const T&>
+    RecordBinding& field(detail::BindingField declaration,
+                         FieldMapping<Getter, Setter, Conversion, Reader> mapping)
     {
-        using Reference = std::invoke_result_t<Getter&, T&>;
-        using Member = std::remove_cvref_t<Reference>;
-        Access access;
-        access.get =
-            [getter, name = declaration.name()](const T& value, const RecordBinding& binding)
+        using Member = std::remove_cvref_t<std::invoke_result_t<const Getter&, const T&>>;
+        constexpr bool default_conversion = std::same_as<Conversion, detail::DefaultConversion>;
+        constexpr bool custom_reader = !std::same_as<Reader, detail::DefaultReader>;
+        constexpr bool assign_through_getter = std::same_as<Setter, detail::AssignThroughGetter>;
+        constexpr bool writable = []
         {
-            if constexpr (detail::WritableAs<Member, converter<Member>>)
+            if constexpr (assign_through_getter)
+            {
+                using Reference = std::invoke_result_t<const Getter&, T&>;
+                return std::is_lvalue_reference_v<Reference> &&
+                       std::is_assignable_v<Reference, Member>;
+            }
+            else
+                return std::invocable<Setter&, T&, Member>;
+        }();
+        static_assert(assign_through_getter || std::same_as<Setter, detail::NoSetter> || writable,
+                      "A property setter must accept the record and the getter's value type");
+        static_assert(!custom_reader || writable, "load_from() needs a writable mapping");
+        if constexpr (custom_reader)
+            static_assert(std::same_as<std::invoke_result_t<Reader&, TableView>, Member>,
+                          "load_from() must return the mapping's exact value type");
+
+        Access access;
+        access.get = [getter = mapping.getter_, conversion = mapping.conversion_,
+                      name = declaration.name()](const T& value, const RecordBinding& binding)
+        {
+            if constexpr (!default_conversion)
+                return to_value(std::invoke(getter, value), conversion);
+            else if constexpr (detail::WritableAs<Member, converter<Member>>)
                 return to_value(std::invoke(getter, value));
             else
                 return to_value(std::invoke(getter, value),
                                 binding.template recursive_conversion<Member>(name));
         };
-        if constexpr (std::is_lvalue_reference_v<Reference> &&
-                      std::is_assignable_v<Reference, Member> &&
-                      (detail::ReadableAs<Member, converter<Member>> ||
-                       detail::ReadableAs<Member, RecordBinding>))
+
+        constexpr bool readable =
+            custom_reader || (default_conversion ? (detail::ReadableAs<Member, converter<Member>> ||
+                                                    detail::ReadableAs<Member, RecordBinding>)
+                                                 : detail::ReadableAs<Member, Conversion>);
+        static_assert(assign_through_getter || std::same_as<Setter, detail::NoSetter> || readable,
+                      "A writable property needs a reader or a readable conversion policy");
+        if constexpr (writable && readable)
         {
-            access.set = [getter, name = declaration.name()](T& value, const TableView& config,
-                                                             const RecordBinding& binding)
+            access.set = [getter = std::move(mapping.getter_), setter = std::move(mapping.setter_),
+                          conversion = std::move(mapping.conversion_),
+                          reader = std::move(mapping.reader_),
+                          name = declaration.name()](T& value, const TableView& config,
+                                                     const RecordBinding& binding) mutable
             {
-                if (config.contains(name))
+                auto assign = [&](Member loaded)
                 {
-                    if constexpr (detail::ReadableAs<Member, converter<Member>>)
-                        std::invoke(getter, value) = config[name].template as<Member>();
+                    if constexpr (assign_through_getter)
+                        std::invoke(getter, value) = std::move(loaded);
                     else
-                        std::invoke(getter, value) = config[name].template as<Member>(
-                            binding.template recursive_conversion<Member>(name));
+                        std::invoke(setter, value, std::move(loaded));
+                };
+                if constexpr (custom_reader)
+                {
+                    try
+                    {
+                        assign(std::invoke(reader, config));
+                    }
+                    catch (const detail::ValueError&)
+                    {
+                        throw;
+                    }
+                    catch (...)
+                    {
+                        std::throw_with_nested(
+                            detail::ValueError(detail::child_parameter_path(config.path_, name) +
+                                               ": field loading failed."));
+                    }
+                }
+                else if (config.contains(name))
+                {
+                    if constexpr (!default_conversion)
+                        assign(config[name].template as<Member>(conversion));
+                    else if constexpr (detail::ReadableAs<Member, converter<Member>>)
+                        assign(config[name].template as<Member>());
+                    else
+                        assign(config[name].template as<Member>(
+                            binding.template recursive_conversion<Member>(name)));
                 }
             };
         }
@@ -163,186 +486,49 @@ class RecordBinding
     }
 
     /**
-     * @brief Binds a property using the getter's value type and its default converter.
-     * @tparam Getter Copyable getter callable or const member-function pointer.
-     * @tparam Setter Copyable setter callable or member-function pointer.
-     * @param declaration New Field declaration, or a name in the supplied schema.
-     * @param getter Invoked on const T& during serialization; its unqualified return
-     *               type selects the value type and converter<Member>.
-     * @param setter Invoked on T& and the converted value during automatic loading.
+     * @brief Supplies the starting object before automatic field assignment.
+     * @param initializer Copyable callable receiving const Config& and returning T.
+     *                    Replaces any previously installed initializer.
      * @return This binding, for chaining.
      *
-     * The setter is invoked as setter(T&, converted_value), or as a member function
-     * taking the value. Its return value is ignored. Missing optional fields skip it.
-     * Setters run in declaration order after validation and default insertion;
-     * construct() replaces this automatic assignment process entirely.
-     * Both callbacks are stored by value. Exceptions they throw during conversion
-     * may propagate unchanged when calling the binding directly.
-     * @throws Error If the resulting schema declaration is invalid.
+     * Defaults, schema validation, and validators run before the callback. Its
+     * returned object then receives every mapped assignment, including load_from()
+     * readers, in mapping registration order. Ordinary absent optional fields keep
+     * their initialized values; schema defaults count as present and are assigned.
+     * Registering initialize() before or after fields has the same effect.
+     *
+     * Use for non-default-constructible records with writable members, constructor
+     * dependencies, or storage that must be sized before element() assignments.
+     * T must be movable or copyable, and every mapped field must be assignable.
+     * Read-only mappings still need construct(). The initializer is owned by value;
+     * captured references must remain valid, and it must not retain config references.
+     * Writing and schema-only validation do not invoke it.
+     *
+     * initialize() and construct() are mutually exclusive. Rejected registration
+     * leaves the existing factory unchanged.
+     * @throws Error If the callback is empty or construct() is already installed.
      * @code
-     * struct Thermostat {
-     *     double temperature() const { return kelvin; }
-     *     void set_temperature(double value) { kelvin = value; }
-     *     double kelvin = 300.0;
+     * struct Settings {
+     *     explicit Settings(int seed) : seed(seed) {}
+     *     int seed;
+     *     int count = 0;
      * };
-     * auto thermostat = bind<Thermostat>().field(
-     *     Field::Float("temperature").greater_than(0.0),
-     *     &Thermostat::temperature, &Thermostat::set_temperature);
+     * auto settings = bind<Settings>()
+     *     .field(Field::Int("seed"), &Settings::seed)
+     *     .field(Field::Int("count"), &Settings::count)
+     *     .initialize([](const Config& config) {
+     *         return Settings{config.get<int>("seed")};
+     *     });
      * @endcode
      */
-    template <typename Getter, typename Setter>
-        requires std::invocable<Setter&, T&,
-                                std::remove_cvref_t<std::invoke_result_t<Getter&, const T&>>>
-    RecordBinding& field(detail::BindingField declaration, Getter getter, Setter setter)
+    RecordBinding& initialize(std::function<T(const Config&)> initializer)
     {
-        using Member = std::remove_cvref_t<std::invoke_result_t<Getter&, const T&>>;
-        if constexpr (ValueConverterFor<converter<Member>, Member>)
-            return field(std::move(declaration), std::move(getter), std::move(setter),
-                         converter<Member>{});
-        else
-        {
-            Access access;
-            access.get = [getter = std::move(getter), name = declaration.name()](
-                             const T& value, const RecordBinding& binding)
-            {
-                return to_value(std::invoke(getter, value),
-                                binding.template recursive_conversion<Member>(name));
-            };
-            access.set =
-                [setter = std::move(setter), name = declaration.name()](
-                    T& value, const TableView& config, const RecordBinding& binding) mutable
-            {
-                if (config.contains(name))
-                    std::invoke(setter, value,
-                                config[name].template as<Member>(
-                                    binding.template recursive_conversion<Member>(name)));
-            };
-            return add_field(std::move(declaration), std::move(access));
-        }
-    }
-
-    /**
-     * @brief Binds a property using an owned local converter for reading and writing.
-     * @tparam Getter Copyable getter accepting const T&.
-     * @tparam Setter Copyable setter accepting T& and the getter's value type.
-     * @tparam Conversion Copyable conversion policy, inferred from conversion.
-     * @param declaration New Field for the serialized value, or an existing field name.
-     * @param getter Provides the application value to serialize.
-     * @param setter Receives the converted application value when the key is present.
-     * @param conversion Reader and writer for the complete property, or an element
-     *                   converter composed through supported arrays and maps.
-     * @return This binding, for chaining.
-     *
-     * A converter for the entire property takes precedence over recursive element
-     * conversion. Record and tagged bindings can be supplied as converters too.
-     * The binding owns copies of all three objects; reference captures must outlive
-     * it. The field schema and the converter's own validation both apply. As with
-     * the default-converter setter overload, construct() bypasses the setter.
-     * @throws Error If the resulting schema declaration is invalid. Converters and
-     *               accessors run only when reading or writing a record.
-     * @code
-     * struct Length { double metres; };
-     * struct Segment { Length length{1.0}; };
-     * auto length = make_converter<Length>(
-     *     [](ValueView value) { return Length{value.as<double>()}; },
-     *     [](const Length& value) { return to_value(value.metres); });
-     * auto segment = bind<Segment>().field(
-     *     Field::Float("length").min(0.0),
-     *     [](const Segment& value) { return value.length; },
-     *     [](Segment& value, Length length) { value.length = length; }, length);
-     * @endcode
-     */
-    template <typename Getter, typename Setter, typename Conversion>
-        requires std::invocable<Setter&, T&,
-                                std::remove_cvref_t<std::invoke_result_t<Getter&, const T&>>>
-    RecordBinding& field(detail::BindingField declaration, Getter getter, Setter setter,
-                         Conversion conversion)
-    {
-        using Member = std::remove_cvref_t<std::invoke_result_t<Getter&, const T&>>;
-        Access access;
-        access.get = [conversion, getter = std::move(getter)](const T& value, const RecordBinding&)
-        { return to_value(std::invoke(getter, value), conversion); };
-        access.set = [conversion, setter = std::move(setter), name = declaration.name()](
-                         T& value, const TableView& config, const RecordBinding&) mutable
-        {
-            if (config.contains(name))
-                std::invoke(setter, value, config[name].template as<Member>(conversion));
-        };
-        return add_field(std::move(declaration), std::move(access));
-    }
-
-    /**
-     * @brief Binds a writable data member with a local conversion policy.
-     * @tparam Member Member value type, inferred from the member pointer.
-     * @tparam Owner Class declaring the member; T or an accessible base of T.
-     * @tparam Conversion Copyable policy supporting reads and writes for Member,
-     *                    directly or through supported container composition.
-     * @param declaration New Field for the serialized value, or an existing field name.
-     * @param member Writable data-member pointer. Reading assigns the converted
-     *               value to this member; writing borrows it from const T&.
-     * @param conversion Local converter or binding, copied into this binding.
-     * @return This binding, for chaining.
-     *
-     * Use this overload to adapt an external domain type without changing that
-     * type or specializing converter<T>. For a container member, an element
-     * binding can be supplied and is applied recursively. Absent optional entries
-     * retain the member's initial value; schema defaults are assigned normally.
-     * @throws Error If the resulting schema declaration is invalid.
-     * @code
-     * struct Child { int count = 0; };
-     * struct Parent { Child child; };
-     * auto child = bind<Child>().field(Field::Int("count"), &Child::count);
-     * auto parent = bind<Parent>().field(
-     *     Field::Table("child", child.schema()), &Parent::child, child);
-     * @endcode
-     */
-    template <typename Member, typename Owner, typename Conversion>
-        requires std::is_assignable_v<Member&, Member> && detail::ReadableAs<Member, Conversion> &&
-                 detail::WritableAs<Member, Conversion>
-    RecordBinding& field(detail::BindingField declaration, Member Owner::* member,
-                         Conversion conversion)
-    {
-        return field(
-            std::move(declaration), member, [member](T& value, Member child)
-            { value.*member = std::move(child); }, std::move(conversion));
-    }
-
-    /**
-     * @brief Maps one named config field to an element of an indexed data member.
-     * @tparam Member Member container type, inferred from member.
-     * @tparam Owner Class declaring the member; T or an accessible base of T.
-     * @param declaration New Field for this element, or an existing field name.
-     * @param member Pointer to a member supporting std::size() and operator[].
-     * @param index Zero-based element position, captured by value.
-     * @return This binding, for chaining.
-     *
-     * Works with C arrays, std::array, std::vector, and compatible application
-     * containers. The element uses its default converter. Automatic loading needs
-     * a writable lvalue element; the container must already be large enough in
-     * T{}. The binding never resizes it. Serialization also checks the actual size.
-     * A getter/setter overload can provide custom resizing or element conversion.
-     * @throws Error When adding an invalid declaration. Reading or writing throws
-     *               Error if index is outside the member's current bounds.
-     * @code
-     * struct Frame { int atoms[3]{}; };
-     * auto frame = bind<Frame>()
-     *     .field(Field::Int("i").min(0), &Frame::atoms, 0)
-     *     .field(Field::Int("j").min(0), &Frame::atoms, 1)
-     *     .field(Field::Int("k").min(0), &Frame::atoms, 2);
-     * @endcode
-     */
-    template <typename Member, typename Owner>
-    RecordBinding& field(detail::BindingField declaration, Member Owner::* member,
-                         std::size_t index)
-    {
-        return field(std::move(declaration),
-                     [member, index](auto& value) -> decltype(auto)
-                     {
-                         auto& elements = value.*member;
-                         if (index >= std::size(elements))
-                             throw Error("Binding field index is outside the member's bounds");
-                         return elements[index];
-                     });
+        if (!initializer)
+            throw Error("A binding initializer cannot be empty");
+        if (constructor_)
+            throw Error("A record binding cannot combine initialize() and construct()");
+        initializer_ = std::move(initializer);
+        return *this;
     }
 
     /**
@@ -352,9 +538,14 @@ class RecordBinding
      * @return This binding, for chaining.
      *
      * The callback receives a Config validated against this binding's schema and
-     * returns T. Use for immutable or non-default-constructible records. Getters
+     * returns T. Use for immutable records or a factory that handles every field.
+     * Use initialize() for a factory followed by mapped assignments. construct()
+     * bypasses every field setter and load_from() reader, regardless of registration order.
+     * Input validation and defaults still run first. Getters and conversion policies
      * still define serialization. The callback must not retain config references.
-     * @throws Error If the supplied callback is empty.
+     * construct() and initialize() are mutually exclusive. Rejected registration
+     * leaves the existing factory unchanged.
+     * @throws Error If the callback is empty or initialize() is already installed.
      * @code
      * struct Point { const double x; };
      * auto point = bind<Point>()
@@ -368,6 +559,8 @@ class RecordBinding
     {
         if (!constructor)
             throw Error("A binding constructor cannot be empty");
+        if (initializer_)
+            throw Error("A record binding cannot combine initialize() and construct()");
         constructor_ = std::move(constructor);
         return *this;
     }
@@ -405,7 +598,7 @@ class RecordBinding
      * @throws Error For a non-table, invalid data, or construction failure.
      *               Construction/accessor exceptions are nested with the record
      *               location; format_error() includes their original cause.
-     * The view is used only during the call. Custom constructors must not retain
+     * The view is used only during the call. Custom factories must not retain
      * references to their temporary Config. Config::get<T>(name, binding) and
      * nested binding fields call this operation; direct Config input uses from_config().
      */
@@ -453,11 +646,12 @@ class RecordBinding
     /**
      * @brief Validates and constructs a record without changing the source config.
      * @param config Source values; may have been normalized with a different schema.
-     * @return An owning T made by construct(), or T{} with named field assignments.
+     * @return An owning T made by construct(), or by initialize()/T{} followed by
+     *         named field assignments.
      * This binding's schema is applied even when config was already validated.
-     * Defaults and validators run before the constructor or setters are invoked.
-     * @throws Error On validation failure or when automatic construction is
-     *               unavailable and no construct() callback was supplied.
+     * Defaults and validators run before factories or setters are invoked.
+     * @throws Error On validation failure, or if loading requires a missing
+     *               initialize()/construct() callback or an unassignable mapping.
      * @note User callback exceptions may propagate unchanged.
      */
     T from_config(const Config& config) const
@@ -471,7 +665,7 @@ class RecordBinding
      * @param value Source record, borrowed while its getters and converters run.
      * @return An independent Config containing the normalized payload.
      * Every field is written, including optional fields; optional() controls input
-     * absence and does not suppress a getter. Custom construct() callbacks are not
+     * absence and does not suppress a getter. initialize()/construct() callbacks are not
      * involved in serialization. Cross-field validators also apply to this output.
      * @throws Error On invalid output. Getter/converter exceptions may propagate.
      */
@@ -491,6 +685,9 @@ class RecordBinding
     {
         if (constructor_)
             return constructor_(validated);
+        if (initializer_)
+            return construct_and_assign(TableView(validated.values(), path),
+                                        [&] { return initializer_(validated); });
         return construct_normalized(TableView(validated.values(), path));
     }
 
@@ -498,21 +695,40 @@ class RecordBinding
     // continue through the owning Config overload above.
     T construct_normalized(const TableView& validated) const
     {
-        if constexpr (std::default_initializable<T>)
+        return construct_and_assign(
+            validated,
+            []() -> T
+            {
+                if constexpr (std::default_initializable<T>)
+                    return T{};
+                else
+                    throw Error(
+                        "A record binding without a default constructor needs an "
+                        "initialize() or construct() callback");
+            });
+    }
+
+    // Both initialization policies use the same assignment pipeline. Check the
+    // mappings before invoking a factory that may have application side effects.
+    template <typename Factory>
+    T construct_and_assign(const TableView& validated, Factory factory) const
+    {
+        if constexpr (std::is_move_constructible_v<T>)
         {
             for (const auto& access : accessors_)
                 if (!access.set)
                     throw Error(
                         "A record binding with fields that cannot be assigned automatically "
                         "needs a construct callback");
-            T value{};
+            T value = factory();
             for (const auto& access : accessors_) access.set(value, validated, *this);
             return value;
         }
         else
         {
             throw Error(
-                "A record binding without a default constructor needs a construct callback");
+                "Automatic member assignment needs a movable or copyable record; "
+                "use a construct() callback instead");
         }
     }
 
@@ -548,6 +764,9 @@ class RecordBinding
             const auto table = view.as_table();
             try
             {
+                if (binding.initializer_)
+                    return binding.construct_normalized(view.as<Config>(),
+                                                        std::string{view.path()});
                 return binding.construct_normalized(table);
             }
             catch (...)
@@ -656,13 +875,15 @@ class RecordBinding
 
     Schema schema_;
     std::vector<Access> accessors_;
+    std::function<T(const Config&)> initializer_;
     std::function<T(const Config&)> constructor_;
 };
 
 /**
  * @brief Starts a local record binding; T needs no tiny_schema methods.
- * @tparam T Record type. Automatic loading requires T{} and writable fields;
- *           use construct() for other construction policies.
+ * @tparam T Record type. Automatic loading requires T{} or initialize(), a movable
+ *           or copyable record, and writable fields. Use construct() to supply the
+ *           complete record without assignment.
  * @return An empty binding by value. Store the result of the fluent expression
  *         with auto; callbacks and declarations belong to that binding.
  * @code
