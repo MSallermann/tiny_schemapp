@@ -31,7 +31,8 @@ TEST_CASE("Deep copies detach shared tables and nested array types")
 
     copied_child->fields[0].default_value(2);
     CHECK(Config({}, original).get<Config>("left").get<int>("count") == 1);
-    const Config config(make_table({{"rows", ArrayValue{ArrayValue{TableValue{}}}}}), copy);
+    const Config config(make_table({{"rows", ArrayValue{Value{ArrayValue{Value{TableValue{}}}}}}}),
+                        copy);
     CHECK(config.get<Config>("left").get<int>("count") == 2);
     CHECK(config.get<Config>("right").get<int>("count") == 2);
     CHECK(config["rows"].as_array()[0].as_array()[0].as_table()["count"].as<int>() == 2);
@@ -182,13 +183,13 @@ TEST_CASE("Deep copies own defaults and metadata and copy validators without run
 
 TEST_CASE("Deep copies do not validate or repair incomplete declarations")
 {
-    Schema original{Field::Int("duplicate"), Field::Int("duplicate"),
-                    Field{"tagged", Type::tagged("kind", {{"unfinished", nullptr}})}};
+    Schema original{Field::Int("duplicate"), Field::Int("duplicate")};
+    original.tagged = TaggedTableType{"kind", {{"unfinished", nullptr}}};
     original.definitions.emplace("unfinished", nullptr);
     const auto copy = original.deep_copy();
-    CHECK(copy.fields.size() == 3);
+    CHECK(copy.fields.size() == 2);
     CHECK_FALSE(copy.definitions.at("unfinished"));
-    CHECK_FALSE(copy.fields[2].m_type.get<TaggedTableType>().alternatives.at("unfinished"));
+    CHECK_FALSE(copy.tagged->alternatives.at("unfinished"));
     CHECK_THROWS_AS(copy.validate(), Error);
 }
 

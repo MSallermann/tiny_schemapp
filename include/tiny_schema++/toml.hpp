@@ -112,6 +112,7 @@ inline TableValue from_file(const std::string_view filename)
  * @param filename TOML input path, relative to the working directory if not absolute.
  * @param schema Contract applied to the parsed root table before conversion.
  * @param conversion Borrowed read policy for the whole T or supported container elements.
+ * @param context Borrowed per-call application options; forwarded to nested conversion.
  * @return The converted T. Custom converters must not retain references to the
  *         temporary parsed/normalized values after this call returns.
  * @throws Error On parsing, validation, or conversion failure, nesting the cause
@@ -126,13 +127,14 @@ inline TableValue from_file(const std::string_view filename)
  */
 template <typename T, typename Conversion = converter<T>>
     requires tiny_schema::detail::ReadableAs<T, Conversion>
-T load(std::string_view filename, const Schema& schema, const Conversion& conversion = {})
+T load(std::string_view filename, const Schema& schema, const Conversion& conversion = {},
+       const ReadContext& context = {})
 {
     try
     {
         Config config(from_file(filename), schema);
         const Value value{std::move(config).values()};
-        return ValueView(value).template as<T>(conversion);
+        return ValueView(value).template as<T>(conversion, context);
     }
     catch (...)
     {
@@ -141,10 +143,19 @@ T load(std::string_view filename, const Schema& schema, const Conversion& conver
     }
 }
 
+/** @brief Loads with an explicit schema, default conversion, and application context. */
+template <typename T>
+    requires tiny_schema::detail::ReadableAs<T, converter<T>>
+T load(std::string_view filename, const Schema& schema, const ReadContext& context)
+{
+    return load<T>(filename, schema, converter<T>{}, context);
+}
+
 /**
  * @brief Loads a domain type that supplies a static schema() method.
  * @tparam T Type with T::schema() convertible to Schema and a default readable converter<T>.
  * @param filename Input TOML path.
+ * @param context Borrowed per-call application options passed to the domain reader.
  * @return T after validation with T::schema() and reading through converter<T>.
  * @throws Error For failures inside the explicit-schema load operation, with filename
  *               and nested cause. Exceptions from evaluating T::schema() propagate.
@@ -154,9 +165,9 @@ template <typename T>
     requires tiny_schema::detail::ReadableAs<T, converter<T>> && requires {
         { T::schema() } -> std::convertible_to<Schema>;
     }
-T load(std::string_view filename)
+T load(std::string_view filename, const ReadContext& context = {})
 {
-    return load<T>(filename, T::schema());
+    return load<T>(filename, T::schema(), converter<T>{}, context);
 }
 
 namespace detail
@@ -167,12 +178,12 @@ namespace detail
  * This path has no independent caller-supplied schema to apply before conversion.
  */
 template <typename Binding>
-auto load_binding(std::string_view filename, const Binding& binding)
+auto load_binding(std::string_view filename, const Binding& binding, const ReadContext& context)
 {
     try
     {
         const Value value{from_file(filename)};
-        return binding.read(ValueView(value));
+        return binding.read(ValueView(value), context);
     }
     catch (...)
     {
@@ -188,6 +199,7 @@ auto load_binding(std::string_view filename, const Binding& binding)
  * @param filename Input TOML path.
  * @param binding Record binding, borrowed for the call; supplies fields, defaults,
  *                validators, converters, and the construction policy.
+ * @param context Borrowed per-call application options; forwarded to nested conversion.
  * @return An owning T; no explicit load<T> argument is needed.
  * @throws Error On file, schema, value, or construction failure, with filename and nested cause.
  * Root validators run once in this operation. Nested bindings still enforce their
@@ -197,9 +209,9 @@ auto load_binding(std::string_view filename, const Binding& binding)
  * @endcode
  */
 template <typename T>
-T load(std::string_view filename, const RecordBinding<T>& binding)
+T load(std::string_view filename, const RecordBinding<T>& binding, const ReadContext& context = {})
 {
-    return detail::load_binding(filename, binding);
+    return detail::load_binding(filename, binding, context);
 }
 
 /**
@@ -208,6 +220,7 @@ T load(std::string_view filename, const RecordBinding<T>& binding)
  * @tparam Storage Adapter used by the binding to wrap concrete payloads.
  * @param filename Input TOML path; the root must contain the binding's discriminator.
  * @param binding Tagged binding with at least one payload case, borrowed for the call.
+ * @param context Borrowed per-call application options; forwarded to nested conversion.
  * @return The selected payload in the binding's ValueType storage.
  * @throws Error On file/conversion failure, including missing or unknown tags;
  *               filename and the nested cause are preserved.
@@ -215,9 +228,10 @@ T load(std::string_view filename, const RecordBinding<T>& binding)
  * construction receives the normalized fields with the discriminator removed.
  */
 template <typename ValueType, typename Storage>
-ValueType load(std::string_view filename, const TaggedBinding<ValueType, Storage>& binding)
+ValueType load(std::string_view filename, const TaggedBinding<ValueType, Storage>& binding,
+               const ReadContext& context = {})
 {
-    return detail::load_binding(filename, binding);
+    return detail::load_binding(filename, binding, context);
 }
 
 /**
@@ -297,6 +311,7 @@ inline ::toml::table to_table(const TableValue& values)
  * @tparam Conversion Write policy, inferred or defaulting to converter<T>.
  * @param value Source object, borrowed during conversion.
  * @param conversion Local writer or binding; its output must be a table Value.
+ * @param context Borrowed per-call application options; forwarded to nested conversion.
  * @return A ::toml::table suitable for further toml++ processing.
  * @throws Error If the converter produces a scalar/array root. Other converter
  *               exceptions propagate unchanged; a binding also validates its output.
@@ -304,9 +319,9 @@ inline ::toml::table to_table(const TableValue& values)
  */
 template <typename T, typename Conversion = converter<T>>
     requires(tiny_schema::detail::WritableAs<T, Conversion>)::toml::table
-to_table(const T& value, const Conversion& conversion = {})
+to_table(const T& value, const Conversion& conversion = {}, const WriteContext& context = {})
 {
-    const auto encoded = to_value(value, conversion);
+    const auto encoded = to_value(value, conversion, context);
     if (!encoded.template holds<TableValue>())
         throw Error("TOML serialization requires a table at the root");
     return to_table(encoded.template get<TableValue>());
@@ -318,17 +333,19 @@ to_table(const T& value, const Conversion& conversion = {})
  * @tparam Conversion Write policy, inferred or defaulting to converter<T>.
  * @param value Object whose representation must have a table at its root.
  * @param conversion Borrowed local writer or binding; omitted for default conversion.
+ * @param context Borrowed per-call application options; forwarded to nested conversion.
  * @return An owning TOML string formatted by toml++; original comments/layout are not retained.
  * @throws Error If the converted root is not a table or binding validation fails.
  * Other conversion/formatting exceptions propagate. No file is written.
  */
 template <typename T, typename Conversion = converter<T>>
     requires(tiny_schema::detail::WritableAs<T, Conversion>)
-std::string to_string(const T& value, const Conversion& conversion = {})
+std::string to_string(const T& value, const Conversion& conversion = {},
+                      const WriteContext& context = {})
 {
     std::ostringstream output;
     output.exceptions(std::ios::failbit | std::ios::badbit);
-    output << ::toml::toml_formatter{to_table(value, conversion)};
+    output << ::toml::toml_formatter{to_table(value, conversion, context)};
     return output.str();
 }
 
@@ -347,15 +364,17 @@ std::string to_string(const T& value, const Conversion& conversion = {})
  * @code
  * tiny_schema::toml::write_file(settings, "resolved.toml", settings_binding);
  * @endcode
+ * @param context Borrowed per-call application options; forwarded to nested conversion.
  */
 template <typename T, typename Conversion = converter<T>>
     requires(tiny_schema::detail::WritableAs<T, Conversion>)
-void write_file(const T& value, std::string_view filename, const Conversion& conversion = {})
+void write_file(const T& value, std::string_view filename, const Conversion& conversion = {},
+                const WriteContext& context = {})
 {
     try
     {
         // Finish conversion before opening/truncating the destination.
-        const auto text = to_string(value, conversion);
+        const auto text = to_string(value, conversion, context);
         std::ofstream output;
         output.exceptions(std::ios::failbit | std::ios::badbit);
         output.open(std::string{filename}, std::ios::out | std::ios::binary | std::ios::trunc);
@@ -366,6 +385,30 @@ void write_file(const T& value, std::string_view filename, const Conversion& con
     {
         std::throw_with_nested(Error("Error when trying to write " + std::string{filename}));
     }
+}
+
+/** @brief Converts with the default writer and per-call application context. */
+template <typename T>
+    requires(tiny_schema::detail::WritableAs<T, converter<T>>)::toml::table
+to_table(const T& value, const WriteContext& context)
+{
+    return to_table(value, converter<T>{}, context);
+}
+
+/** @brief Formats with the default writer and per-call application context. */
+template <typename T>
+    requires tiny_schema::detail::WritableAs<T, converter<T>>
+std::string to_string(const T& value, const WriteContext& context)
+{
+    return to_string(value, converter<T>{}, context);
+}
+
+/** @brief Writes with the default converter and per-call application context. */
+template <typename T>
+    requires tiny_schema::detail::WritableAs<T, converter<T>>
+void write_file(const T& value, std::string_view filename, const WriteContext& context)
+{
+    write_file(value, filename, converter<T>{}, context);
 }
 
 }  // namespace toml

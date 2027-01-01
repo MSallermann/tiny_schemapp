@@ -29,9 +29,9 @@ jobs:
         shell: bash -el {0}
         run: python -m pip install -r docs/requirements.txt
 
-      - name: Test schema directive
+      - name: Test schema renderers
         shell: bash -el {0}
-        run: python -m unittest discover -s tests -p 'test_sphinx_extension.py'
+        run: python -m unittest discover -s tests -p 'test_*.py'
 
       - name: Build documentation
         shell: bash -el {0}

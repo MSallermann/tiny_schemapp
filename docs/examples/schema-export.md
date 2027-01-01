@@ -143,7 +143,7 @@ The exported `schema.toml` starts with format information and field declarations
 Here is the `steps` declaration, with the remaining fields omitted from this excerpt:
 
 ```toml
-format_version = 1
+format_version = 2
 allow_extra_entries = false
 
 [[fields]]
@@ -152,9 +152,12 @@ label = "Simulation steps"
 description = "Number of integration steps to run."
 unnamed = false
 optional = false
-default_value = 1000
 min = 1
 min_exclusive = false
+
+[fields.default_value]
+kind = "Scalar"
+value = 1000
 
 [fields.type]
 kind = "Int"
@@ -165,6 +168,8 @@ Notice that its declared default is `1000`, even though the earlier run used
 records one run's values. It also includes the optional `initial_state_file`
 declaration even when that key is absent from the input. The output table carries
 its own nested field declarations, labels, and descriptions.
+Defaults use a tagged representation so nulls can also survive TOML export;
+the renderer displays their original values.
 
 ## Render the export
 

@@ -1,8 +1,7 @@
 allow_extra_entries = false
-format_version = 1
+format_version = 2
 
 [[fields]]
-default_value = 1000
 description = 'Number of integration steps to run.'
 label = 'Simulation steps'
 min = 1
@@ -11,11 +10,14 @@ name = 'steps'
 optional = false
 unnamed = false
 
+    [fields.default_value]
+    kind = 'Scalar'
+    value = 1000
+
     [fields.type]
     kind = 'Int'
 
 [[fields]]
-default_value = 300.0
 description = 'Target temperature in kelvin.'
 label = 'Temperature'
 min = 0.0
@@ -23,6 +25,10 @@ min_exclusive = true
 name = 'temperature'
 optional = false
 unnamed = false
+
+    [fields.default_value]
+    kind = 'Scalar'
+    value = 300.0
 
     [fields.type]
     kind = 'Float'
@@ -49,21 +55,23 @@ unnamed = false
 
         [fields.type.schema]
         allow_extra_entries = false
-        format_version = 1
+        format_version = 2
 
             [[fields.type.schema.fields]]
-            default_value = 'trajectory.xyz'
             description = 'Destination for the saved trajectory.'
             label = 'Output file'
             name = 'file'
             optional = false
             unnamed = false
 
+                [fields.type.schema.fields.default_value]
+                kind = 'Scalar'
+                value = 'trajectory.xyz'
+
                 [fields.type.schema.fields.type]
                 kind = 'String'
 
             [[fields.type.schema.fields]]
-            default_value = 100
             description = 'Write one frame every this many steps.'
             label = 'Output interval'
             min = 1
@@ -71,6 +79,10 @@ unnamed = false
             name = 'every'
             optional = false
             unnamed = false
+
+                [fields.type.schema.fields.default_value]
+                kind = 'Scalar'
+                value = 100
 
                 [fields.type.schema.fields.type]
                 kind = 'Int'

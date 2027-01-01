@@ -85,6 +85,7 @@ struct Config
      * @tparam Converter Conversion policy; normally inferred from conversion.
      * @param name Literal top-level key; use a child Config or TableView to descend.
      * @param conversion Borrowed for this call; defaults to converter<T>{}.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return The converted T. Provided converters return owning values; a custom
      *         converter must document any references it retains to the input.
      *
@@ -102,13 +103,22 @@ struct Config
      * @endcode
      */
     template <typename T, typename Converter = converter<T>>
-    T get(std::string_view name, const Converter& conversion = {}) const
+        requires(!std::same_as<Converter, ReadContext>)
+    T get(std::string_view name, const Converter& conversion = {},
+          const ReadContext& context = {}) const
     {
         if constexpr (detail::OptionalTraits<std::remove_cvref_t<T>>::value)
             if (!contains(name))
                 return std::nullopt;
         return ValueView(at(name), detail::child_parameter_path("", name))
-            .template as<T>(conversion);
+            .template as<T>(conversion, context);
+    }
+
+    /** @brief Reads a named value with its default converter and per-call context. */
+    template <typename T>
+    T get(std::string_view name, const ReadContext& context) const
+    {
+        return get<T>(name, converter<T>{}, context);
     }
 
     /**

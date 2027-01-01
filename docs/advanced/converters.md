@@ -9,6 +9,10 @@ an existing type its own configuration interface and supplies path context
 through a local converter.
 This chapter covers the underlying contracts and other composition patterns.
 
+For options that vary per load or save, see [conversion context](conversion-context.md).
+Callbacks can accept a trailing `const ReadContext&` or `const WriteContext&`;
+this works with local converters, default specializations, and domain methods.
+
 ## Custom converters and containers
 
 Converters connect the schema's values to application types. A destination can

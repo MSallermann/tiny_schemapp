@@ -12,8 +12,9 @@ The result can be inspected with `Config` or written with the ordinary TOML help
 
 Every exported schema table, including nested schemas and named definitions,
 contains `format_version`. Its supported value is
-`exported_schema_format_version` (currently `1`). `exported_schema_schema()` rejects
+`exported_schema_format_version` (currently `2`). `exported_schema_schema()` rejects
 missing or unsupported versions at any depth; it does not migrate older formats.
+Regenerate version 1 exports with the current library before rendering them.
 
 ```cpp
 const Schema source{
@@ -36,10 +37,10 @@ reference resolving, or a declaration terminating. Call `source.validate()` to
 check the original declaration; table defaults receive full child validation when
 applied to a `Config`.
 
-`exported_schema_schema()` uses four named definitions: `schema`, `field`, `type`,
-and `tagged`. An array type's `element_type` refers to `type`, a table type's `schema`
+`exported_schema_schema()` uses five named definitions: `schema`, `field`, `type`,
+`tagged`, and `default_value`. An array type's `element_type` refers to `type`, a table type's `schema`
 refers to `schema`, and `array_element_field` uses `self`. `Field::Any` describes
-defaults, `Field::Number` describes bounds, and an array of `Field::Scalar`
+scalar default payloads, `Field::Number` describes bounds, and an array of `Field::Scalar`
 describes allowed values. No custom validators implement this recursion.
 Each factory call constructs an independent graph; editing one result does not
 affect later calls. Ordinary copies of a returned schema still share nested pointers.
@@ -47,6 +48,26 @@ affect later calls. Ordinary copies of a returned schema still share nested poin
 Named references export as `{kind = "Ref", name = "..."}`. Collections export
 their named schemas in a `definitions` table. Self retains `{kind = "Self"}`;
 neither reference unfolds its target during export.
+
+### Defaults that survive TOML
+
+An exported field's `default_value` is a tagged value tree. This preserves the
+difference between no default and a null default, and keeps nulls inside arrays
+and tables. Ordinary TOML writing omits null table entries and cannot write null
+array elements, so writing defaults as raw values would lose information.
+
+| `kind` | Payload |
+| --- | --- |
+| `Null` | No payload. |
+| `Scalar` | `value`: the original string, boolean, integer, or floating-point value. |
+| `Array` | `items`: an array of encoded defaults. |
+| `Table` | `entries`: a map from application keys to encoded defaults. |
+
+For example, `default_value = {kind = "Null"}` represents an explicit null default;
+`default_value = {kind = "Scalar", value = 100}` represents the integer `100`.
+The renderers decode these trees and show ordinary values such as `null`, `100`,
+or `{"items": [null, 3]}`. Application tables containing keys such as `kind` are
+preserved inside `entries` and cannot be mistaken for encoding metadata.
 
 ### Rendering an export as HTML
 
@@ -59,7 +80,11 @@ python scripts/render_schema.py schema.toml --output schema.html
 ```
 
 The renderer also accepts JSON. `Self` and named `Ref` types remain symbolic;
-named references link to their definition rather than expanding recursively.
+references link to their targets in the active schema namespace rather than
+expanding recursively. Nested definition collections and map value schemas are
+included. Field names, labels, and descriptions are displayed as literal text.
+To copy the renderer outside the repository, place `scripts/render_schema.py`
+and `python/tiny_schema_export.py` together in the destination directory.
 
 ## Sphinx extension
 
@@ -89,7 +114,7 @@ extensions = ["myst_parser", "tiny_schema_sphinx"]
 ```
 
 Add these entries to your existing `extensions` list if you already have one.
-You can also copy `tiny_schema_sphinx.py` and its sibling
+You can also copy `tiny_schema_sphinx.py`, `tiny_schema_export.py`, and their sibling
 `tiny_schema_sphinx_assets/` directory into your own Sphinx extension directory.
 
 ### Include an export

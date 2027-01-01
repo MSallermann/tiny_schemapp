@@ -175,7 +175,8 @@ class FieldMapping
      *         any load_from() reader. The original mapping is unchanged.
      *
      * Automatic named-field loading needs read(ValueView) -> M, and saving needs
-     * write(const M&) -> Value, both callable through const references. Container
+     * write(const M&) -> Value, both callable through const references. Either may
+     * accept a trailing const ReadContext& or const WriteContext&, respectively. Container
      * composition may supply these operations for M from an element converter.
      * A converter for the complete M takes precedence over element composition.
      *
@@ -198,8 +199,11 @@ class FieldMapping
     /**
      * @brief Returns a mapping that loads its value from the surrounding config.
      * @tparam Callback Copyable callable type, inferred from reader; may be mutable.
-     * @param reader Callable accepting a borrowed TableView and returning exactly
-     *               the mapped type M, not a reference or merely a convertible type.
+     * @param reader Callable accepting a borrowed TableView and optionally a trailing
+     *               const ReadContext&, returning exactly the mapped type M, not a reference
+     *               or merely a convertible type. Forward context explicitly to child reads.
+     *               If both signatures are callable, the contextual overload is selected
+     *               and must return exactly M.
      * @return A new mapping with this reader, preserving access and conversion.
      *         The original mapping is unchanged; any previous reader is replaced.
      *
@@ -228,9 +232,13 @@ class FieldMapping
      * May be combined with convert_with() in either order to select a writer.
      */
     template <typename Callback>
-        requires std::copy_constructible<Callback> && std::invocable<Callback&, TableView>
+        requires std::copy_constructible<Callback>
     [[nodiscard]] auto load_from(Callback reader) const
     {
+        static_assert(std::invocable<Callback&, TableView> ||
+                          std::invocable<Callback&, TableView, const ReadContext&>,
+                      "tiny_schema: load_from() callback must accept TableView, optionally "
+                      "followed by const ReadContext&");
         return FieldMapping<Getter, Setter, Conversion, Callback>{getter_, setter_, conversion_,
                                                                   std::move(reader)};
     }
@@ -442,10 +450,24 @@ class RecordBinding
             }();
             constexpr bool valid_setter =
                 assign_through_getter || std::same_as<Setter, detail::NoSetter> || writable;
-            constexpr bool valid_reader =
-                !custom_reader || requires(Reader& reader, const TableView& view) {
-                    { std::invoke(reader, view) } -> std::same_as<Member>;
-                };
+            constexpr bool contextual_reader =
+                std::invocable<Reader&, const TableView&, const ReadContext&>;
+            // Validate the selected overload: an ordinary reader must not hide an
+            // invalid contextual result, including one that would narrow on assignment.
+            constexpr bool valid_reader = []
+            {
+                if constexpr (!custom_reader)
+                    return true;
+                else if constexpr (contextual_reader)
+                    return requires(Reader& reader, const TableView& view,
+                                    const ReadContext& context) {
+                        { std::invoke(reader, view, context) } -> std::same_as<Member>;
+                    };
+                else
+                    return requires(Reader& reader, const TableView& view) {
+                        { std::invoke(reader, view) } -> std::same_as<Member>;
+                    };
+            }();
             constexpr bool readable =
                 custom_reader ||
                 (default_conversion ? (detail::ReadableAs<Member, converter<Member>> ||
@@ -456,9 +478,9 @@ class RecordBinding
             static_assert(valid_setter,
                           "A property setter must accept the record and the getter's value type");
             static_assert(!custom_reader || writable, "load_from() needs a writable mapping");
-            static_assert(
-                valid_reader,
-                "load_from() must accept TableView and return the mapping's exact value type");
+            static_assert(valid_reader,
+                          "load_from() must accept TableView, optionally const ReadContext&, and "
+                          "return the mapping's exact value type");
             static_assert(valid_conversion,
                           "A writable property needs a reader or a readable conversion policy");
 
@@ -466,17 +488,19 @@ class RecordBinding
                           valid_conversion)
             {
                 Access access;
-                access.get =
-                    [getter = mapping.getter_, conversion = mapping.conversion_,
-                     name = declaration.name()](const T& value, const RecordBinding& binding)
+                access.get = [getter = mapping.getter_, conversion = mapping.conversion_,
+                              name = declaration.name()](const T& value,
+                                                         const RecordBinding& binding,
+                                                         const WriteContext& context)
                 {
                     if constexpr (!default_conversion)
-                        return to_value(std::invoke(getter, value), conversion);
+                        return to_value(std::invoke(getter, value), conversion, context);
                     else if constexpr (detail::WritableAs<Member, converter<Member>>)
-                        return to_value(std::invoke(getter, value));
+                        return to_value(std::invoke(getter, value), context);
                     else
                         return to_value(std::invoke(getter, value),
-                                        binding.template recursive_conversion<Member>(name));
+                                        binding.template recursive_conversion<Member>(name),
+                                        context);
                 };
 
                 if constexpr (writable && readable)
@@ -485,7 +509,8 @@ class RecordBinding
                         [getter = std::move(mapping.getter_), setter = std::move(mapping.setter_),
                          conversion = std::move(mapping.conversion_),
                          reader = std::move(mapping.reader_), name = declaration.name()](
-                            T& value, const TableView& config, const RecordBinding& binding) mutable
+                            T& value, const TableView& config, const RecordBinding& binding,
+                            const ReadContext& context) mutable
                     {
                         auto assign = [&](Member loaded)
                         {
@@ -498,7 +523,10 @@ class RecordBinding
                         {
                             try
                             {
-                                assign(std::invoke(reader, config));
+                                if constexpr (contextual_reader)
+                                    assign(std::invoke(reader, config, context));
+                                else
+                                    assign(std::invoke(reader, config));
                             }
                             catch (const detail::ValueError&)
                             {
@@ -514,12 +542,12 @@ class RecordBinding
                         else if (config.contains(name))
                         {
                             if constexpr (!default_conversion)
-                                assign(config[name].template as<Member>(conversion));
+                                assign(config[name].template as<Member>(conversion, context));
                             else if constexpr (detail::ReadableAs<Member, converter<Member>>)
-                                assign(config[name].template as<Member>());
+                                assign(config[name].template as<Member>(context));
                             else
                                 assign(config[name].template as<Member>(
-                                    binding.template recursive_conversion<Member>(name)));
+                                    binding.template recursive_conversion<Member>(name), context));
                         }
                     };
                 }
@@ -569,11 +597,45 @@ class RecordBinding
      */
     RecordBinding& initialize(std::function<T(const Config&)> initializer)
     {
-        if (!initializer)
-            throw Error("A binding initializer cannot be empty");
-        if (constructor_)
-            throw Error("A record binding cannot combine initialize() and construct()");
-        initializer_ = std::move(initializer);
+        return initialize<std::function<T(const Config&)>>(std::move(initializer));
+    }
+
+    /**
+     * @brief Installs an initializer with optional per-call application context.
+     * @tparam Factory Copyable callable, invoked as mutable when needed.
+     * @param factory Accepts const Config&, optionally followed by const ReadContext&,
+     *                and returns T. Context is borrowed only during construction.
+     * @return This binding, with the same validation and assignment rules as the
+     *         ordinary initializer overload. The contextual signature takes precedence.
+     * @throws Error For an empty callback or conflicting construction policy.
+     */
+    template <typename Factory>
+    RecordBinding& initialize(Factory factory)
+    {
+        constexpr bool copyable = std::is_copy_constructible_v<Factory>;
+        constexpr bool contextual =
+            std::is_invocable_r_v<T, Factory&, const Config&, const ReadContext&>;
+        constexpr bool ordinary = std::is_invocable_r_v<T, Factory&, const Config&>;
+        static_assert(copyable, "tiny_schema: initialize() callback must be copy constructible");
+        static_assert(contextual || ordinary,
+                      "tiny_schema: initialize() callback must accept const Config&, optionally "
+                      "followed by const ReadContext&, and return the bound type");
+        if constexpr (copyable && (contextual || ordinary))
+        {
+            if constexpr (requires { static_cast<bool>(factory); })
+                if (!static_cast<bool>(factory))
+                    throw Error("A binding initializer cannot be empty");
+            if (constructor_)
+                throw Error("A record binding cannot combine initialize() and construct()");
+            initializer_ = [factory = std::move(factory)](const Config& config,
+                                                          const ReadContext& context) mutable -> T
+            {
+                if constexpr (contextual)
+                    return std::invoke(factory, config, context);
+                else
+                    return std::invoke(factory, config);
+            };
+        }
         return *this;
     }
 
@@ -603,11 +665,45 @@ class RecordBinding
      */
     RecordBinding& construct(std::function<T(const Config&)> constructor)
     {
-        if (!constructor)
-            throw Error("A binding constructor cannot be empty");
-        if (initializer_)
-            throw Error("A record binding cannot combine initialize() and construct()");
-        constructor_ = std::move(constructor);
+        return construct<std::function<T(const Config&)>>(std::move(constructor));
+    }
+
+    /**
+     * @brief Installs a constructor with optional per-call application context.
+     * @tparam Factory Copyable callable, invoked as mutable when needed.
+     * @param factory Accepts const Config&, optionally followed by const ReadContext&,
+     *                and returns T. Context is borrowed only during construction.
+     * @return This binding, with the same validation and assignment rules as the
+     *         ordinary constructor overload. The contextual signature takes precedence.
+     * @throws Error For an empty callback or conflicting construction policy.
+     */
+    template <typename Factory>
+    RecordBinding& construct(Factory factory)
+    {
+        constexpr bool copyable = std::is_copy_constructible_v<Factory>;
+        constexpr bool contextual =
+            std::is_invocable_r_v<T, Factory&, const Config&, const ReadContext&>;
+        constexpr bool ordinary = std::is_invocable_r_v<T, Factory&, const Config&>;
+        static_assert(copyable, "tiny_schema: construct() callback must be copy constructible");
+        static_assert(contextual || ordinary,
+                      "tiny_schema: construct() callback must accept const Config&, optionally "
+                      "followed by const ReadContext&, and return the bound type");
+        if constexpr (copyable && (contextual || ordinary))
+        {
+            if constexpr (requires { static_cast<bool>(factory); })
+                if (!static_cast<bool>(factory))
+                    throw Error("A binding constructor cannot be empty");
+            if (initializer_)
+                throw Error("A record binding cannot combine initialize() and construct()");
+            constructor_ = [factory = std::move(factory)](const Config& config,
+                                                          const ReadContext& context) mutable -> T
+            {
+                if constexpr (contextual)
+                    return std::invoke(factory, config, context);
+                else
+                    return std::invoke(factory, config);
+            };
+        }
         return *this;
     }
 
@@ -640,6 +736,7 @@ class RecordBinding
     /**
      * @brief Implements the converter read operation for this record.
      * @param view Borrowed table to normalize; its path prefixes diagnostics.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An owning T constructed from values validated by this binding.
      * @throws Error For a non-table, invalid data, or construction failure.
      *               Construction/accessor exceptions are nested with the record
@@ -648,13 +745,13 @@ class RecordBinding
      * references to their temporary Config. Config::get<T>(name, binding) and
      * nested binding fields call this operation; direct Config input uses from_config().
      */
-    T read(ValueView view) const
+    T read(ValueView view, const ReadContext& context = {}) const
     {
         view.as_table();
         const Config validated(view.value().get<TableValue>(), schema_, std::string{view.path()});
         try
         {
-            return construct_normalized(validated, std::string{view.path()});
+            return construct_normalized(validated, context, std::string{view.path()});
         }
         catch (...)
         {
@@ -667,14 +764,15 @@ class RecordBinding
     /**
      * @brief Implements the converter write operation for this record.
      * @param value Record whose declared getters provide the payload entries.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An owned table Value, normalized and validated by this binding.
      * @throws Error On validation failure. Getter/converter exceptions may propagate.
      * Equivalent in content to to_config(value); use to_value(value, binding) to
      * write through the common converter interface. No discriminator is added.
      */
-    Value write(const T& value) const
+    Value write(const T& value, const WriteContext& context = {}) const
     {
-        return Value{to_config(value).values()};
+        return Value{to_config(value, context).values()};
     }
 
     /**
@@ -693,6 +791,7 @@ class RecordBinding
     /**
      * @brief Validates and constructs a record without changing the source config.
      * @param config Source values; may have been normalized with a different schema.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An owning T made by construct(), or by initialize()/T{} followed by
      *         named field assignments.
      * This binding's schema is applied even when config was already validated.
@@ -701,24 +800,25 @@ class RecordBinding
      *               initialize()/construct() callback or an unassignable mapping.
      * @note User callback exceptions may propagate unchanged.
      */
-    T from_config(const Config& config) const
+    T from_config(const Config& config, const ReadContext& context = {}) const
     {
         const Config validated(config.values(), schema_);
-        return construct_normalized(validated);
+        return construct_normalized(validated, context);
     }
 
     /**
      * @brief Serializes every declared field and validates the resulting payload.
      * @param value Source record, borrowed while its getters and converters run.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An independent Config containing the normalized payload.
      * Every field is written, including optional fields; optional() controls input
      * absence and does not suppress a getter. initialize()/construct() callbacks are not
      * involved in serialization. Cross-field validators also apply to this output.
      * @throws Error On invalid output. Getter/converter exceptions may propagate.
      */
-    Config to_config(const T& value) const
+    Config to_config(const T& value, const WriteContext& context = {}) const
     {
-        return Config(serialize_fields(value), schema_);
+        return Config(serialize_fields(value, context), schema_);
     }
 
    private:
@@ -728,19 +828,21 @@ class RecordBinding
      * TaggedBinding uses this after validating the selected schema, so callbacks
      * and defaults are applied only once per tagged conversion.
      */
-    T construct_normalized(const Config& validated, const std::string& path = "") const
+    T construct_normalized(const Config& validated, const ReadContext& context,
+                           const std::string& path = "") const
     {
         if (constructor_)
-            return constructor_(validated);
+            return constructor_(validated, context);
         if (initializer_)
-            return construct_and_assign(TableView(validated.values(), path),
-                                        [&] { return initializer_(validated); });
-        return construct_normalized(TableView(validated.values(), path));
+            return construct_and_assign(
+                TableView(validated.values(), path),
+                [&] { return initializer_(validated, context); }, context);
+        return construct_normalized(TableView(validated.values(), path), context);
     }
 
     // Automatic member assignment borrows each normalized subtree. Custom factories
     // continue through the owning Config overload above.
-    T construct_normalized(const TableView& validated) const
+    T construct_normalized(const TableView& validated, const ReadContext& context) const
     {
         return construct_and_assign(
             validated,
@@ -752,13 +854,15 @@ class RecordBinding
                     throw Error(
                         "A record binding without a default constructor needs an "
                         "initialize() or construct() callback");
-            });
+            },
+            context);
     }
 
     // Both initialization policies use the same assignment pipeline. Check the
     // mappings before invoking a factory that may have application side effects.
     template <typename Factory>
-    T construct_and_assign(const TableView& validated, Factory factory) const
+    T construct_and_assign(const TableView& validated, Factory factory,
+                           const ReadContext& context) const
     {
         if constexpr (std::is_move_constructible_v<T>)
         {
@@ -768,7 +872,7 @@ class RecordBinding
                         "A record binding with fields that cannot be assigned automatically "
                         "needs a construct callback");
             T value = factory();
-            for (const auto& access : accessors_) access.set(value, validated, *this);
+            for (const auto& access : accessors_) access.set(value, validated, *this, context);
             return value;
         }
         else
@@ -780,12 +884,12 @@ class RecordBinding
     }
 
     /** @internal @brief Collects getter output; the owning binding validates it once. */
-    TableValue serialize_fields(const T& value) const
+    TableValue serialize_fields(const T& value, const WriteContext& context) const
     {
         TableValue payload;
         payload.reserve(accessors_.size());
         for (const auto& access : accessors_)
-            payload.emplace(access.name, access.get(value, *this));
+            payload.emplace(access.name, access.get(value, *this, context));
         return payload;
     }
 
@@ -793,8 +897,8 @@ class RecordBinding
     struct Access
     {
         std::string name;
-        std::function<Value(const T&, const RecordBinding&)> get;
-        std::function<void(T&, const TableView&, const RecordBinding&)> set;
+        std::function<Value(const T&, const RecordBinding&, const WriteContext&)> get;
+        std::function<void(T&, const TableView&, const RecordBinding&, const ReadContext&)> set;
     };
 
     // This adapter is used only by automatic member conversion inside a binding.
@@ -804,17 +908,17 @@ class RecordBinding
         const RecordBinding& binding;
         bool same_schema;
 
-        T read(ValueView view) const
+        T read(ValueView view, const ReadContext& context = {}) const
         {
             if (!same_schema || binding.constructor_)
-                return binding.read(view);
+                return binding.read(view, context);
             const auto table = view.as_table();
             try
             {
                 if (binding.initializer_)
-                    return binding.construct_normalized(view.as<Config>(),
+                    return binding.construct_normalized(view.as<Config>(), context,
                                                         std::string{view.path()});
-                return binding.construct_normalized(table);
+                return binding.construct_normalized(table, context);
             }
             catch (...)
             {
@@ -823,9 +927,10 @@ class RecordBinding
             }
         }
 
-        Value write(const T& value) const
+        Value write(const T& value, const WriteContext& context = {}) const
         {
-            return same_schema ? Value{binding.serialize_fields(value)} : binding.write(value);
+            return same_schema ? Value{binding.serialize_fields(value, context)}
+                               : binding.write(value, context);
         }
     };
 
@@ -883,6 +988,9 @@ class RecordBinding
     void remove_discriminator(Value& value, const Type& type,
                               const std::string& discriminator) const
     {
+        // Optional arrays and self tables retain explicit nulls after validation.
+        if (value.holds<Null>())
+            return;
         if (type.holds<ArrayType>())
         {
             for (auto& element : value.get<ArrayValue>())
@@ -921,8 +1029,8 @@ class RecordBinding
 
     Schema schema_;
     std::vector<Access> accessors_;
-    std::function<T(const Config&)> initializer_;
-    std::function<T(const Config&)> constructor_;
+    std::function<T(const Config&, const ReadContext&)> initializer_;
+    std::function<T(const Config&, const ReadContext&)> constructor_;
 };
 
 /**
@@ -1045,20 +1153,23 @@ class TaggedBinding
             auto candidate = schema_;
             candidate.add_case(tag, binding.schema());
             candidate.validate();
-            cases_.emplace(
-                std::move(tag),
-                Case{
-                    [binding, discriminator = discriminator_](const Storage& storage, Config config,
-                                                              const std::string& path) -> ValueType
-                    {
-                        auto payload = std::move(config).values();
-                        binding.remove_discriminator(payload, discriminator);
-                        return storage.template wrap<T>(
-                            binding.construct_normalized(Config(std::move(payload)), path));
-                    },
-                    [](const Storage& storage, const ValueType& value) -> const void*
-                    { return storage.template get_if<T>(value); }, [binding](const void* payload)
-                    { return binding.serialize_fields(*static_cast<const T*>(payload)); }});
+            cases_.emplace(std::move(tag),
+                           Case{[binding, discriminator = discriminator_](
+                                    const Storage& storage, Config config, const std::string& path,
+                                    const ReadContext& context) -> ValueType
+                                {
+                                    auto payload = std::move(config).values();
+                                    binding.remove_discriminator(payload, discriminator);
+                                    return storage.template wrap<T>(binding.construct_normalized(
+                                        Config(std::move(payload)), context, path));
+                                },
+                                [](const Storage& storage, const ValueType& value) -> const void*
+                                { return storage.template get_if<T>(value); },
+                                [binding](const void* payload, const WriteContext& context)
+                                {
+                                    return binding.serialize_fields(*static_cast<const T*>(payload),
+                                                                    context);
+                                }});
             schema_ = std::move(candidate);
         }
         return *this;
@@ -1097,33 +1208,35 @@ class TaggedBinding
     /**
      * @brief Validates input, constructs its selected payload, and wraps it in ValueType.
      * @param config Source table containing the discriminator and payload; left unchanged.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return The constructed payload in the adapter's storage.
      * Validators run once before construction. Payload constructors receive normalized
      * fields with the discriminator removed. Adapter and constructor exceptions propagate.
      * @throws Error For an empty binding, missing/invalid/unknown tags, or invalid payloads.
      */
-    ValueType from_config(const Config& config) const
+    ValueType from_config(const Config& config, const ReadContext& context = {}) const
     {
         require_cases();
-        return construct_normalized(Config(config.values(), schema_));
+        return construct_normalized(Config(config.values(), schema_), context);
     }
 
     /**
      * @brief Implements converter reading for the selected storage type.
      * @param view Borrowed table with discriminator and payload; not retained.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An owned ValueType containing the constructed payload.
      * @throws Error For invalid input or an empty binding. Construction and wrapping
      *               failures are nested with the input location.
      * Used by config.get<ValueType>(name, binding) and container composition.
      */
-    ValueType read(ValueView view) const
+    ValueType read(ValueView view, const ReadContext& context = {}) const
     {
         require_cases();
         view.as_table();
         Config validated(view.value().get<TableValue>(), schema_, std::string{view.path()});
         try
         {
-            return construct_normalized(std::move(validated), std::string{view.path()});
+            return construct_normalized(std::move(validated), context, std::string{view.path()});
         }
         catch (...)
         {
@@ -1137,19 +1250,21 @@ class TaggedBinding
      * @tparam T Deduced source type; must be exactly ValueType. This prevents implicit
      *           wrapping of a surrounding container in storage such as std::any.
      * @param value Stored payload, borrowed without transferring ownership.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return Validated table output, equivalent to to_config(value).
      * @throws Error For no matching case, ambiguous cases, or invalid output.
      */
     template <typename T>
         requires std::same_as<T, ValueType>
-    Value write(const T& value) const
+    Value write(const T& value, const WriteContext& context = {}) const
     {
-        return Value{to_config(value).values()};
+        return Value{to_config(value, context).values()};
     }
 
     /**
      * @brief Finds the unique matching case, serializes it, and adds its tag.
      * @param value Stored application value, passed to the adapter's get_if<T>().
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An independent Config containing the validated payload and discriminator.
      * All matching checks complete before any payload getters or validators run.
      * Checked pointers are borrowed only during this call; adapters must keep them
@@ -1157,7 +1272,7 @@ class TaggedBinding
      * before tagged validators. Exceptions from adapters/getters/converters propagate.
      * @throws Error For an empty binding, no matching case, multiple matches, or invalid data.
      */
-    Config to_config(const ValueType& value) const
+    Config to_config(const ValueType& value, const WriteContext& context = {}) const
     {
         require_cases();
         const Case* selected = nullptr;
@@ -1178,16 +1293,17 @@ class TaggedBinding
         if (!selected)
             throw Error("No registered case matches tagged value for discriminator '" +
                         discriminator_ + "'");
-        auto payload = selected->serialize(selected_payload);
+        auto payload = selected->serialize(selected_payload, context);
         payload.emplace(discriminator_, to_value(*selected_tag));
         return Config(payload, schema_);
     }
 
    private:
-    ValueType construct_normalized(Config validated, const std::string& path = "") const
+    ValueType construct_normalized(Config validated, const ReadContext& context,
+                                   const std::string& path = "") const
     {
         const auto tag = validated.get<std::string>(discriminator_);
-        return find_case(tag).construct(storage_, std::move(validated), path);
+        return find_case(tag).construct(storage_, std::move(validated), path, context);
     }
 
     void require_cases() const
@@ -1198,10 +1314,11 @@ class TaggedBinding
 
     struct Case
     {
-        std::function<ValueType(const Storage&, Config, const std::string&)> construct;
+        std::function<ValueType(const Storage&, Config, const std::string&, const ReadContext&)>
+            construct;
         std::function<const void*(const Storage&, const ValueType&)> target;
         // Only receives the non-null pointer returned by this same case's target.
-        std::function<TableValue(const void*)> serialize;
+        std::function<TableValue(const void*, const WriteContext&)> serialize;
     };
 
     const Case& find_case(const std::string& tag) const

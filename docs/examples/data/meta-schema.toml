@@ -1,9 +1,123 @@
 allow_extra_entries = false
-format_version = 1
+format_version = 2
+
+[definitions.default_value]
+allow_extra_entries = false
+fields = []
+format_version = 2
+
+    [definitions.default_value.tagged]
+    discriminator = 'kind'
+
+        [definitions.default_value.tagged.alternatives.Array]
+        allow_extra_entries = false
+        format_version = 2
+
+            [[definitions.default_value.tagged.alternatives.Array.fields]]
+            allowed_values = [ 'Array' ]
+            name = 'kind'
+            optional = false
+            unnamed = false
+
+                [definitions.default_value.tagged.alternatives.Array.fields.default_value]
+                kind = 'Scalar'
+                value = 'Array'
+
+                [definitions.default_value.tagged.alternatives.Array.fields.type]
+                kind = 'String'
+
+            [[definitions.default_value.tagged.alternatives.Array.fields]]
+            name = 'items'
+            optional = false
+            unnamed = false
+
+                [definitions.default_value.tagged.alternatives.Array.fields.type]
+                kind = 'Array'
+                rectangular = false
+
+                    [definitions.default_value.tagged.alternatives.Array.fields.type.element_type]
+                    kind = 'Ref'
+                    name = 'default_value'
+
+        [definitions.default_value.tagged.alternatives.Null]
+        allow_extra_entries = false
+        format_version = 2
+
+            [[definitions.default_value.tagged.alternatives.Null.fields]]
+            allowed_values = [ 'Null' ]
+            name = 'kind'
+            optional = false
+            unnamed = false
+
+                [definitions.default_value.tagged.alternatives.Null.fields.default_value]
+                kind = 'Scalar'
+                value = 'Null'
+
+                [definitions.default_value.tagged.alternatives.Null.fields.type]
+                kind = 'String'
+
+        [definitions.default_value.tagged.alternatives.Scalar]
+        allow_extra_entries = false
+        format_version = 2
+
+            [[definitions.default_value.tagged.alternatives.Scalar.fields]]
+            allowed_values = [ 'Scalar' ]
+            name = 'kind'
+            optional = false
+            unnamed = false
+
+                [definitions.default_value.tagged.alternatives.Scalar.fields.default_value]
+                kind = 'Scalar'
+                value = 'Scalar'
+
+                [definitions.default_value.tagged.alternatives.Scalar.fields.type]
+                kind = 'String'
+
+            [[definitions.default_value.tagged.alternatives.Scalar.fields]]
+            name = 'value'
+            optional = false
+            unnamed = false
+
+                [definitions.default_value.tagged.alternatives.Scalar.fields.type]
+                kind = 'Any'
+
+        [definitions.default_value.tagged.alternatives.Table]
+        allow_extra_entries = false
+        format_version = 2
+
+            [[definitions.default_value.tagged.alternatives.Table.fields]]
+            allowed_values = [ 'Table' ]
+            name = 'kind'
+            optional = false
+            unnamed = false
+
+                [definitions.default_value.tagged.alternatives.Table.fields.default_value]
+                kind = 'Scalar'
+                value = 'Table'
+
+                [definitions.default_value.tagged.alternatives.Table.fields.type]
+                kind = 'String'
+
+            [[definitions.default_value.tagged.alternatives.Table.fields]]
+            name = 'entries'
+            optional = false
+            unnamed = false
+
+                [definitions.default_value.tagged.alternatives.Table.fields.type]
+                kind = 'Table'
+
+                    [definitions.default_value.tagged.alternatives.Table.fields.type.schema]
+                    allow_extra_entries = true
+                    fields = []
+                    format_version = 2
+
+                        [definitions.default_value.tagged.alternatives.Table.fields.type.schema.extra_entry_type]
+                        kind = 'Ref'
+                        name = 'default_value'
 
 [definitions.field]
 allow_extra_entries = false
-format_version = 1
+format_version = 2
 
     [[definitions.field.fields]]
     name = 'name'
@@ -60,7 +174,8 @@ format_version = 1
     unnamed = false
 
         [definitions.field.fields.type]
-        kind = 'Any'
+        kind = 'Ref'
+        name = 'default_value'
 
     [[definitions.field.fields]]
     name = 'min'
@@ -139,10 +254,10 @@ format_version = 1
 
 [definitions.schema]
 allow_extra_entries = false
-format_version = 1
+format_version = 2
 
     [[definitions.schema.fields]]
-    allowed_values = [ 1 ]
+    allowed_values = [ 2 ]
     name = 'format_version'
     optional = false
     unnamed = false
@@ -209,7 +324,7 @@ format_version = 1
             [definitions.schema.fields.type.schema]
             allow_extra_entries = true
             fields = []
-            format_version = 1
+            format_version = 2
 
                 [definitions.schema.fields.type.schema.extra_entry_type]
                 kind = 'Ref'
@@ -217,7 +332,7 @@ format_version = 1
 
 [definitions.tagged]
 allow_extra_entries = false
-format_version = 1
+format_version = 2
 
     [[definitions.tagged.fields]]
     name = 'discriminator'
@@ -238,7 +353,7 @@ format_version = 1
             [definitions.tagged.fields.type.schema]
             allow_extra_entries = true
             fields = []
-            format_version = 1
+            format_version = 2
 
                 [definitions.tagged.fields.type.schema.extra_entry_type]
                 kind = 'Ref'
@@ -247,35 +362,41 @@ format_version = 1
 [definitions.type]
 allow_extra_entries = false
 fields = []
-format_version = 1
+format_version = 2
 
     [definitions.type.tagged]
     discriminator = 'kind'
 
         [definitions.type.tagged.alternatives.Any]
         allow_extra_entries = false
-        format_version = 1
+        format_version = 2
 
             [[definitions.type.tagged.alternatives.Any.fields]]
             allowed_values = [ 'Any' ]
-            default_value = 'Any'
             name = 'kind'
             optional = false
             unnamed = false
+
+                [definitions.type.tagged.alternatives.Any.fields.default_value]
+                kind = 'Scalar'
+                value = 'Any'
 
                 [definitions.type.tagged.alternatives.Any.fields.type]
                 kind = 'String'
 
         [definitions.type.tagged.alternatives.Array]
         allow_extra_entries = false
-        format_version = 1
+        format_version = 2
 
             [[definitions.type.tagged.alternatives.Array.fields]]
             allowed_values = [ 'Array' ]
-            default_value = 'Array'
             name = 'kind'
             optional = false
             unnamed = false
+
+                [definitions.type.tagged.alternatives.Array.fields.default_value]
+                kind = 'Scalar'
+                value = 'Array'
 
                 [definitions.type.tagged.alternatives.Array.fields.type]
                 kind = 'String'
@@ -309,56 +430,68 @@ format_version = 1
 
         [definitions.type.tagged.alternatives.Bool]
         allow_extra_entries = false
-        format_version = 1
+        format_version = 2
 
             [[definitions.type.tagged.alternatives.Bool.fields]]
             allowed_values = [ 'Bool' ]
-            default_value = 'Bool'
             name = 'kind'
             optional = false
             unnamed = false
+
+                [definitions.type.tagged.alternatives.Bool.fields.default_value]
+                kind = 'Scalar'
+                value = 'Bool'
 
                 [definitions.type.tagged.alternatives.Bool.fields.type]
                 kind = 'String'
 
         [definitions.type.tagged.alternatives.Float]
         allow_extra_entries = false
-        format_version = 1
+        format_version = 2
 
             [[definitions.type.tagged.alternatives.Float.fields]]
             allowed_values = [ 'Float' ]
-            default_value = 'Float'
             name = 'kind'
             optional = false
             unnamed = false
+
+                [definitions.type.tagged.alternatives.Float.fields.default_value]
+                kind = 'Scalar'
+                value = 'Float'
 
                 [definitions.type.tagged.alternatives.Float.fields.type]
                 kind = 'String'
 
         [definitions.type.tagged.alternatives.Int]
         allow_extra_entries = false
-        format_version = 1
+        format_version = 2
 
             [[definitions.type.tagged.alternatives.Int.fields]]
             allowed_values = [ 'Int' ]
-            default_value = 'Int'
             name = 'kind'
             optional = false
             unnamed = false
+
+                [definitions.type.tagged.alternatives.Int.fields.default_value]
+                kind = 'Scalar'
+                value = 'Int'
 
                 [definitions.type.tagged.alternatives.Int.fields.type]
                 kind = 'String'
 
         [definitions.type.tagged.alternatives.Ref]
         allow_extra_entries = false
-        format_version = 1
+        format_version = 2
 
             [[definitions.type.tagged.alternatives.Ref.fields]]
             allowed_values = [ 'Ref' ]
-            default_value = 'Ref'
             name = 'kind'
             optional = false
             unnamed = false
+
+                [definitions.type.tagged.alternatives.Ref.fields.default_value]
+                kind = 'Scalar'
+                value = 'Ref'
 
                 [definitions.type.tagged.alternatives.Ref.fields.type]
                 kind = 'String'
@@ -373,14 +506,17 @@ format_version = 1
 
         [definitions.type.tagged.alternatives.Scalar]
         allow_extra_entries = false
-        format_version = 1
+        format_version = 2
 
             [[definitions.type.tagged.alternatives.Scalar.fields]]
             allowed_values = [ 'Scalar' ]
-            default_value = 'Scalar'
             name = 'kind'
             optional = false
             unnamed = false
+
+                [definitions.type.tagged.alternatives.Scalar.fields.default_value]
+                kind = 'Scalar'
+                value = 'Scalar'
 
                 [definitions.type.tagged.alternatives.Scalar.fields.type]
                 kind = 'String'
@@ -401,42 +537,51 @@ format_version = 1
 
         [definitions.type.tagged.alternatives.Self]
         allow_extra_entries = false
-        format_version = 1
+        format_version = 2
 
             [[definitions.type.tagged.alternatives.Self.fields]]
             allowed_values = [ 'Self' ]
-            default_value = 'Self'
             name = 'kind'
             optional = false
             unnamed = false
+
+                [definitions.type.tagged.alternatives.Self.fields.default_value]
+                kind = 'Scalar'
+                value = 'Self'
 
                 [definitions.type.tagged.alternatives.Self.fields.type]
                 kind = 'String'
 
         [definitions.type.tagged.alternatives.String]
         allow_extra_entries = false
-        format_version = 1
+        format_version = 2
 
             [[definitions.type.tagged.alternatives.String.fields]]
             allowed_values = [ 'String' ]
-            default_value = 'String'
             name = 'kind'
             optional = false
             unnamed = false
+
+                [definitions.type.tagged.alternatives.String.fields.default_value]
+                kind = 'Scalar'
+                value = 'String'
 
                 [definitions.type.tagged.alternatives.String.fields.type]
                 kind = 'String'
 
         [definitions.type.tagged.alternatives.Table]
         allow_extra_entries = false
-        format_version = 1
+        format_version = 2
 
             [[definitions.type.tagged.alternatives.Table.fields]]
             allowed_values = [ 'Table' ]
-            default_value = 'Table'
             name = 'kind'
             optional = false
             unnamed = false
+
+                [definitions.type.tagged.alternatives.Table.fields.default_value]
+                kind = 'Scalar'
+                value = 'Table'
 
                 [definitions.type.tagged.alternatives.Table.fields.type]
                 kind = 'String'
@@ -452,14 +597,17 @@ format_version = 1
 
         [definitions.type.tagged.alternatives.TaggedTable]
         allow_extra_entries = false
-        format_version = 1
+        format_version = 2
 
             [[definitions.type.tagged.alternatives.TaggedTable.fields]]
             allowed_values = [ 'TaggedTable' ]
-            default_value = 'TaggedTable'
             name = 'kind'
             optional = false
             unnamed = false
+
+                [definitions.type.tagged.alternatives.TaggedTable.fields.default_value]
+                kind = 'Scalar'
+                value = 'TaggedTable'
 
                 [definitions.type.tagged.alternatives.TaggedTable.fields.type]
                 kind = 'String'
@@ -474,7 +622,7 @@ format_version = 1
                 name = 'tagged'
 
 [[fields]]
-allowed_values = [ 1 ]
+allowed_values = [ 2 ]
 name = 'format_version'
 optional = false
 unnamed = false
@@ -541,7 +689,7 @@ unnamed = false
         [fields.type.schema]
         allow_extra_entries = true
         fields = []
-        format_version = 1
+        format_version = 2
 
             [fields.type.schema.extra_entry_type]
             kind = 'Ref'

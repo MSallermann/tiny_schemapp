@@ -92,6 +92,27 @@ struct RecordStorage
 };
 }  // namespace
 
+TEST_CASE("Tagged payloads retain null optional arrays and self tables")
+{
+    struct Payload
+    {
+        std::optional<std::vector<int>> items;
+    };
+    const auto payload = bind<Payload>()
+                             .field(Field::Int("items").array().optional(), &Payload::items)
+                             .field(Field::Table("next", Schema::self).optional());
+    const auto binding = tagged<std::variant<Payload>>("kind").add_case("payload", payload);
+    const auto saved = binding.to_config(std::variant<Payload>{Payload{}});
+    CHECK(saved.at("items").holds<Null>());
+    CHECK_FALSE(std::get<Payload>(binding.from_config(saved)).items.has_value());
+
+    const auto with_null_child = saved.with_values({{"next", Value{Null{}}}}, binding.schema());
+    CHECK_FALSE(std::get<Payload>(binding.from_config(with_null_child)).items.has_value());
+
+    const auto populated = binding.to_config(std::variant<Payload>{Payload{{{1, 2}}}});
+    CHECK(std::get<Payload>(binding.from_config(populated)).items == std::vector<int>{1, 2});
+}
+
 TEST_CASE("tagged any stores unrelated records and validates once in both directions")
 {
     int payload_checks = 0;

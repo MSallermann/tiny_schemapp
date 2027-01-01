@@ -441,7 +441,7 @@ TEST_CASE("Default termination follows named references across definitions")
 TEST_CASE("The export schema expresses all structural recursion through references")
 {
     const auto meta = exported_schema_schema();
-    REQUIRE(meta.definitions.size() == 4);
+    REQUIRE(meta.definitions.size() == 5);
     REQUIRE(meta.known_names().contains("format_version"));
     CHECK(meta.fields.front().m_name == "format_version");
     CHECK(meta.validators.empty());
@@ -450,7 +450,7 @@ TEST_CASE("The export schema expresses all structural recursion through referenc
     const auto exported_meta = export_schema(meta);
     CHECK_NOTHROW(Config(exported_meta, meta));
     const auto& definitions = exported_meta.at("definitions").get<TableValue>();
-    CHECK(definitions.size() == 4);
+    CHECK(definitions.size() == 5);
 
     const auto source = Schema::Definitions(
         "node",

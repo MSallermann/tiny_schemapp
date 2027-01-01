@@ -24,12 +24,16 @@ namespace detail
 template <typename T>
 concept ConvertibleToConfig = requires(const T& value) {
     { value.to_config() } -> std::same_as<Config>;
+} || requires(const T& value, const WriteContext& context) {
+    { value.to_config(context) } -> std::same_as<Config>;
 };
 
 /** @internal @brief Detects a domain factory for the supplied default converter. */
 template <typename T>
 concept ConstructibleFromConfig = requires(const Config& config) {
     { T::from_config(config) } -> std::same_as<T>;
+} || requires(const Config& config, const ReadContext& context) {
+    { T::from_config(config, context) } -> std::same_as<T>;
 };
 }  // namespace detail
 
@@ -116,15 +120,16 @@ struct converter<std::span<T, Extent>>
     /**
      * @brief Copies span elements into an owning array using their default converters.
      * @param values Borrowed sequence, needed only during this call; order is preserved.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An array Value independent of the span and its storage.
      * Element-converter exceptions propagate. Reading into a span is not provided;
      * use an owning destination type or an application converter.
      */
-    Value write(std::span<T, Extent> values) const
+    Value write(std::span<T, Extent> values, const WriteContext& context = {}) const
     {
         ArrayValue result;
         result.reserve(values.size());
-        for (const auto& value : values) result.push_back(to_value(value));
+        for (const auto& value : values) result.push_back(to_value(value, context));
         return Value{std::move(result)};
     }
 };
@@ -165,32 +170,36 @@ struct converter<Value>
 template <typename T>
 struct converter<std::optional<T>>
 {
-    std::optional<T> read(ValueView view) const
+    std::optional<T> read(ValueView view, const ReadContext& context = {}) const
+        requires detail::ReadableAs<T, converter<T>>
     {
         if (view.value().holds<Null>())
             return std::nullopt;
-        return view.template as<T>();
+        return view.template as<T>(context);
     }
 
     template <typename Conversion>
         requires detail::ReadableAs<T, Conversion>
-    std::optional<T> read(ValueView view, const Conversion& conversion) const
+    std::optional<T> read(ValueView view, const Conversion& conversion,
+                          const ReadContext& context = {}) const
     {
         if (view.value().holds<Null>())
             return std::nullopt;
-        return view.template as<T>(conversion);
+        return view.template as<T>(conversion, context);
     }
 
-    Value write(const std::optional<T>& value) const
+    Value write(const std::optional<T>& value, const WriteContext& context = {}) const
+        requires detail::WritableAs<T, converter<T>>
     {
-        return value ? to_value(*value) : Value{Null{}};
+        return value ? to_value(*value, context) : Value{Null{}};
     }
 
     template <typename Conversion>
         requires detail::WritableAs<T, Conversion>
-    Value write(const std::optional<T>& value, const Conversion& conversion) const
+    Value write(const std::optional<T>& value, const Conversion& conversion,
+                const WriteContext& context = {}) const
     {
-        return value ? to_value(*value, conversion) : Value{Null{}};
+        return value ? to_value(*value, conversion, context) : Value{Null{}};
     }
 };
 
@@ -260,6 +269,7 @@ struct converter<Config>
  * @brief Converts domain types through their from_config() and/or to_config() methods.
  *
  * Reading supplies an owning child Config and does not call T::schema().
+ * Contextual domain methods take precedence; otherwise ordinary methods are used.
  * Writing uses T::to_config() when available. External converter<T>
  * specializations and local converters do not require these domain methods.
  */
@@ -270,6 +280,7 @@ struct converter<T>
     /**
      * @brief Delegates table conversion to the domain type's static factory.
      * @param view Borrowed table to copy into the Config passed to T::from_config().
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return T as returned by the domain factory.
      * @throws Error If view is not a table or the factory fails. Factory exceptions
      *               are nested with the input location, even when the factory uses
@@ -277,13 +288,18 @@ struct converter<T>
      * Does not call T::schema(). The factory controls validation and must not retain
      * references to the temporary Config passed to it.
      */
-    T read(ValueView view) const
+    T read(ValueView view, const ReadContext& context = {}) const
         requires detail::ConstructibleFromConfig<T>
     {
         const auto config = converter<Config>{}.read(view);
         try
         {
-            return T::from_config(config);
+            if constexpr (requires {
+                              { T::from_config(config, context) } -> std::same_as<T>;
+                          })
+                return T::from_config(config, context);
+            else
+                return T::from_config(config);
         }
         catch (...)
         {
@@ -294,14 +310,21 @@ struct converter<T>
     }
     /**
      * @brief Delegates serialization to the domain object's to_config() method.
-     * @param value Borrowed application object with a const to_config() returning Config.
+     * @param value Borrowed application object with a const to_config() returning Config,
+     *              optionally accepting const WriteContext&.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An owning table Value transferred from the returned Config.
      * The domain method controls validation; its exceptions propagate unchanged.
      */
-    Value write(const T& value) const
+    Value write(const T& value, const WriteContext& context = {}) const
         requires detail::ConvertibleToConfig<T>
     {
-        return Value{value.to_config().values()};
+        if constexpr (requires {
+                          { value.to_config(context) } -> std::same_as<Config>;
+                      })
+            return Value{value.to_config(context).values()};
+        else
+            return Value{value.to_config().values()};
     }
 };
 
@@ -317,13 +340,14 @@ struct converter<Tensor<T, Rank>>
     /**
      * @brief Converts a rectangular nested scalar array into an owning tensor.
      * @param view Nested array input, with exactly Rank dimensions.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return Tensor<T, Rank> containing flat row-major data and the observed shape.
      * @throws Error For wrong rank, jagged rows, incompatible scalar kinds, or scalar
      *               values outside T's range. No field schema is inferred.
      * Dimensions below an empty axis are reported as zero: nested array storage cannot
      * encode the lengths of children that do not exist.
      */
-    Tensor<T, Rank> read(ValueView view) const
+    Tensor<T, Rank> read(ValueView view, const ReadContext& context = {}) const
         requires(std::is_arithmetic_v<T> || std::same_as<T, std::string>)
     {
         detail::ArrayShape observed;
@@ -333,7 +357,7 @@ struct converter<Tensor<T, Rank>>
         {
             if (depth == Rank)
             {
-                data.push_back(current.template as<T>());
+                data.push_back(current.template as<T>(context));
                 return;
             }
             if (!current.value().holds<ArrayValue>())
@@ -369,17 +393,18 @@ struct converter<Tensor<T, Rank>>
     /**
      * @brief Serializes tensor data as nested arrays in logical dimension order.
      * @param value Tensor with consistent shape and row-major element storage.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An owning nested array Value; leaves use their default converters.
      * @throws Error For shape overflow or a shape/data-count mismatch.
      * Element-converter errors propagate. Empty axes cannot encode deeper extents.
      */
-    Value write(const Tensor<T, Rank>& value) const
+    Value write(const Tensor<T, Rank>& value, const WriteContext& context = {}) const
     {
         if (detail::tensor_element_count(value.shape()) != value.data().size())
             throw Error("Tensor shape does not match its stored element count");
         return detail::tensor_to_nested_values(
             value.shape(), detail::tensor_row_major_strides(value.shape()),
-            [&](std::size_t offset) { return to_value(value.data()[offset]); });
+            [&](std::size_t offset) { return to_value(value.data()[offset], context); });
     }
 };
 
@@ -389,18 +414,34 @@ struct converter<std::vector<T, Allocator>>
 {
     using container_type = std::vector<T, Allocator>;
 
+    /** @brief Reads elements with their default converters and per-call context. */
+    container_type read(ValueView view, const ReadContext& context) const
+        requires detail::ReadableAs<T, converter<T>>
+    {
+        return read(view, converter<T>{}, context);
+    }
+
+    /** @brief Writes elements with their default converters and per-call context. */
+    Value write(const container_type& value, const WriteContext& context) const
+        requires detail::WritableAs<T, converter<T>>
+    {
+        return write(value, converter<T>{}, context);
+    }
+
     /**
      * @brief Reads array elements into an owning sequence in input order.
      * @tparam Conversion Element reader, defaulting to converter<T>.
      * @param view Borrowed array with each element convertible to T.
      * @param conversion Borrowed policy for T, or recursively for supported nested elements.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return A new container preserving element order and owning its converted values.
      * @throws Error If input is not an array or an element cannot be converted.
      * The result uses a default-constructed allocator and accepts any array length.
      */
     template <typename Conversion = converter<T>>
         requires detail::ReadableAs<T, Conversion>
-    container_type read(ValueView view, const Conversion& conversion = {}) const
+    container_type read(ValueView view, const Conversion& conversion = {},
+                        const ReadContext& context = {}) const
     {
         constexpr bool default_policies = std::is_default_constructible_v<Allocator>;
         static_assert(default_policies,
@@ -418,7 +459,8 @@ struct converter<std::vector<T, Allocator>>
             const auto array = view.as_array();
             container_type result;
             result.reserve(array.size());
-            for (auto element : array) result.push_back(element.template as<T>(conversion));
+            for (auto element : array)
+                result.push_back(element.template as<T>(conversion, context));
             return result;
         }
         else
@@ -430,16 +472,18 @@ struct converter<std::vector<T, Allocator>>
      * @tparam Conversion Element writer, defaulting to converter<T>.
      * @param value Source sequence, borrowed for the call.
      * @param conversion Borrowed policy for T or supported nested elements.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An array Value with one independently converted value per source element.
      * Converter exceptions propagate; no array length or element schema is inferred.
      */
     template <typename Conversion = converter<T>>
         requires detail::WritableAs<T, Conversion>
-    Value write(const container_type& value, const Conversion& conversion = {}) const
+    Value write(const container_type& value, const Conversion& conversion = {},
+                const WriteContext& context = {}) const
     {
         ArrayValue result;
         result.reserve(value.size());
-        for (const auto& element : value) result.push_back(to_value(element, conversion));
+        for (const auto& element : value) result.push_back(to_value(element, conversion, context));
         return Value{std::move(result)};
     }
 };
@@ -451,11 +495,26 @@ struct converter<std::array<T, N>>
 {
     using container_type = std::array<T, N>;
 
+    /** @brief Reads elements with their default converters and per-call context. */
+    container_type read(ValueView view, const ReadContext& context) const
+        requires detail::ReadableAs<T, converter<T>>
+    {
+        return read(view, converter<T>{}, context);
+    }
+
+    /** @brief Writes elements with their default converters and per-call context. */
+    Value write(const container_type& value, const WriteContext& context) const
+        requires detail::WritableAs<T, converter<T>>
+    {
+        return write(value, converter<T>{}, context);
+    }
+
     /**
      * @brief Reads array elements into an owning sequence in input order.
      * @tparam Conversion Element reader, defaulting to converter<T>.
      * @param view Borrowed array with each element convertible to T.
      * @param conversion Borrowed policy for T, or recursively for supported nested elements.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return A new container preserving element order and owning its converted values.
      * @throws Error If input is not an array or an element cannot be converted.
      * Exactly N entries are required, otherwise Error is thrown. Elements are constructed
@@ -463,14 +522,15 @@ struct converter<std::array<T, N>>
      */
     template <typename Conversion = converter<T>>
         requires detail::ReadableAs<T, Conversion>
-    container_type read(ValueView view, const Conversion& conversion = {}) const
+    container_type read(ValueView view, const Conversion& conversion = {},
+                        const ReadContext& context = {}) const
     {
         const auto array = view.as_array();
         if (array.size() != N)
             throw detail::ValueError(detail::array_length_error(view.path(), N, array.size()));
         return [&]<std::size_t... I>(std::index_sequence<I...>)
         {
-            return container_type{array[I].template as<T>(conversion)...};
+            return container_type{array[I].template as<T>(conversion, context)...};
         }(std::make_index_sequence<N>{});
     }
 
@@ -479,16 +539,18 @@ struct converter<std::array<T, N>>
      * @tparam Conversion Element writer, defaulting to converter<T>.
      * @param value Source sequence, borrowed for the call.
      * @param conversion Borrowed policy for T or supported nested elements.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An array Value with one independently converted value per source element.
      * Converter exceptions propagate; no array length or element schema is inferred.
      */
     template <typename Conversion = converter<T>>
         requires detail::WritableAs<T, Conversion>
-    Value write(const container_type& value, const Conversion& conversion = {}) const
+    Value write(const container_type& value, const Conversion& conversion = {},
+                const WriteContext& context = {}) const
     {
         ArrayValue result;
         result.reserve(value.size());
-        for (const auto& element : value) result.push_back(to_value(element, conversion));
+        for (const auto& element : value) result.push_back(to_value(element, conversion, context));
         return Value{std::move(result)};
     }
 };
@@ -500,11 +562,26 @@ struct converter<std::map<std::string, T, Compare, Allocator>>
 {
     using container_type = std::map<std::string, T, Compare, Allocator>;
 
+    /** @brief Reads elements with their default converters and per-call context. */
+    container_type read(ValueView view, const ReadContext& context) const
+        requires detail::ReadableAs<T, converter<T>>
+    {
+        return read(view, converter<T>{}, context);
+    }
+
+    /** @brief Writes elements with their default converters and per-call context. */
+    Value write(const container_type& value, const WriteContext& context) const
+        requires detail::WritableAs<T, converter<T>>
+    {
+        return write(value, converter<T>{}, context);
+    }
+
     /**
      * @brief Reads each table entry into an owning string-keyed container.
      * @tparam Conversion Mapped-value reader, defaulting to converter<T>.
      * @param view Borrowed table; keys are copied verbatim and values converted independently.
      * @param conversion Borrowed policy for T, or recursively for supported nested elements.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return A new container with default-constructed policy/allocator state.
      * @throws Error If input is not a table or an entry cannot be converted.
      * Conversion order follows the table's unspecified iteration order; output ordering
@@ -512,7 +589,8 @@ struct converter<std::map<std::string, T, Compare, Allocator>>
      */
     template <typename Conversion = converter<T>>
         requires detail::ReadableAs<T, Conversion>
-    container_type read(ValueView view, const Conversion& conversion = {}) const
+    container_type read(ValueView view, const Conversion& conversion = {},
+                        const ReadContext& context = {}) const
     {
         constexpr bool default_policies =
             std::is_default_constructible_v<Allocator> && std::is_default_constructible_v<Compare>;
@@ -530,7 +608,8 @@ struct converter<std::map<std::string, T, Compare, Allocator>>
         {
             container_type result;
             for (auto entry : view.as_table())
-                result.emplace(std::string{entry.key}, entry.value.template as<T>(conversion));
+                result.emplace(std::string{entry.key},
+                               entry.value.template as<T>(conversion, context));
             return result;
         }
         else
@@ -542,16 +621,19 @@ struct converter<std::map<std::string, T, Compare, Allocator>>
      * @tparam Conversion Mapped-value writer, defaulting to converter<T>.
      * @param value Source container, borrowed for the call.
      * @param conversion Borrowed policy for T or supported nested elements.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An owning table Value; the source comparator/hasher is not serialized.
      * Converter exceptions propagate. Field constraints require a separate schema or binding.
      */
     template <typename Conversion = converter<T>>
         requires detail::WritableAs<T, Conversion>
-    Value write(const container_type& value, const Conversion& conversion = {}) const
+    Value write(const container_type& value, const Conversion& conversion = {},
+                const WriteContext& context = {}) const
     {
         TableValue result;
         result.reserve(value.size());
-        for (const auto& [key, element] : value) result.emplace(key, to_value(element, conversion));
+        for (const auto& [key, element] : value)
+            result.emplace(key, to_value(element, conversion, context));
         return Value{std::move(result)};
     }
 };
@@ -563,11 +645,26 @@ struct converter<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
 {
     using container_type = std::unordered_map<std::string, T, Hash, Equal, Allocator>;
 
+    /** @brief Reads elements with their default converters and per-call context. */
+    container_type read(ValueView view, const ReadContext& context) const
+        requires detail::ReadableAs<T, converter<T>>
+    {
+        return read(view, converter<T>{}, context);
+    }
+
+    /** @brief Writes elements with their default converters and per-call context. */
+    Value write(const container_type& value, const WriteContext& context) const
+        requires detail::WritableAs<T, converter<T>>
+    {
+        return write(value, converter<T>{}, context);
+    }
+
     /**
      * @brief Reads each table entry into an owning string-keyed container.
      * @tparam Conversion Mapped-value reader, defaulting to converter<T>.
      * @param view Borrowed table; keys are copied verbatim and values converted independently.
      * @param conversion Borrowed policy for T, or recursively for supported nested elements.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return A new container with default-constructed policy/allocator state.
      * @throws Error If input is not a table or an entry cannot be converted.
      * Conversion order follows the table's unspecified iteration order; output ordering
@@ -575,7 +672,8 @@ struct converter<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
      */
     template <typename Conversion = converter<T>>
         requires detail::ReadableAs<T, Conversion>
-    container_type read(ValueView view, const Conversion& conversion = {}) const
+    container_type read(ValueView view, const Conversion& conversion = {},
+                        const ReadContext& context = {}) const
     {
         constexpr bool default_policies = std::is_default_constructible_v<Allocator> &&
                                           std::is_default_constructible_v<Hash> &&
@@ -596,7 +694,8 @@ struct converter<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
             container_type result;
             result.reserve(table.size());
             for (auto entry : table)
-                result.emplace(std::string{entry.key}, entry.value.template as<T>(conversion));
+                result.emplace(std::string{entry.key},
+                               entry.value.template as<T>(conversion, context));
             return result;
         }
         else
@@ -608,16 +707,19 @@ struct converter<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
      * @tparam Conversion Mapped-value writer, defaulting to converter<T>.
      * @param value Source container, borrowed for the call.
      * @param conversion Borrowed policy for T or supported nested elements.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An owning table Value; the source comparator/hasher is not serialized.
      * Converter exceptions propagate. Field constraints require a separate schema or binding.
      */
     template <typename Conversion = converter<T>>
         requires detail::WritableAs<T, Conversion>
-    Value write(const container_type& value, const Conversion& conversion = {}) const
+    Value write(const container_type& value, const Conversion& conversion = {},
+                const WriteContext& context = {}) const
     {
         TableValue result;
         result.reserve(value.size());
-        for (const auto& [key, element] : value) result.emplace(key, to_value(element, conversion));
+        for (const auto& [key, element] : value)
+            result.emplace(key, to_value(element, conversion, context));
         return Value{std::move(result)};
     }
 };

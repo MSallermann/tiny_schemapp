@@ -141,5 +141,19 @@ int main()
     {
     }
 
+    struct Options
+    {
+        int offset;
+    };
+    const Options options{10};
+    const auto context_conversion =
+        make_converter<int>([](ValueView input, const ReadContext& context)
+                            { return input.as<int>() + context.get_if<Options>()->offset; },
+                            [](int value, const WriteContext& context)
+                            { return to_value(value - context.get_if<Options>()->offset); });
+    const auto encoded = to_value(std::vector{11, 12}, context_conversion, WriteContext{options});
+    if (ValueView(encoded).as<std::vector<int>>(context_conversion, ReadContext{options})[1] != 12)
+        return 1;
+
     return table["count"].value<std::int64_t>() == 1 && config.get<int>("count") == 1 ? 0 : 1;
 }

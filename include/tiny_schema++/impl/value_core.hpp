@@ -47,6 +47,29 @@ namespace detail
 {
 struct SchemaCopier;
 
+/** @internal @brief Rejects back edges while permitting repeated shared declarations. */
+template <typename T>
+class ActiveDeclaration
+{
+   public:
+    ActiveDeclaration(std::unordered_set<const T*>& active, const T& node, const char* message)
+        : active_(active), node_(&node)
+    {
+        if (!active_.insert(node_).second)
+            throw Error(message);
+    }
+    ~ActiveDeclaration()
+    {
+        active_.erase(node_);
+    }
+    ActiveDeclaration(const ActiveDeclaration&) = delete;
+    ActiveDeclaration& operator=(const ActiveDeclaration&) = delete;
+
+   private:
+    std::unordered_set<const T*>& active_;
+    const T* node_;
+};
+
 /** @internal @brief Tests storage membership without instantiating std::get. */
 template <typename T, typename Variant>
 inline constexpr bool variant_contains_v = false;
@@ -108,7 +131,11 @@ inline void append_formatted_error(std::string& output, const std::exception& er
 
     try
     {
-        std::rethrow_if_nested(error);
+        // throw_with_nested() is also legal outside a catch handler, in which
+        // case rethrow_nested() would terminate because there is no saved cause.
+        if (const auto* nested = dynamic_cast<const std::nested_exception*>(&error))
+            if (const auto cause = nested->nested_ptr())
+                std::rethrow_exception(cause);
     }
     catch (const std::exception& nested)
     {
@@ -473,7 +500,7 @@ struct Type
      * @param alternatives Nonempty tag-to-schema map; pointers must be non-null.
      *                     Each schema must already describe its discriminator entry.
      * @return A Type retaining the supplied schemas through shared ownership.
-     * @throws Error If discriminator or alternatives is empty.
+     * @throws Error If discriminator or alternatives is empty, or a schema pointer is null.
      * This low-level factory does not insert discriminator fields. Prefer
      * Schema::Tagged or Field::Tagged to assemble payload-only alternatives.
      */
@@ -484,6 +511,9 @@ struct Type
             throw Error("A tagged table discriminator cannot be empty");
         if (alternatives.empty())
             throw Error("A tagged table needs at least one alternative");
+        for (const auto& [tag, schema] : alternatives)
+            if (!schema)
+                throw Error("Tagged alternative '" + tag + "' needs a non-null schema");
         return Type{TaggedTableType{std::move(discriminator), std::move(alternatives)}};
     }
 
@@ -788,11 +818,19 @@ inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field);
 /** @internal @brief Returns the scalar declaration reached through arrays, or nullptr. */
 inline const Type* scalar_leaf_type(const Type& type)
 {
-    if (type.holds<SingleType>() || type.holds<ScalarType>())
-        return &type;
-    if (type.holds<ArrayType>())
-        return scalar_leaf_type(*type.get<ArrayType>().element_type);
-    return nullptr;
+    const Type* current = &type;
+    std::unordered_set<const Type*> active;
+    while (current->holds<ArrayType>())
+    {
+        if (!active.insert(current).second)
+            throw Error(
+                "Array element types contain an owning pointer cycle; "
+                "use Schema::self or Schema::ref() for recursive tables");
+        current = current->get<ArrayType>().element_type.get();
+        if (!current)
+            throw Error("An array needs a non-null element type");
+    }
+    return current->holds<SingleType>() || current->holds<ScalarType>() ? current : nullptr;
 }
 
 /** @internal @brief Identifies scalar kinds that support numeric bounds. */

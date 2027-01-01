@@ -10,7 +10,7 @@ namespace tiny_schema
 {
 
 /** @brief Version of the table representation produced by export_schema(). */
-inline constexpr std::int64_t exported_schema_format_version = 1;
+inline constexpr std::int64_t exported_schema_format_version = 2;
 
 /**
  * @brief Builds an independent schema for the exported declaration format.
@@ -26,7 +26,7 @@ inline Schema exported_schema_schema()
                  Field::Bool("optional"),
                  Field::String("label").optional(),
                  Field::String("description").optional(),
-                 Field::Any("default_value").optional(),
+                 Field::Table("default_value", Schema::ref("default_value")).optional(),
                  Field::Number("min").optional(),
                  Field::Number("max").optional(),
                  Field::Bool("min_exclusive").optional(),
@@ -47,6 +47,13 @@ inline Schema exported_schema_schema()
               Field::Table("extra_entry_field", Schema::ref("field")).optional(),
               Field::Map("definitions", Schema::ref("schema")).optional()}},
          {"field", std::move(field)},
+         {"default_value",
+          Schema::Tagged(
+              "kind", {{"Null", Schema{}},
+                       // Any preserves nonfinite scalars in defaults of unconstrained Any fields.
+                       {"Scalar", Schema{Field::Any("value")}},
+                       {"Array", Schema{Field::Array("items", Schema::ref("default_value"))}},
+                       {"Table", Schema{Field::Map("entries", Schema::ref("default_value"))}}})},
          {"tagged", Schema{Field::String("discriminator"),
                            Field::Map("alternatives", Schema::ref("schema"))}},
          {"type",
@@ -70,20 +77,63 @@ inline Schema exported_schema_schema()
 
 namespace detail
 {
-/** @internal @brief Exports a graph while rejecting cycles through concrete schema pointers. */
-inline TableValue export_schema_impl(const Schema& schema,
-                                     std::unordered_set<const Schema*>& active)
+/** @internal @brief Encodes defaults without null literals, including in arrays and tables. */
+inline TableValue export_default_value(const Value& value)
 {
-    if (!active.insert(&schema).second)
-        throw Error(
-            "Cannot export a cycle through concrete schema pointers; use Schema::self "
-            "or Schema::ref for recursive declarations");
+    TableValue result;
+    if (value.holds<Null>())
+        result.emplace("kind", Scalar{std::string{"Null"}});
+    else if (value.holds<Scalar>())
+    {
+        result.emplace("kind", Scalar{std::string{"Scalar"}});
+        result.emplace("value", value);
+    }
+    else if (value.holds<ArrayValue>())
+    {
+        result.emplace("kind", Scalar{std::string{"Array"}});
+        ArrayValue items;
+        items.reserve(value.get<ArrayValue>().size());
+        for (const auto& item : value.get<ArrayValue>())
+            items.emplace_back(export_default_value(item));
+        result.emplace("items", std::move(items));
+    }
+    else
+    {
+        result.emplace("kind", Scalar{std::string{"Table"}});
+        TableValue entries;
+        entries.reserve(value.get<TableValue>().size());
+        for (const auto& [name, entry] : value.get<TableValue>())
+            entries.emplace(name, export_default_value(entry));
+        result.emplace("entries", std::move(entries));
+    }
+    return result;
+}
+
+/** @internal @brief Tracks every owning declaration kind during export. */
+struct ExportTraversal
+{
+    std::unordered_set<const Schema*> schemas;
+    std::unordered_set<const Type*> types;
+    std::unordered_set<const Field*> fields;
+};
+
+/** @internal @brief Exports a graph while rejecting cycles and null declaration pointers. */
+inline TableValue export_schema_impl(const Schema& schema, ExportTraversal& active)
+{
+    const ActiveDeclaration schema_guard(
+        active.schemas, schema,
+        "Cannot export a cycle through concrete schema pointers; use Schema::self "
+        "or Schema::ref for recursive declarations");
     const auto export_tagged = [&](const TaggedTableType& tagged)
     {
         TableValue alternatives;
         alternatives.reserve(tagged.alternatives.size());
         for (const auto& [tag, alternative] : tagged.alternatives)
+        {
+            if (!alternative)
+                throw Error("Tagged alternative '" + tag + "' needs a non-null schema");
             alternatives.emplace(tag, export_schema_impl(*alternative, active));
+        }
         TableValue result;
         result.reserve(2);
         result.emplace("discriminator", Scalar{tagged.discriminator});
@@ -93,6 +143,9 @@ inline TableValue export_schema_impl(const Schema& schema,
 
     const auto export_type = [&](const auto& self, const Type& type) -> TableValue
     {
+        const ActiveDeclaration type_guard(
+            active.types, type,
+            "Cannot export an owning pointer cycle through array element types");
         return type.visit(
             [&](const auto& descriptor) -> TableValue
             {
@@ -121,6 +174,8 @@ inline TableValue export_schema_impl(const Schema& schema,
                 }
                 else if constexpr (std::is_same_v<T, ArrayType>)
                 {
+                    if (!descriptor.element_type)
+                        throw Error("An array needs a non-null element type");
                     result.emplace("kind", Scalar{std::string{"Array"}});
                     result.emplace("element_type", self(self, *descriptor.element_type));
                     result.emplace("rectangular", Scalar{descriptor.rectangular});
@@ -136,6 +191,8 @@ inline TableValue export_schema_impl(const Schema& schema,
                 }
                 else if constexpr (std::is_same_v<T, TableType>)
                 {
+                    if (!descriptor.schema)
+                        throw Error("A table schema cannot be null");
                     result.emplace("kind", Scalar{std::string{"Table"}});
                     result.emplace("schema", export_schema_impl(*descriptor.schema, active));
                 }
@@ -156,6 +213,9 @@ inline TableValue export_schema_impl(const Schema& schema,
 
     const auto export_field = [&](const auto& self, const Field& field) -> TableValue
     {
+        const ActiveDeclaration field_guard(
+            active.fields, field,
+            "Cannot export an owning pointer cycle through array element fields");
         TableValue result;
         result.reserve(15);
         result.emplace("name", Scalar{field.m_name});
@@ -167,7 +227,7 @@ inline TableValue export_schema_impl(const Schema& schema,
         if (field.m_description)
             result.emplace("description", Scalar{*field.m_description});
         if (field.m_default_value)
-            result.emplace("default_value", *field.m_default_value);
+            result.emplace("default_value", export_default_value(*field.m_default_value));
         if (field.m_min)
         {
             result.emplace("min", *field.m_min);
@@ -215,10 +275,13 @@ inline TableValue export_schema_impl(const Schema& schema,
         TableValue definitions;
         definitions.reserve(schema.definitions.size());
         for (const auto& [name, definition] : schema.definitions)
+        {
+            if (!definition)
+                throw Error("Schema definition '" + name + "' needs a non-null schema");
             definitions.emplace(name, export_schema_impl(*definition, active));
+        }
         result.emplace("definitions", std::move(definitions));
     }
-    active.erase(&schema);
     return result;
 }
 }  // namespace detail
@@ -226,13 +289,15 @@ inline TableValue export_schema_impl(const Schema& schema,
 /**
  * @brief Copies declarations, constraints, and metadata into a versioned value table.
  * Does not validate the source or run/export runtime callbacks. References remain
- * symbolic. Call schema.validate() separately when exporting an unchecked declaration.
- * @throws Error For cycles through concrete schema pointers. Express recursion with
- * Schema::self or Schema::ref so its exported representation stays finite.
+ * symbolic. Defaults use tagged value trees so nulls survive TOML serialization.
+ * Call schema.validate() separately when exporting an unchecked declaration.
+ * @throws Error For null declaration pointers or cycles through owning schema, type,
+ * or element-field pointers. Express recursion with Schema::self or Schema::ref
+ * so its exported representation stays finite.
  */
 inline TableValue export_schema(const Schema& schema)
 {
-    std::unordered_set<const Schema*> active;
+    detail::ExportTraversal active;
     return detail::export_schema_impl(schema, active);
 }
 

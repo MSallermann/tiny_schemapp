@@ -37,8 +37,21 @@ examples, element-policy composition, and ownership requirements.
 
 ## Writing values
 
-```{doxygenfunction} tiny_schema::to_value(const T &value)
+```{doxygenfunction} tiny_schema::to_value(const T &value, const WriteContext &context)
 ```
 
-```{doxygenfunction} tiny_schema::to_value(const T &value, const Converter &conversion)
+```{doxygenfunction} tiny_schema::to_value(const T &value, const Converter &conversion, const WriteContext &context)
+```
+
+## Conversion context
+
+See [per-call application options](../advanced/conversion-context.md) for ownership,
+forwarding, and custom converter contracts.
+
+```{doxygenclass} tiny_schema::ReadContext
+:members:
+```
+
+```{doxygenclass} tiny_schema::WriteContext
+:members:
 ```

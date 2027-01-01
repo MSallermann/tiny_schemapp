@@ -452,6 +452,15 @@ inline void validate_field_definition(const Field& field, std::string_view path,
     const std::string field_path =
         field.m_unnamed ? std::string{path} : child_parameter_path(path, field.m_name);
 
+    // Element metadata has its own pointer chain, independent of the type graph.
+    // Check it before recursively inspecting constraints or default values.
+    std::unordered_set<const Field*> elements;
+    for (auto element = &field; element->m_array_element_field;
+         element = element->m_array_element_field.get())
+        if (!elements.insert(element).second)
+            throw Error("Schema field '" + field_path +
+                        "' has an owning pointer cycle in its array element fields");
+
     const auto* leaf_type = scalar_leaf_type(field.m_type);
     if (field.m_unnamed)
     {
@@ -719,10 +728,14 @@ inline void validate_type_definition(const Type& type, std::string_view path,
 
             if constexpr (std::is_same_v<T, ArrayType>)
             {
+                // Extra-entry types do not pass through field validation first.
+                (void)scalar_leaf_type(type);
                 validate_type_definition(*value.element_type, path, graph, owner, scope);
             }
             else if constexpr (std::is_same_v<T, TableType>)
             {
+                if (!value.schema)
+                    throw Error("A table schema cannot be null at '" + std::string{path} + "'");
                 validate_schema_definition(*value.schema, path, graph, scope);
             }
             else if constexpr (std::is_same_v<T, RefType>)
@@ -734,6 +747,8 @@ inline void validate_type_definition(const Type& type, std::string_view path,
             {
                 for (const auto& tag : sorted_names(value.alternatives))
                 {
+                    if (!value.alternatives.at(tag))
+                        throw Error("Tagged alternative '" + tag + "' needs a non-null schema");
                     validate_schema_definition(*value.alternatives.at(tag),
                                                child_parameter_path(path, tag), graph, scope);
                 }

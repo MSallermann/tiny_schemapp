@@ -71,6 +71,29 @@ namespace detail
 {
 struct SchemaCopier;
 
+/** @internal @brief Rejects back edges while permitting repeated shared declarations. */
+template <typename T>
+class ActiveDeclaration
+{
+   public:
+    ActiveDeclaration(std::unordered_set<const T*>& active, const T& node, const char* message)
+        : active_(active), node_(&node)
+    {
+        if (!active_.insert(node_).second)
+            throw Error(message);
+    }
+    ~ActiveDeclaration()
+    {
+        active_.erase(node_);
+    }
+    ActiveDeclaration(const ActiveDeclaration&) = delete;
+    ActiveDeclaration& operator=(const ActiveDeclaration&) = delete;
+
+   private:
+    std::unordered_set<const T*>& active_;
+    const T* node_;
+};
+
 /** @internal @brief Tests storage membership without instantiating std::get. */
 template <typename T, typename Variant>
 inline constexpr bool variant_contains_v = false;
@@ -132,7 +155,11 @@ inline void append_formatted_error(std::string& output, const std::exception& er
 
     try
     {
-        std::rethrow_if_nested(error);
+        // throw_with_nested() is also legal outside a catch handler, in which
+        // case rethrow_nested() would terminate because there is no saved cause.
+        if (const auto* nested = dynamic_cast<const std::nested_exception*>(&error))
+            if (const auto cause = nested->nested_ptr())
+                std::rethrow_exception(cause);
     }
     catch (const std::exception& nested)
     {
@@ -497,7 +524,7 @@ struct Type
      * @param alternatives Nonempty tag-to-schema map; pointers must be non-null.
      *                     Each schema must already describe its discriminator entry.
      * @return A Type retaining the supplied schemas through shared ownership.
-     * @throws Error If discriminator or alternatives is empty.
+     * @throws Error If discriminator or alternatives is empty, or a schema pointer is null.
      * This low-level factory does not insert discriminator fields. Prefer
      * Schema::Tagged or Field::Tagged to assemble payload-only alternatives.
      */
@@ -508,6 +535,9 @@ struct Type
             throw Error("A tagged table discriminator cannot be empty");
         if (alternatives.empty())
             throw Error("A tagged table needs at least one alternative");
+        for (const auto& [tag, schema] : alternatives)
+            if (!schema)
+                throw Error("Tagged alternative '" + tag + "' needs a non-null schema");
         return Type{TaggedTableType{std::move(discriminator), std::move(alternatives)}};
     }
 
@@ -812,11 +842,19 @@ inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field);
 /** @internal @brief Returns the scalar declaration reached through arrays, or nullptr. */
 inline const Type* scalar_leaf_type(const Type& type)
 {
-    if (type.holds<SingleType>() || type.holds<ScalarType>())
-        return &type;
-    if (type.holds<ArrayType>())
-        return scalar_leaf_type(*type.get<ArrayType>().element_type);
-    return nullptr;
+    const Type* current = &type;
+    std::unordered_set<const Type*> active;
+    while (current->holds<ArrayType>())
+    {
+        if (!active.insert(current).second)
+            throw Error(
+                "Array element types contain an owning pointer cycle; "
+                "use Schema::self or Schema::ref() for recursive tables");
+        current = current->get<ArrayType>().element_type.get();
+        if (!current)
+            throw Error("An array needs a non-null element type");
+    }
+    return current->holds<SingleType>() || current->holds<ScalarType>() ? current : nullptr;
 }
 
 /** @internal @brief Identifies scalar kinds that support numeric bounds. */
@@ -2774,6 +2812,15 @@ inline void validate_field_definition(const Field& field, std::string_view path,
     const std::string field_path =
         field.m_unnamed ? std::string{path} : child_parameter_path(path, field.m_name);
 
+    // Element metadata has its own pointer chain, independent of the type graph.
+    // Check it before recursively inspecting constraints or default values.
+    std::unordered_set<const Field*> elements;
+    for (auto element = &field; element->m_array_element_field;
+         element = element->m_array_element_field.get())
+        if (!elements.insert(element).second)
+            throw Error("Schema field '" + field_path +
+                        "' has an owning pointer cycle in its array element fields");
+
     const auto* leaf_type = scalar_leaf_type(field.m_type);
     if (field.m_unnamed)
     {
@@ -3041,10 +3088,14 @@ inline void validate_type_definition(const Type& type, std::string_view path,
 
             if constexpr (std::is_same_v<T, ArrayType>)
             {
+                // Extra-entry types do not pass through field validation first.
+                (void)scalar_leaf_type(type);
                 validate_type_definition(*value.element_type, path, graph, owner, scope);
             }
             else if constexpr (std::is_same_v<T, TableType>)
             {
+                if (!value.schema)
+                    throw Error("A table schema cannot be null at '" + std::string{path} + "'");
                 validate_schema_definition(*value.schema, path, graph, scope);
             }
             else if constexpr (std::is_same_v<T, RefType>)
@@ -3056,6 +3107,8 @@ inline void validate_type_definition(const Type& type, std::string_view path,
             {
                 for (const auto& tag : sorted_names(value.alternatives))
                 {
+                    if (!value.alternatives.at(tag))
+                        throw Error("Tagged alternative '" + tag + "' needs a non-null schema");
                     validate_schema_definition(*value.alternatives.at(tag),
                                                child_parameter_path(path, tag), graph, scope);
                 }
@@ -3187,6 +3240,178 @@ inline void Schema::validate() const
 /** @file
  * @brief Checked, borrowed views of values, arrays, and tables with diagnostic paths.
  */
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2027 Moritz Sallermann
+
+
+/** @file
+ * @brief Borrowed application options passed explicitly through conversion.
+ */
+#include <typeindex>
+
+namespace tiny_schema
+{
+namespace detail
+{
+template <typename... Types>
+inline constexpr bool distinct_context_types = true;
+
+template <typename First, typename... Rest>
+inline constexpr bool distinct_context_types<First, Rest...> =
+    (!std::same_as<std::remove_cv_t<First>, std::remove_cv_t<Rest>> && ...) &&
+    distinct_context_types<Rest...>;
+
+/** @internal @brief Shared storage for the two directional context types. */
+class ContextStorage
+{
+   public:
+    ContextStorage() = default;
+
+    template <typename... Options>
+        requires(sizeof...(Options) > 0 &&
+                 (!std::is_base_of_v<ContextStorage, std::remove_cv_t<Options>> && ...))
+    explicit ContextStorage(Options&... options)
+    {
+        replace(options...);
+    }
+
+    /**
+     * @brief Finds an option by its exact type, ignoring top-level const.
+     * @return A borrowed const pointer, or nullptr when this type is absent.
+     * No base-class conversions or implicit conversions are performed.
+     */
+    template <typename T>
+    const std::remove_reference_t<T>* get_if() const
+    {
+        static_assert(std::is_object_v<T> && !std::is_volatile_v<T>,
+                      "tiny_schema: context options must be non-volatile object types");
+        if constexpr (std::is_object_v<T> && !std::is_volatile_v<T>)
+            for (const auto& entry : entries_)
+                if (entry.type == std::type_index(typeid(T)))
+                    return static_cast<const T*>(entry.value);
+        return nullptr;
+    }
+
+   protected:
+    template <typename... Options>
+    void replace(Options&... options)
+    {
+        constexpr bool objects =
+            ((std::is_object_v<Options> && !std::is_volatile_v<Options>) && ...);
+        static_assert(objects, "tiny_schema: context options must be non-volatile object types");
+        static_assert(
+            distinct_context_types<Options...>,
+            "tiny_schema: a conversion context cannot contain the same option type twice");
+        if constexpr (objects && distinct_context_types<Options...>)
+        {
+            auto add = [this](const auto& option)
+            {
+                const Entry replacement{
+                    std::type_index(typeid(std::remove_cvref_t<decltype(option)>)),
+                    std::addressof(option)};
+                for (auto& entry : entries_)
+                    if (entry.type == replacement.type)
+                    {
+                        entry = replacement;
+                        return;
+                    }
+                entries_.push_back(replacement);
+            };
+            (add(options), ...);
+        }
+    }
+
+   private:
+    struct Entry
+    {
+        std::type_index type;
+        const void* value;
+    };
+    std::vector<Entry> entries_;
+};
+}  // namespace detail
+
+/**
+ * @brief Per-call, read-only access to application-owned loading options.
+ *
+ * Construct with zero or more lvalue option objects of distinct types. Options
+ * are borrowed, never copied; temporaries are rejected. They must outlive the
+ * context, its copies, and all conversions using them. get_if<T>() returns a
+ * const pointer or nullptr. Copying a context copies only its borrowed handles.
+ *
+ * Pass to get/as, from_config, or toml::load. Bindings and supplied containers
+ * forward it to readers accepting const ReadContext&. Custom readers must
+ * explicitly forward it when delegating. Configs, values, and bindings do not
+ * retain the context. Validation and defaults are independent of this context.
+ * @code
+ * LoadOptions options{base_directory};
+ * ReadContext context{options};
+ * auto settings = binding.from_config(config, context);
+ * @endcode
+ */
+class ReadContext : public detail::ContextStorage
+{
+   public:
+    using detail::ContextStorage::ContextStorage;
+
+    /** @brief Returns a borrowed const option pointer by exact type, or nullptr if absent. */
+    template <typename T>
+    const std::remove_reference_t<T>* get_if() const
+    {
+        return detail::ContextStorage::get_if<T>();
+    }
+
+    /**
+     * @brief Copies this context, adding or replacing borrowed options by type.
+     * @return An independent set of handles; the original context is unchanged.
+     * Replacement objects must outlive the returned context and its uses. Use a
+     * child context to override one subtree's options while retaining other services.
+     */
+    template <typename... Options>
+    ReadContext with(Options&... options) const
+    {
+        auto result = *this;
+        result.replace(options...);
+        return result;
+    }
+};
+
+/**
+ * @brief Per-call, read-only access to application-owned serialization options.
+ *
+ * Shares ReadContext's borrowing and exact-type lookup rules. Pass to to_value,
+ * to_config, or TOML writers. Nested bindings and supplied containers forward it
+ * to writers accepting const WriteContext&. Ordinary writers remain supported.
+ * The application defines representations and any external resources; the
+ * library only transports options. Each concurrent export can use its own context.
+ */
+class WriteContext : public detail::ContextStorage
+{
+   public:
+    using detail::ContextStorage::ContextStorage;
+
+    /** @brief Returns a borrowed const option pointer by exact type, or nullptr if absent. */
+    template <typename T>
+    const std::remove_reference_t<T>* get_if() const
+    {
+        return detail::ContextStorage::get_if<T>();
+    }
+
+    /**
+     * @brief Copies this context, adding or replacing borrowed options by type.
+     * @return An independent set of handles; the original context is unchanged.
+     * Replacement objects must outlive the returned context and its uses. Use a
+     * child context to override one subtree's options while retaining other services.
+     */
+    template <typename... Options>
+    WriteContext with(Options&... options) const
+    {
+        auto result = *this;
+        result.replace(options...);
+        return result;
+    }
+};
+}  // namespace tiny_schema
 #include <iterator>
 
 namespace tiny_schema
@@ -3232,6 +3457,7 @@ class ValueView
      * @tparam Converter Read policy, inferred from conversion when supplied.
      * @param conversion Borrowed for this call. A reader for the complete T takes
      *                   precedence; otherwise supported containers compose it for elements.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return The reader's T, without changing the source value.
      *
      * Defaults return owned values; custom converters must document any borrowing.
@@ -3245,15 +3471,26 @@ class ValueView
      * @endcode
      */
     template <typename T, typename Converter = converter<T>>
-    T as(const Converter& conversion = {}) const
+        requires(!std::same_as<Converter, ReadContext>)
+    T as(const Converter& conversion = {}, const ReadContext& context = {}) const
     {
         try
         {
             // Reading only needs read(); a converter may intentionally have no writer.
             if constexpr (requires {
-                              { conversion.read(*this) } -> std::same_as<T>;
+                              { conversion.read(*this, context) } -> std::same_as<T>;
                           })
+                return conversion.read(*this, context);
+            else if constexpr (requires {
+                                   { conversion.read(*this) } -> std::same_as<T>;
+                               })
                 return conversion.read(*this);
+            else if constexpr (requires {
+                                   {
+                                       converter<T>{}.read(*this, conversion, context)
+                                   } -> std::same_as<T>;
+                               })
+                return converter<T>{}.read(*this, conversion, context);
             else if constexpr (requires {
                                    { converter<T>{}.read(*this, conversion) } -> std::same_as<T>;
                                })
@@ -3278,6 +3515,13 @@ class ValueView
             std::throw_with_nested(
                 detail::ValueError(detail::value_location(path_) + ": conversion failed."));
         }
+    }
+
+    /** @brief Reads with the default converter and explicit per-call context. */
+    template <typename T>
+    T as(const ReadContext& context) const
+    {
+        return as<T>(converter<T>{}, context);
     }
 
     /**
@@ -3591,7 +3835,8 @@ namespace tiny_schema
  * @tparam Enable Optional parameter for conditional specializations; defaults to void.
  *
  * A specialization normally provides const read(ValueView) -> T and
- * write(const T&) -> Value operations. Define it before first use, outside the
+ * write(const T&) -> Value operations. Each operation may also accept a trailing
+ * const ReadContext& or const WriteContext&, respectively. Define it before first use, outside the
  * application type. It is shared by Config::get<T>(), ValueView::as<T>(),
  * to_value(), builders, and automatic binding fields.
  *
@@ -3608,6 +3853,7 @@ struct converter
 /**
  * @brief Tests whether a const converter reads T from a view and writes T to Value.
  *
+ * Operations may also accept a trailing const ReadContext& / const WriteContext&.
  * Both return types must match exactly. This checks signatures, not round-trip
  * correctness or schema compatibility. Conversion does not infer a schema;
  * callers declare constraints separately through Field and Schema.
@@ -3615,10 +3861,21 @@ struct converter
  * @tparam T The complete application value being converted.
  */
 template <typename Converter, typename T>
-concept ValueConverterFor = requires(const Converter& conversion, ValueView view, const T& value) {
-    { conversion.read(view) } -> std::same_as<T>;
-    { conversion.write(value) } -> std::same_as<Value>;
-};
+concept ValueConverterFor =
+    (
+        requires(const Converter& c, ValueView v) {
+            { c.read(v) } -> std::same_as<T>;
+        } ||
+        requires(const Converter& c, ValueView v, const ReadContext& context) {
+            { c.read(v, context) } -> std::same_as<T>;
+        }) &&
+    (
+        requires(const Converter& c, const T& v) {
+            { c.write(v) } -> std::same_as<Value>;
+        } ||
+        requires(const Converter& c, const T& v, const WriteContext& context) {
+            { c.write(v, context) } -> std::same_as<Value>;
+        });
 
 /**
  * @brief Converter owning a read callback and a write callback by value.
@@ -3633,25 +3890,32 @@ concept ValueConverterFor = requires(const Converter& conversion, ValueView view
 template <typename T, typename Read, typename Write>
 struct ValueConverter
 {
-    static_assert(std::is_invocable_r_v<T, const Read&, ValueView&>,
+    static_assert(std::is_invocable_r_v<T, const Read&, ValueView&> ||
+                      std::is_invocable_r_v<T, const Read&, ValueView&, const ReadContext&>,
                   "tiny_schema: make_converter<T>() reader must be callable as const with "
-                  "ValueView and return a value compatible with T");
-    static_assert(std::is_invocable_r_v<Value, const Write&, const T&>,
-                  "tiny_schema: make_converter<T>() writer must be callable as const with const T& "
-                  "and return a value compatible with Value");
+                  "ValueView (optionally followed by const ReadContext&) and return a value "
+                  "compatible with T");
+    static_assert(
+        std::is_invocable_r_v<Value, const Write&, const T&> ||
+            std::is_invocable_r_v<Value, const Write&, const T&, const WriteContext&>,
+        "tiny_schema: make_converter<T>() writer must be callable as const with const T& "
+        "(optionally followed by const WriteContext&) and return a value compatible with Value");
 
     Read reader;
     Write writer;
     /**
      * @brief Invokes the stored reader to construct an application value.
      * @param view Borrowed input and diagnostic path, valid for the duration of the call.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return The T returned by reader; any borrowing must be documented by that callback.
      * No additional schema checks or exception wrapping are performed here.
      * ValueView::as<T>() supplies diagnostic wrapping when used as the entry point.
      */
-    T read(ValueView view) const
+    T read(ValueView view, const ReadContext& context = {}) const
     {
-        if constexpr (std::is_invocable_r_v<T, const Read&, ValueView&>)
+        if constexpr (std::is_invocable_r_v<T, const Read&, ValueView&, const ReadContext&>)
+            return std::invoke(reader, view, context);
+        else if constexpr (std::is_invocable_r_v<T, const Read&, ValueView&>)
             return std::invoke(reader, view);
         else
             throw Error("Invalid converter reader");
@@ -3659,12 +3923,15 @@ struct ValueConverter
     /**
      * @brief Invokes the stored writer to produce a schema value.
      * @param value Application object borrowed for the call.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return The owned Value produced by writer; the callback defines its representation.
      * Validation and exception handling are the writer's responsibility.
      */
-    Value write(const T& value) const
+    Value write(const T& value, const WriteContext& context = {}) const
     {
-        if constexpr (std::is_invocable_r_v<Value, const Write&, const T&>)
+        if constexpr (std::is_invocable_r_v<Value, const Write&, const T&, const WriteContext&>)
+            return std::invoke(writer, value, context);
+        else if constexpr (std::is_invocable_r_v<Value, const Write&, const T&>)
             return std::invoke(writer, value);
         else
             throw Error("Invalid converter writer");
@@ -3676,8 +3943,8 @@ struct ValueConverter
  * @tparam T Complete application type represented by this converter.
  * @tparam Read Read callback type, inferred from read.
  * @tparam Write Write callback type, inferred from write.
- * @param read Callable taking ValueView and returning T.
- * @param write Callable taking const T& and returning Value.
+ * @param read Callable taking ValueView, optionally const ReadContext&, and returning T.
+ * @param write Callable taking const T&, optionally const WriteContext&, and returning Value.
  * @return An object owning both callbacks, usable with get<T>(), as<T>(),
  *         to_value(value, conversion), and binding fields.
  *
@@ -3706,17 +3973,27 @@ struct DeferredConverter
     Factory reader_factory;
     Factory writer_factory;
 
-    T read(ValueView view) const
+    T read(ValueView view, const ReadContext& context = {}) const
     {
-        if constexpr (requires { accept_return<T>(std::invoke(reader_factory).read(view)); })
+        if constexpr (requires {
+                          accept_return<T>(std::invoke(reader_factory).read(view, context));
+                      })
+            return std::invoke(reader_factory).read(view, context);
+        else if constexpr (requires { accept_return<T>(std::invoke(reader_factory).read(view)); })
             return std::invoke(reader_factory).read(view);
         else
             throw Error("Invalid deferred converter reader");
     }
 
-    Value write(const T& value) const
+    Value write(const T& value, const WriteContext& context = {}) const
     {
-        if constexpr (requires { accept_return<Value>(std::invoke(writer_factory).write(value)); })
+        if constexpr (requires {
+                          accept_return<Value>(std::invoke(writer_factory).write(value, context));
+                      })
+            return std::invoke(writer_factory).write(value, context);
+        else if constexpr (requires {
+                               accept_return<Value>(std::invoke(writer_factory).write(value));
+                           })
             return std::invoke(writer_factory).write(value);
         else
             throw Error("Invalid deferred converter writer");
@@ -3745,15 +4022,23 @@ detail::DeferredConverter<T, Factory> defer_converter(Factory factory)
         static_assert(std::is_invocable_v<const Factory&>,
                       "tiny_schema: defer_converter<T>() factory must be callable as const with no "
                       "arguments");
-    else if constexpr (!requires(const Factory& f, ValueView view) {
-                           detail::accept_return<T>(std::invoke(f).read(view));
-                       })
+    else if constexpr (!(
+                           requires(const Factory& f, ValueView view) {
+                               detail::accept_return<T>(std::invoke(f).read(view));
+                           } ||
+                           requires(const Factory& f, ValueView view, const ReadContext& context) {
+                               detail::accept_return<T>(std::invoke(f).read(view, context));
+                           }))
         static_assert(
             detail::always_false_v<Factory>,
             "tiny_schema: defer_converter<T>() factory result must read ValueView into T");
-    else if constexpr (!requires(const Factory& f, const T& value) {
-                           detail::accept_return<Value>(std::invoke(f).write(value));
-                       })
+    else if constexpr (!(
+                           requires(const Factory& f, const T& value) {
+                               detail::accept_return<Value>(std::invoke(f).write(value));
+                           } ||
+                           requires(const Factory& f, const T& value, const WriteContext& context) {
+                               detail::accept_return<Value>(std::invoke(f).write(value, context));
+                           }))
         static_assert(
             detail::always_false_v<Factory>,
             "tiny_schema: defer_converter<T>() factory result must write const T& into Value");
@@ -3771,7 +4056,11 @@ namespace detail
  * elements can be read. An explicit converter for the complete T takes precedence.
  */
 template <typename T, typename Conversion>
-concept ReadableAs = requires(const Conversion& c, ValueView v) {
+concept ReadableAs = requires(const Conversion& c, ValueView v, const ReadContext& context) {
+    { c.read(v, context) } -> std::same_as<T>;
+} || requires(const Conversion& c, ValueView v, const ReadContext& context) {
+    { converter<T>{}.read(v, c, context) } -> std::same_as<T>;
+} || requires(const Conversion& c, ValueView v) {
     { c.read(v) } -> std::same_as<T>;
 } || requires(const Conversion& c, ValueView v) {
     { converter<T>{}.read(v, c) } -> std::same_as<T>;
@@ -3779,7 +4068,11 @@ concept ReadableAs = requires(const Conversion& c, ValueView v) {
 
 /** @internal @brief Checks writing independently of whether a reader exists. */
 template <typename T, typename Conversion>
-concept WritableAs = requires(const Conversion& c, const T& v) {
+concept WritableAs = requires(const Conversion& c, const T& v, const WriteContext& context) {
+    { c.write(v, context) } -> std::same_as<Value>;
+} || requires(const Conversion& c, const T& v, const WriteContext& context) {
+    { converter<T>{}.write(v, c, context) } -> std::same_as<Value>;
+} || requires(const Conversion& c, const T& v) {
     { c.write(v) } -> std::same_as<Value>;
 } || requires(const Conversion& c, const T& v) {
     { converter<T>{}.write(v, c) } -> std::same_as<Value>;
@@ -3790,6 +4083,7 @@ concept WritableAs = requires(const Conversion& c, const T& v) {
  * @brief Serializes through converter<T>, returning an owned schema Value.
  * @tparam T Source type, inferred from value.
  * @param value Source object, borrowed during conversion.
+ * @param context Borrowed per-call application options; forwarded to nested conversion.
  * @return An independent scalar, array, or table as defined by converter<T>::write().
  *
  * Table and array builders use this same customization point recursively.
@@ -3799,20 +4093,25 @@ concept WritableAs = requires(const Conversion& c, const T& v) {
  * auto values = to_value(std::vector<double>{1.0, 2.0});
  * auto text = to_value("output.dat"); // Copies the string into owned storage.
  * @endcode
- * @see make_converter, to_value(const T&, const Converter&)
+ * @see make_converter, WriteContext
  */
 template <typename T>
-Value to_value(const T& value)
+Value to_value(const T& value, const WriteContext& context = {})
 {
     if constexpr (requires {
-                      { converter<T>{}.write(value) } -> std::same_as<Value>;
+                      { converter<T>{}.write(value, context) } -> std::same_as<Value>;
                   })
+        return converter<T>{}.write(value, context);
+    else if constexpr (requires {
+                           { converter<T>{}.write(value) } -> std::same_as<Value>;
+                       })
         return converter<T>{}.write(value);
     else
     {
         static_assert(detail::always_false_v<T>,
                       "tiny_schema: no default value writer returning Value for this type. Define "
-                      "converter<T>::write(const T&) const -> Value or pass an explicit converter "
+                      "converter<T>::write(const T&, const WriteContext&) const -> Value (context "
+                      "may be omitted), or pass an explicit converter "
                       "(nested records use field(declaration, "
                       "member(pointer).convert_with(nested_binding))).");
         return Value{Null{}};
@@ -3826,6 +4125,7 @@ Value to_value(const T& value)
  * @param value Source object, borrowed for the duration of the call.
  * @param conversion Reader/writer object or a write-only policy; must be callable
  *                   through a const reference. It is not retained.
+ * @param context Borrowed per-call application options; forwarded to nested conversion.
  * @return An owning Value as produced by the selected writer.
  *
  * A converter for the complete T takes precedence. With the provided defaults,
@@ -3838,12 +4138,23 @@ Value to_value(const T& value)
  * @endcode
  */
 template <typename T, typename Converter>
-Value to_value(const T& value, const Converter& conversion)
+    requires(!std::same_as<Converter, WriteContext>)
+Value to_value(const T& value, const Converter& conversion, const WriteContext& context = {})
 {
     if constexpr (requires {
-                      { conversion.write(value) } -> std::same_as<Value>;
+                      { conversion.write(value, context) } -> std::same_as<Value>;
                   })
+        return conversion.write(value, context);
+    else if constexpr (requires {
+                           { conversion.write(value) } -> std::same_as<Value>;
+                       })
         return conversion.write(value);
+    else if constexpr (requires {
+                           {
+                               converter<T>{}.write(value, conversion, context)
+                           } -> std::same_as<Value>;
+                       })
+        return converter<T>{}.write(value, conversion, context);
     else if constexpr (requires {
                            { converter<T>{}.write(value, conversion) } -> std::same_as<Value>;
                        })
@@ -3966,6 +4277,7 @@ Value tensor_to_nested_values(const std::array<std::size_t, Rank>& shape,
  * @param getter Callable accepting const std::array<std::size_t, Rank>& and returning
  *               an element supported by to_value(). Called once per coordinate,
  *               with the last dimension varying fastest; never called for empty tensors.
+ * @param context Borrowed per-call application options; forwarded to nested conversion.
  * @return Owning nested array Value independent of the source's physical layout.
  * @throws Error If the shape's element count overflows size_t. Getter/converter
  *               exceptions propagate unchanged.
@@ -3976,19 +4288,19 @@ Value tensor_to_nested_values(const std::array<std::size_t, Rank>& shape,
  */
 template <std::size_t Rank, typename Getter>
     requires std::invocable<Getter&, const std::array<std::size_t, Rank>&>
-Value make_tensor(const std::array<std::size_t, Rank>& shape, Getter&& getter)
+Value make_tensor(const std::array<std::size_t, Rank>& shape, Getter&& getter,
+                  const WriteContext& context = {})
 {
     using Element =
         std::remove_cvref_t<std::invoke_result_t<Getter&, const std::array<std::size_t, Rank>&>>;
-    constexpr bool writable = requires(const Element& value) {
-        { converter<Element>{}.write(value) } -> std::same_as<Value>;
-    };
+    constexpr bool writable = detail::WritableAs<Element, converter<Element>>;
     static_assert(writable, "tiny_schema: make_tensor() getter must return a serializable value");
     if constexpr (writable)
     {
         detail::tensor_element_count(shape);
         return detail::tensor_to_nested_values(
-            shape, [&](const auto& indices) { return to_value(std::invoke(getter, indices)); });
+            shape,
+            [&](const auto& indices) { return to_value(std::invoke(getter, indices), context); });
     }
     else
         return Value{Null{}};
@@ -4003,6 +4315,7 @@ Value make_tensor(const std::array<std::size_t, Rank>& shape, Getter&& getter)
  * @param shape Outer-to-inner dimension lengths.
  * @param strides Nonnegative offsets in elements, not bytes, for advancing each
  *                coordinate. Zero strides repeat a value along that dimension.
+ * @param context Borrowed per-call application options; forwarded to nested conversion.
  * @return An owning array Value with the requested logical shape.
  * @throws Error For shape/offset overflow or any reachable offset beyond buffer.
  * Extra buffer elements are ignored. Empty tensors never access the buffer.
@@ -4015,7 +4328,7 @@ Value make_tensor(const std::array<std::size_t, Rank>& shape, Getter&& getter)
  */
 template <typename T, std::size_t Extent, std::size_t Rank>
 Value make_tensor(std::span<T, Extent> buffer, const std::array<std::size_t, Rank>& shape,
-                  const std::array<std::size_t, Rank>& strides)
+                  const std::array<std::size_t, Rank>& strides, const WriteContext& context = {})
 {
     auto effective_strides = strides;
     if (detail::tensor_element_count(shape) == 0)
@@ -4037,8 +4350,8 @@ Value make_tensor(std::span<T, Extent> buffer, const std::array<std::size_t, Ran
         if (maximum_offset >= buffer.size())
             throw Error("Tensor shape and strides exceed the buffer bounds");
     }
-    return detail::tensor_to_nested_values(
-        shape, effective_strides, [&](std::size_t offset) { return to_value(buffer[offset]); });
+    return detail::tensor_to_nested_values(shape, effective_strides, [&](std::size_t offset)
+                                           { return to_value(buffer[offset], context); });
 }
 
 /**
@@ -4048,14 +4361,16 @@ Value make_tensor(std::span<T, Extent> buffer, const std::array<std::size_t, Ran
  * @tparam Rank Positive number of dimensions, inferred from shape.
  * @param buffer Backing storage with at least the product of shape's extents.
  * @param shape Outer-to-inner lengths; the last dimension varies fastest.
+ * @param context Borrowed per-call application options; forwarded to nested conversion.
  * @return An independent array Value. Trailing buffer elements are ignored.
  * @throws Error For shape overflow or insufficient storage. Conversion errors propagate.
  * For column-major, sliced, or broadcast input, supply explicit element strides.
  */
 template <typename T, std::size_t Extent, std::size_t Rank>
-Value make_tensor(std::span<T, Extent> buffer, const std::array<std::size_t, Rank>& shape)
+Value make_tensor(std::span<T, Extent> buffer, const std::array<std::size_t, Rank>& shape,
+                  const WriteContext& context = {})
 {
-    return make_tensor(buffer, shape, detail::tensor_row_major_strides(shape));
+    return make_tensor(buffer, shape, detail::tensor_row_major_strides(shape), context);
 }
 
 /** @brief One named C++ value converted eagerly for make_table()/make_table_value(). */
@@ -4114,6 +4429,7 @@ inline Value make_table_value(std::initializer_list<TableEntry> entries)
  * @param size Number of output elements; zero produces an empty array.
  * @param getter Called once for each index [0, size), in increasing order.
  *               Its result is serialized with to_value().
+ * @param context Borrowed per-call application options; forwarded to nested conversion.
  * @return An owning array Value, without applying a schema.
  * Getter and conversion exceptions propagate unchanged. Use this builder for
  * custom containers that expose indexed access without a container converter.
@@ -4123,19 +4439,17 @@ inline Value make_table_value(std::initializer_list<TableEntry> entries)
  */
 template <typename Getter>
     requires std::invocable<Getter&, std::size_t>
-Value make_array(std::size_t size, Getter&& getter)
+Value make_array(std::size_t size, Getter&& getter, const WriteContext& context = {})
 {
     using Element = std::remove_cvref_t<std::invoke_result_t<Getter&, std::size_t>>;
-    constexpr bool writable = requires(const Element& value) {
-        { converter<Element>{}.write(value) } -> std::same_as<Value>;
-    };
+    constexpr bool writable = detail::WritableAs<Element, converter<Element>>;
     static_assert(writable, "tiny_schema: make_array() getter must return a serializable value");
     if constexpr (writable)
     {
         ArrayValue values;
         values.reserve(size);
         for (std::size_t index = 0; index < size; ++index)
-            values.push_back(to_value(std::invoke(getter, std::size_t{index})));
+            values.push_back(to_value(std::invoke(getter, std::size_t{index}), context));
         return Value{std::move(values)};
     }
     else
@@ -4568,6 +4882,7 @@ struct Config
      * @tparam Converter Conversion policy; normally inferred from conversion.
      * @param name Literal top-level key; use a child Config or TableView to descend.
      * @param conversion Borrowed for this call; defaults to converter<T>{}.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return The converted T. Provided converters return owning values; a custom
      *         converter must document any references it retains to the input.
      *
@@ -4585,13 +4900,22 @@ struct Config
      * @endcode
      */
     template <typename T, typename Converter = converter<T>>
-    T get(std::string_view name, const Converter& conversion = {}) const
+        requires(!std::same_as<Converter, ReadContext>)
+    T get(std::string_view name, const Converter& conversion = {},
+          const ReadContext& context = {}) const
     {
         if constexpr (detail::OptionalTraits<std::remove_cvref_t<T>>::value)
             if (!contains(name))
                 return std::nullopt;
         return ValueView(at(name), detail::child_parameter_path("", name))
-            .template as<T>(conversion);
+            .template as<T>(conversion, context);
+    }
+
+    /** @brief Reads a named value with its default converter and per-call context. */
+    template <typename T>
+    T get(std::string_view name, const ReadContext& context) const
+    {
+        return get<T>(name, converter<T>{}, context);
     }
 
     /**
@@ -4725,7 +5049,7 @@ namespace tiny_schema
 {
 
 /** @brief Version of the table representation produced by export_schema(). */
-inline constexpr std::int64_t exported_schema_format_version = 1;
+inline constexpr std::int64_t exported_schema_format_version = 2;
 
 /**
  * @brief Builds an independent schema for the exported declaration format.
@@ -4741,7 +5065,7 @@ inline Schema exported_schema_schema()
                  Field::Bool("optional"),
                  Field::String("label").optional(),
                  Field::String("description").optional(),
-                 Field::Any("default_value").optional(),
+                 Field::Table("default_value", Schema::ref("default_value")).optional(),
                  Field::Number("min").optional(),
                  Field::Number("max").optional(),
                  Field::Bool("min_exclusive").optional(),
@@ -4762,6 +5086,13 @@ inline Schema exported_schema_schema()
               Field::Table("extra_entry_field", Schema::ref("field")).optional(),
               Field::Map("definitions", Schema::ref("schema")).optional()}},
          {"field", std::move(field)},
+         {"default_value",
+          Schema::Tagged(
+              "kind", {{"Null", Schema{}},
+                       // Any preserves nonfinite scalars in defaults of unconstrained Any fields.
+                       {"Scalar", Schema{Field::Any("value")}},
+                       {"Array", Schema{Field::Array("items", Schema::ref("default_value"))}},
+                       {"Table", Schema{Field::Map("entries", Schema::ref("default_value"))}}})},
          {"tagged", Schema{Field::String("discriminator"),
                            Field::Map("alternatives", Schema::ref("schema"))}},
          {"type",
@@ -4785,20 +5116,63 @@ inline Schema exported_schema_schema()
 
 namespace detail
 {
-/** @internal @brief Exports a graph while rejecting cycles through concrete schema pointers. */
-inline TableValue export_schema_impl(const Schema& schema,
-                                     std::unordered_set<const Schema*>& active)
+/** @internal @brief Encodes defaults without null literals, including in arrays and tables. */
+inline TableValue export_default_value(const Value& value)
 {
-    if (!active.insert(&schema).second)
-        throw Error(
-            "Cannot export a cycle through concrete schema pointers; use Schema::self "
-            "or Schema::ref for recursive declarations");
+    TableValue result;
+    if (value.holds<Null>())
+        result.emplace("kind", Scalar{std::string{"Null"}});
+    else if (value.holds<Scalar>())
+    {
+        result.emplace("kind", Scalar{std::string{"Scalar"}});
+        result.emplace("value", value);
+    }
+    else if (value.holds<ArrayValue>())
+    {
+        result.emplace("kind", Scalar{std::string{"Array"}});
+        ArrayValue items;
+        items.reserve(value.get<ArrayValue>().size());
+        for (const auto& item : value.get<ArrayValue>())
+            items.emplace_back(export_default_value(item));
+        result.emplace("items", std::move(items));
+    }
+    else
+    {
+        result.emplace("kind", Scalar{std::string{"Table"}});
+        TableValue entries;
+        entries.reserve(value.get<TableValue>().size());
+        for (const auto& [name, entry] : value.get<TableValue>())
+            entries.emplace(name, export_default_value(entry));
+        result.emplace("entries", std::move(entries));
+    }
+    return result;
+}
+
+/** @internal @brief Tracks every owning declaration kind during export. */
+struct ExportTraversal
+{
+    std::unordered_set<const Schema*> schemas;
+    std::unordered_set<const Type*> types;
+    std::unordered_set<const Field*> fields;
+};
+
+/** @internal @brief Exports a graph while rejecting cycles and null declaration pointers. */
+inline TableValue export_schema_impl(const Schema& schema, ExportTraversal& active)
+{
+    const ActiveDeclaration schema_guard(
+        active.schemas, schema,
+        "Cannot export a cycle through concrete schema pointers; use Schema::self "
+        "or Schema::ref for recursive declarations");
     const auto export_tagged = [&](const TaggedTableType& tagged)
     {
         TableValue alternatives;
         alternatives.reserve(tagged.alternatives.size());
         for (const auto& [tag, alternative] : tagged.alternatives)
+        {
+            if (!alternative)
+                throw Error("Tagged alternative '" + tag + "' needs a non-null schema");
             alternatives.emplace(tag, export_schema_impl(*alternative, active));
+        }
         TableValue result;
         result.reserve(2);
         result.emplace("discriminator", Scalar{tagged.discriminator});
@@ -4808,6 +5182,9 @@ inline TableValue export_schema_impl(const Schema& schema,
 
     const auto export_type = [&](const auto& self, const Type& type) -> TableValue
     {
+        const ActiveDeclaration type_guard(
+            active.types, type,
+            "Cannot export an owning pointer cycle through array element types");
         return type.visit(
             [&](const auto& descriptor) -> TableValue
             {
@@ -4836,6 +5213,8 @@ inline TableValue export_schema_impl(const Schema& schema,
                 }
                 else if constexpr (std::is_same_v<T, ArrayType>)
                 {
+                    if (!descriptor.element_type)
+                        throw Error("An array needs a non-null element type");
                     result.emplace("kind", Scalar{std::string{"Array"}});
                     result.emplace("element_type", self(self, *descriptor.element_type));
                     result.emplace("rectangular", Scalar{descriptor.rectangular});
@@ -4851,6 +5230,8 @@ inline TableValue export_schema_impl(const Schema& schema,
                 }
                 else if constexpr (std::is_same_v<T, TableType>)
                 {
+                    if (!descriptor.schema)
+                        throw Error("A table schema cannot be null");
                     result.emplace("kind", Scalar{std::string{"Table"}});
                     result.emplace("schema", export_schema_impl(*descriptor.schema, active));
                 }
@@ -4871,6 +5252,9 @@ inline TableValue export_schema_impl(const Schema& schema,
 
     const auto export_field = [&](const auto& self, const Field& field) -> TableValue
     {
+        const ActiveDeclaration field_guard(
+            active.fields, field,
+            "Cannot export an owning pointer cycle through array element fields");
         TableValue result;
         result.reserve(15);
         result.emplace("name", Scalar{field.m_name});
@@ -4882,7 +5266,7 @@ inline TableValue export_schema_impl(const Schema& schema,
         if (field.m_description)
             result.emplace("description", Scalar{*field.m_description});
         if (field.m_default_value)
-            result.emplace("default_value", *field.m_default_value);
+            result.emplace("default_value", export_default_value(*field.m_default_value));
         if (field.m_min)
         {
             result.emplace("min", *field.m_min);
@@ -4930,10 +5314,13 @@ inline TableValue export_schema_impl(const Schema& schema,
         TableValue definitions;
         definitions.reserve(schema.definitions.size());
         for (const auto& [name, definition] : schema.definitions)
+        {
+            if (!definition)
+                throw Error("Schema definition '" + name + "' needs a non-null schema");
             definitions.emplace(name, export_schema_impl(*definition, active));
+        }
         result.emplace("definitions", std::move(definitions));
     }
-    active.erase(&schema);
     return result;
 }
 }  // namespace detail
@@ -4941,13 +5328,15 @@ inline TableValue export_schema_impl(const Schema& schema,
 /**
  * @brief Copies declarations, constraints, and metadata into a versioned value table.
  * Does not validate the source or run/export runtime callbacks. References remain
- * symbolic. Call schema.validate() separately when exporting an unchecked declaration.
- * @throws Error For cycles through concrete schema pointers. Express recursion with
- * Schema::self or Schema::ref so its exported representation stays finite.
+ * symbolic. Defaults use tagged value trees so nulls survive TOML serialization.
+ * Call schema.validate() separately when exporting an unchecked declaration.
+ * @throws Error For null declaration pointers or cycles through owning schema, type,
+ * or element-field pointers. Express recursion with Schema::self or Schema::ref
+ * so its exported representation stays finite.
  */
 inline TableValue export_schema(const Schema& schema)
 {
-    std::unordered_set<const Schema*> active;
+    detail::ExportTraversal active;
     return detail::export_schema_impl(schema, active);
 }
 
@@ -4974,12 +5363,16 @@ namespace detail
 template <typename T>
 concept ConvertibleToConfig = requires(const T& value) {
     { value.to_config() } -> std::same_as<Config>;
+} || requires(const T& value, const WriteContext& context) {
+    { value.to_config(context) } -> std::same_as<Config>;
 };
 
 /** @internal @brief Detects a domain factory for the supplied default converter. */
 template <typename T>
 concept ConstructibleFromConfig = requires(const Config& config) {
     { T::from_config(config) } -> std::same_as<T>;
+} || requires(const Config& config, const ReadContext& context) {
+    { T::from_config(config, context) } -> std::same_as<T>;
 };
 }  // namespace detail
 
@@ -5066,15 +5459,16 @@ struct converter<std::span<T, Extent>>
     /**
      * @brief Copies span elements into an owning array using their default converters.
      * @param values Borrowed sequence, needed only during this call; order is preserved.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An array Value independent of the span and its storage.
      * Element-converter exceptions propagate. Reading into a span is not provided;
      * use an owning destination type or an application converter.
      */
-    Value write(std::span<T, Extent> values) const
+    Value write(std::span<T, Extent> values, const WriteContext& context = {}) const
     {
         ArrayValue result;
         result.reserve(values.size());
-        for (const auto& value : values) result.push_back(to_value(value));
+        for (const auto& value : values) result.push_back(to_value(value, context));
         return Value{std::move(result)};
     }
 };
@@ -5115,32 +5509,36 @@ struct converter<Value>
 template <typename T>
 struct converter<std::optional<T>>
 {
-    std::optional<T> read(ValueView view) const
+    std::optional<T> read(ValueView view, const ReadContext& context = {}) const
+        requires detail::ReadableAs<T, converter<T>>
     {
         if (view.value().holds<Null>())
             return std::nullopt;
-        return view.template as<T>();
+        return view.template as<T>(context);
     }
 
     template <typename Conversion>
         requires detail::ReadableAs<T, Conversion>
-    std::optional<T> read(ValueView view, const Conversion& conversion) const
+    std::optional<T> read(ValueView view, const Conversion& conversion,
+                          const ReadContext& context = {}) const
     {
         if (view.value().holds<Null>())
             return std::nullopt;
-        return view.template as<T>(conversion);
+        return view.template as<T>(conversion, context);
     }
 
-    Value write(const std::optional<T>& value) const
+    Value write(const std::optional<T>& value, const WriteContext& context = {}) const
+        requires detail::WritableAs<T, converter<T>>
     {
-        return value ? to_value(*value) : Value{Null{}};
+        return value ? to_value(*value, context) : Value{Null{}};
     }
 
     template <typename Conversion>
         requires detail::WritableAs<T, Conversion>
-    Value write(const std::optional<T>& value, const Conversion& conversion) const
+    Value write(const std::optional<T>& value, const Conversion& conversion,
+                const WriteContext& context = {}) const
     {
-        return value ? to_value(*value, conversion) : Value{Null{}};
+        return value ? to_value(*value, conversion, context) : Value{Null{}};
     }
 };
 
@@ -5210,6 +5608,7 @@ struct converter<Config>
  * @brief Converts domain types through their from_config() and/or to_config() methods.
  *
  * Reading supplies an owning child Config and does not call T::schema().
+ * Contextual domain methods take precedence; otherwise ordinary methods are used.
  * Writing uses T::to_config() when available. External converter<T>
  * specializations and local converters do not require these domain methods.
  */
@@ -5220,6 +5619,7 @@ struct converter<T>
     /**
      * @brief Delegates table conversion to the domain type's static factory.
      * @param view Borrowed table to copy into the Config passed to T::from_config().
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return T as returned by the domain factory.
      * @throws Error If view is not a table or the factory fails. Factory exceptions
      *               are nested with the input location, even when the factory uses
@@ -5227,13 +5627,18 @@ struct converter<T>
      * Does not call T::schema(). The factory controls validation and must not retain
      * references to the temporary Config passed to it.
      */
-    T read(ValueView view) const
+    T read(ValueView view, const ReadContext& context = {}) const
         requires detail::ConstructibleFromConfig<T>
     {
         const auto config = converter<Config>{}.read(view);
         try
         {
-            return T::from_config(config);
+            if constexpr (requires {
+                              { T::from_config(config, context) } -> std::same_as<T>;
+                          })
+                return T::from_config(config, context);
+            else
+                return T::from_config(config);
         }
         catch (...)
         {
@@ -5244,14 +5649,21 @@ struct converter<T>
     }
     /**
      * @brief Delegates serialization to the domain object's to_config() method.
-     * @param value Borrowed application object with a const to_config() returning Config.
+     * @param value Borrowed application object with a const to_config() returning Config,
+     *              optionally accepting const WriteContext&.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An owning table Value transferred from the returned Config.
      * The domain method controls validation; its exceptions propagate unchanged.
      */
-    Value write(const T& value) const
+    Value write(const T& value, const WriteContext& context = {}) const
         requires detail::ConvertibleToConfig<T>
     {
-        return Value{value.to_config().values()};
+        if constexpr (requires {
+                          { value.to_config(context) } -> std::same_as<Config>;
+                      })
+            return Value{value.to_config(context).values()};
+        else
+            return Value{value.to_config().values()};
     }
 };
 
@@ -5267,13 +5679,14 @@ struct converter<Tensor<T, Rank>>
     /**
      * @brief Converts a rectangular nested scalar array into an owning tensor.
      * @param view Nested array input, with exactly Rank dimensions.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return Tensor<T, Rank> containing flat row-major data and the observed shape.
      * @throws Error For wrong rank, jagged rows, incompatible scalar kinds, or scalar
      *               values outside T's range. No field schema is inferred.
      * Dimensions below an empty axis are reported as zero: nested array storage cannot
      * encode the lengths of children that do not exist.
      */
-    Tensor<T, Rank> read(ValueView view) const
+    Tensor<T, Rank> read(ValueView view, const ReadContext& context = {}) const
         requires(std::is_arithmetic_v<T> || std::same_as<T, std::string>)
     {
         detail::ArrayShape observed;
@@ -5283,7 +5696,7 @@ struct converter<Tensor<T, Rank>>
         {
             if (depth == Rank)
             {
-                data.push_back(current.template as<T>());
+                data.push_back(current.template as<T>(context));
                 return;
             }
             if (!current.value().holds<ArrayValue>())
@@ -5319,17 +5732,18 @@ struct converter<Tensor<T, Rank>>
     /**
      * @brief Serializes tensor data as nested arrays in logical dimension order.
      * @param value Tensor with consistent shape and row-major element storage.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An owning nested array Value; leaves use their default converters.
      * @throws Error For shape overflow or a shape/data-count mismatch.
      * Element-converter errors propagate. Empty axes cannot encode deeper extents.
      */
-    Value write(const Tensor<T, Rank>& value) const
+    Value write(const Tensor<T, Rank>& value, const WriteContext& context = {}) const
     {
         if (detail::tensor_element_count(value.shape()) != value.data().size())
             throw Error("Tensor shape does not match its stored element count");
         return detail::tensor_to_nested_values(
             value.shape(), detail::tensor_row_major_strides(value.shape()),
-            [&](std::size_t offset) { return to_value(value.data()[offset]); });
+            [&](std::size_t offset) { return to_value(value.data()[offset], context); });
     }
 };
 
@@ -5339,18 +5753,34 @@ struct converter<std::vector<T, Allocator>>
 {
     using container_type = std::vector<T, Allocator>;
 
+    /** @brief Reads elements with their default converters and per-call context. */
+    container_type read(ValueView view, const ReadContext& context) const
+        requires detail::ReadableAs<T, converter<T>>
+    {
+        return read(view, converter<T>{}, context);
+    }
+
+    /** @brief Writes elements with their default converters and per-call context. */
+    Value write(const container_type& value, const WriteContext& context) const
+        requires detail::WritableAs<T, converter<T>>
+    {
+        return write(value, converter<T>{}, context);
+    }
+
     /**
      * @brief Reads array elements into an owning sequence in input order.
      * @tparam Conversion Element reader, defaulting to converter<T>.
      * @param view Borrowed array with each element convertible to T.
      * @param conversion Borrowed policy for T, or recursively for supported nested elements.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return A new container preserving element order and owning its converted values.
      * @throws Error If input is not an array or an element cannot be converted.
      * The result uses a default-constructed allocator and accepts any array length.
      */
     template <typename Conversion = converter<T>>
         requires detail::ReadableAs<T, Conversion>
-    container_type read(ValueView view, const Conversion& conversion = {}) const
+    container_type read(ValueView view, const Conversion& conversion = {},
+                        const ReadContext& context = {}) const
     {
         constexpr bool default_policies = std::is_default_constructible_v<Allocator>;
         static_assert(default_policies,
@@ -5368,7 +5798,8 @@ struct converter<std::vector<T, Allocator>>
             const auto array = view.as_array();
             container_type result;
             result.reserve(array.size());
-            for (auto element : array) result.push_back(element.template as<T>(conversion));
+            for (auto element : array)
+                result.push_back(element.template as<T>(conversion, context));
             return result;
         }
         else
@@ -5380,16 +5811,18 @@ struct converter<std::vector<T, Allocator>>
      * @tparam Conversion Element writer, defaulting to converter<T>.
      * @param value Source sequence, borrowed for the call.
      * @param conversion Borrowed policy for T or supported nested elements.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An array Value with one independently converted value per source element.
      * Converter exceptions propagate; no array length or element schema is inferred.
      */
     template <typename Conversion = converter<T>>
         requires detail::WritableAs<T, Conversion>
-    Value write(const container_type& value, const Conversion& conversion = {}) const
+    Value write(const container_type& value, const Conversion& conversion = {},
+                const WriteContext& context = {}) const
     {
         ArrayValue result;
         result.reserve(value.size());
-        for (const auto& element : value) result.push_back(to_value(element, conversion));
+        for (const auto& element : value) result.push_back(to_value(element, conversion, context));
         return Value{std::move(result)};
     }
 };
@@ -5401,11 +5834,26 @@ struct converter<std::array<T, N>>
 {
     using container_type = std::array<T, N>;
 
+    /** @brief Reads elements with their default converters and per-call context. */
+    container_type read(ValueView view, const ReadContext& context) const
+        requires detail::ReadableAs<T, converter<T>>
+    {
+        return read(view, converter<T>{}, context);
+    }
+
+    /** @brief Writes elements with their default converters and per-call context. */
+    Value write(const container_type& value, const WriteContext& context) const
+        requires detail::WritableAs<T, converter<T>>
+    {
+        return write(value, converter<T>{}, context);
+    }
+
     /**
      * @brief Reads array elements into an owning sequence in input order.
      * @tparam Conversion Element reader, defaulting to converter<T>.
      * @param view Borrowed array with each element convertible to T.
      * @param conversion Borrowed policy for T, or recursively for supported nested elements.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return A new container preserving element order and owning its converted values.
      * @throws Error If input is not an array or an element cannot be converted.
      * Exactly N entries are required, otherwise Error is thrown. Elements are constructed
@@ -5413,14 +5861,15 @@ struct converter<std::array<T, N>>
      */
     template <typename Conversion = converter<T>>
         requires detail::ReadableAs<T, Conversion>
-    container_type read(ValueView view, const Conversion& conversion = {}) const
+    container_type read(ValueView view, const Conversion& conversion = {},
+                        const ReadContext& context = {}) const
     {
         const auto array = view.as_array();
         if (array.size() != N)
             throw detail::ValueError(detail::array_length_error(view.path(), N, array.size()));
         return [&]<std::size_t... I>(std::index_sequence<I...>)
         {
-            return container_type{array[I].template as<T>(conversion)...};
+            return container_type{array[I].template as<T>(conversion, context)...};
         }(std::make_index_sequence<N>{});
     }
 
@@ -5429,16 +5878,18 @@ struct converter<std::array<T, N>>
      * @tparam Conversion Element writer, defaulting to converter<T>.
      * @param value Source sequence, borrowed for the call.
      * @param conversion Borrowed policy for T or supported nested elements.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An array Value with one independently converted value per source element.
      * Converter exceptions propagate; no array length or element schema is inferred.
      */
     template <typename Conversion = converter<T>>
         requires detail::WritableAs<T, Conversion>
-    Value write(const container_type& value, const Conversion& conversion = {}) const
+    Value write(const container_type& value, const Conversion& conversion = {},
+                const WriteContext& context = {}) const
     {
         ArrayValue result;
         result.reserve(value.size());
-        for (const auto& element : value) result.push_back(to_value(element, conversion));
+        for (const auto& element : value) result.push_back(to_value(element, conversion, context));
         return Value{std::move(result)};
     }
 };
@@ -5450,11 +5901,26 @@ struct converter<std::map<std::string, T, Compare, Allocator>>
 {
     using container_type = std::map<std::string, T, Compare, Allocator>;
 
+    /** @brief Reads elements with their default converters and per-call context. */
+    container_type read(ValueView view, const ReadContext& context) const
+        requires detail::ReadableAs<T, converter<T>>
+    {
+        return read(view, converter<T>{}, context);
+    }
+
+    /** @brief Writes elements with their default converters and per-call context. */
+    Value write(const container_type& value, const WriteContext& context) const
+        requires detail::WritableAs<T, converter<T>>
+    {
+        return write(value, converter<T>{}, context);
+    }
+
     /**
      * @brief Reads each table entry into an owning string-keyed container.
      * @tparam Conversion Mapped-value reader, defaulting to converter<T>.
      * @param view Borrowed table; keys are copied verbatim and values converted independently.
      * @param conversion Borrowed policy for T, or recursively for supported nested elements.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return A new container with default-constructed policy/allocator state.
      * @throws Error If input is not a table or an entry cannot be converted.
      * Conversion order follows the table's unspecified iteration order; output ordering
@@ -5462,7 +5928,8 @@ struct converter<std::map<std::string, T, Compare, Allocator>>
      */
     template <typename Conversion = converter<T>>
         requires detail::ReadableAs<T, Conversion>
-    container_type read(ValueView view, const Conversion& conversion = {}) const
+    container_type read(ValueView view, const Conversion& conversion = {},
+                        const ReadContext& context = {}) const
     {
         constexpr bool default_policies =
             std::is_default_constructible_v<Allocator> && std::is_default_constructible_v<Compare>;
@@ -5480,7 +5947,8 @@ struct converter<std::map<std::string, T, Compare, Allocator>>
         {
             container_type result;
             for (auto entry : view.as_table())
-                result.emplace(std::string{entry.key}, entry.value.template as<T>(conversion));
+                result.emplace(std::string{entry.key},
+                               entry.value.template as<T>(conversion, context));
             return result;
         }
         else
@@ -5492,16 +5960,19 @@ struct converter<std::map<std::string, T, Compare, Allocator>>
      * @tparam Conversion Mapped-value writer, defaulting to converter<T>.
      * @param value Source container, borrowed for the call.
      * @param conversion Borrowed policy for T or supported nested elements.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An owning table Value; the source comparator/hasher is not serialized.
      * Converter exceptions propagate. Field constraints require a separate schema or binding.
      */
     template <typename Conversion = converter<T>>
         requires detail::WritableAs<T, Conversion>
-    Value write(const container_type& value, const Conversion& conversion = {}) const
+    Value write(const container_type& value, const Conversion& conversion = {},
+                const WriteContext& context = {}) const
     {
         TableValue result;
         result.reserve(value.size());
-        for (const auto& [key, element] : value) result.emplace(key, to_value(element, conversion));
+        for (const auto& [key, element] : value)
+            result.emplace(key, to_value(element, conversion, context));
         return Value{std::move(result)};
     }
 };
@@ -5513,11 +5984,26 @@ struct converter<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
 {
     using container_type = std::unordered_map<std::string, T, Hash, Equal, Allocator>;
 
+    /** @brief Reads elements with their default converters and per-call context. */
+    container_type read(ValueView view, const ReadContext& context) const
+        requires detail::ReadableAs<T, converter<T>>
+    {
+        return read(view, converter<T>{}, context);
+    }
+
+    /** @brief Writes elements with their default converters and per-call context. */
+    Value write(const container_type& value, const WriteContext& context) const
+        requires detail::WritableAs<T, converter<T>>
+    {
+        return write(value, converter<T>{}, context);
+    }
+
     /**
      * @brief Reads each table entry into an owning string-keyed container.
      * @tparam Conversion Mapped-value reader, defaulting to converter<T>.
      * @param view Borrowed table; keys are copied verbatim and values converted independently.
      * @param conversion Borrowed policy for T, or recursively for supported nested elements.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return A new container with default-constructed policy/allocator state.
      * @throws Error If input is not a table or an entry cannot be converted.
      * Conversion order follows the table's unspecified iteration order; output ordering
@@ -5525,7 +6011,8 @@ struct converter<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
      */
     template <typename Conversion = converter<T>>
         requires detail::ReadableAs<T, Conversion>
-    container_type read(ValueView view, const Conversion& conversion = {}) const
+    container_type read(ValueView view, const Conversion& conversion = {},
+                        const ReadContext& context = {}) const
     {
         constexpr bool default_policies = std::is_default_constructible_v<Allocator> &&
                                           std::is_default_constructible_v<Hash> &&
@@ -5546,7 +6033,8 @@ struct converter<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
             container_type result;
             result.reserve(table.size());
             for (auto entry : table)
-                result.emplace(std::string{entry.key}, entry.value.template as<T>(conversion));
+                result.emplace(std::string{entry.key},
+                               entry.value.template as<T>(conversion, context));
             return result;
         }
         else
@@ -5558,16 +6046,19 @@ struct converter<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
      * @tparam Conversion Mapped-value writer, defaulting to converter<T>.
      * @param value Source container, borrowed for the call.
      * @param conversion Borrowed policy for T or supported nested elements.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An owning table Value; the source comparator/hasher is not serialized.
      * Converter exceptions propagate. Field constraints require a separate schema or binding.
      */
     template <typename Conversion = converter<T>>
         requires detail::WritableAs<T, Conversion>
-    Value write(const container_type& value, const Conversion& conversion = {}) const
+    Value write(const container_type& value, const Conversion& conversion = {},
+                const WriteContext& context = {}) const
     {
         TableValue result;
         result.reserve(value.size());
-        for (const auto& [key, element] : value) result.emplace(key, to_value(element, conversion));
+        for (const auto& [key, element] : value)
+            result.emplace(key, to_value(element, conversion, context));
         return Value{std::move(result)};
     }
 };
@@ -5848,7 +6339,8 @@ class FieldMapping
      *         any load_from() reader. The original mapping is unchanged.
      *
      * Automatic named-field loading needs read(ValueView) -> M, and saving needs
-     * write(const M&) -> Value, both callable through const references. Container
+     * write(const M&) -> Value, both callable through const references. Either may
+     * accept a trailing const ReadContext& or const WriteContext&, respectively. Container
      * composition may supply these operations for M from an element converter.
      * A converter for the complete M takes precedence over element composition.
      *
@@ -5871,8 +6363,11 @@ class FieldMapping
     /**
      * @brief Returns a mapping that loads its value from the surrounding config.
      * @tparam Callback Copyable callable type, inferred from reader; may be mutable.
-     * @param reader Callable accepting a borrowed TableView and returning exactly
-     *               the mapped type M, not a reference or merely a convertible type.
+     * @param reader Callable accepting a borrowed TableView and optionally a trailing
+     *               const ReadContext&, returning exactly the mapped type M, not a reference
+     *               or merely a convertible type. Forward context explicitly to child reads.
+     *               If both signatures are callable, the contextual overload is selected
+     *               and must return exactly M.
      * @return A new mapping with this reader, preserving access and conversion.
      *         The original mapping is unchanged; any previous reader is replaced.
      *
@@ -5901,9 +6396,13 @@ class FieldMapping
      * May be combined with convert_with() in either order to select a writer.
      */
     template <typename Callback>
-        requires std::copy_constructible<Callback> && std::invocable<Callback&, TableView>
+        requires std::copy_constructible<Callback>
     [[nodiscard]] auto load_from(Callback reader) const
     {
+        static_assert(std::invocable<Callback&, TableView> ||
+                          std::invocable<Callback&, TableView, const ReadContext&>,
+                      "tiny_schema: load_from() callback must accept TableView, optionally "
+                      "followed by const ReadContext&");
         return FieldMapping<Getter, Setter, Conversion, Callback>{getter_, setter_, conversion_,
                                                                   std::move(reader)};
     }
@@ -6115,10 +6614,24 @@ class RecordBinding
             }();
             constexpr bool valid_setter =
                 assign_through_getter || std::same_as<Setter, detail::NoSetter> || writable;
-            constexpr bool valid_reader =
-                !custom_reader || requires(Reader& reader, const TableView& view) {
-                    { std::invoke(reader, view) } -> std::same_as<Member>;
-                };
+            constexpr bool contextual_reader =
+                std::invocable<Reader&, const TableView&, const ReadContext&>;
+            // Validate the selected overload: an ordinary reader must not hide an
+            // invalid contextual result, including one that would narrow on assignment.
+            constexpr bool valid_reader = []
+            {
+                if constexpr (!custom_reader)
+                    return true;
+                else if constexpr (contextual_reader)
+                    return requires(Reader& reader, const TableView& view,
+                                    const ReadContext& context) {
+                        { std::invoke(reader, view, context) } -> std::same_as<Member>;
+                    };
+                else
+                    return requires(Reader& reader, const TableView& view) {
+                        { std::invoke(reader, view) } -> std::same_as<Member>;
+                    };
+            }();
             constexpr bool readable =
                 custom_reader ||
                 (default_conversion ? (detail::ReadableAs<Member, converter<Member>> ||
@@ -6129,9 +6642,9 @@ class RecordBinding
             static_assert(valid_setter,
                           "A property setter must accept the record and the getter's value type");
             static_assert(!custom_reader || writable, "load_from() needs a writable mapping");
-            static_assert(
-                valid_reader,
-                "load_from() must accept TableView and return the mapping's exact value type");
+            static_assert(valid_reader,
+                          "load_from() must accept TableView, optionally const ReadContext&, and "
+                          "return the mapping's exact value type");
             static_assert(valid_conversion,
                           "A writable property needs a reader or a readable conversion policy");
 
@@ -6139,17 +6652,19 @@ class RecordBinding
                           valid_conversion)
             {
                 Access access;
-                access.get =
-                    [getter = mapping.getter_, conversion = mapping.conversion_,
-                     name = declaration.name()](const T& value, const RecordBinding& binding)
+                access.get = [getter = mapping.getter_, conversion = mapping.conversion_,
+                              name = declaration.name()](const T& value,
+                                                         const RecordBinding& binding,
+                                                         const WriteContext& context)
                 {
                     if constexpr (!default_conversion)
-                        return to_value(std::invoke(getter, value), conversion);
+                        return to_value(std::invoke(getter, value), conversion, context);
                     else if constexpr (detail::WritableAs<Member, converter<Member>>)
-                        return to_value(std::invoke(getter, value));
+                        return to_value(std::invoke(getter, value), context);
                     else
                         return to_value(std::invoke(getter, value),
-                                        binding.template recursive_conversion<Member>(name));
+                                        binding.template recursive_conversion<Member>(name),
+                                        context);
                 };
 
                 if constexpr (writable && readable)
@@ -6158,7 +6673,8 @@ class RecordBinding
                         [getter = std::move(mapping.getter_), setter = std::move(mapping.setter_),
                          conversion = std::move(mapping.conversion_),
                          reader = std::move(mapping.reader_), name = declaration.name()](
-                            T& value, const TableView& config, const RecordBinding& binding) mutable
+                            T& value, const TableView& config, const RecordBinding& binding,
+                            const ReadContext& context) mutable
                     {
                         auto assign = [&](Member loaded)
                         {
@@ -6171,7 +6687,10 @@ class RecordBinding
                         {
                             try
                             {
-                                assign(std::invoke(reader, config));
+                                if constexpr (contextual_reader)
+                                    assign(std::invoke(reader, config, context));
+                                else
+                                    assign(std::invoke(reader, config));
                             }
                             catch (const detail::ValueError&)
                             {
@@ -6187,12 +6706,12 @@ class RecordBinding
                         else if (config.contains(name))
                         {
                             if constexpr (!default_conversion)
-                                assign(config[name].template as<Member>(conversion));
+                                assign(config[name].template as<Member>(conversion, context));
                             else if constexpr (detail::ReadableAs<Member, converter<Member>>)
-                                assign(config[name].template as<Member>());
+                                assign(config[name].template as<Member>(context));
                             else
                                 assign(config[name].template as<Member>(
-                                    binding.template recursive_conversion<Member>(name)));
+                                    binding.template recursive_conversion<Member>(name), context));
                         }
                     };
                 }
@@ -6242,11 +6761,45 @@ class RecordBinding
      */
     RecordBinding& initialize(std::function<T(const Config&)> initializer)
     {
-        if (!initializer)
-            throw Error("A binding initializer cannot be empty");
-        if (constructor_)
-            throw Error("A record binding cannot combine initialize() and construct()");
-        initializer_ = std::move(initializer);
+        return initialize<std::function<T(const Config&)>>(std::move(initializer));
+    }
+
+    /**
+     * @brief Installs an initializer with optional per-call application context.
+     * @tparam Factory Copyable callable, invoked as mutable when needed.
+     * @param factory Accepts const Config&, optionally followed by const ReadContext&,
+     *                and returns T. Context is borrowed only during construction.
+     * @return This binding, with the same validation and assignment rules as the
+     *         ordinary initializer overload. The contextual signature takes precedence.
+     * @throws Error For an empty callback or conflicting construction policy.
+     */
+    template <typename Factory>
+    RecordBinding& initialize(Factory factory)
+    {
+        constexpr bool copyable = std::is_copy_constructible_v<Factory>;
+        constexpr bool contextual =
+            std::is_invocable_r_v<T, Factory&, const Config&, const ReadContext&>;
+        constexpr bool ordinary = std::is_invocable_r_v<T, Factory&, const Config&>;
+        static_assert(copyable, "tiny_schema: initialize() callback must be copy constructible");
+        static_assert(contextual || ordinary,
+                      "tiny_schema: initialize() callback must accept const Config&, optionally "
+                      "followed by const ReadContext&, and return the bound type");
+        if constexpr (copyable && (contextual || ordinary))
+        {
+            if constexpr (requires { static_cast<bool>(factory); })
+                if (!static_cast<bool>(factory))
+                    throw Error("A binding initializer cannot be empty");
+            if (constructor_)
+                throw Error("A record binding cannot combine initialize() and construct()");
+            initializer_ = [factory = std::move(factory)](const Config& config,
+                                                          const ReadContext& context) mutable -> T
+            {
+                if constexpr (contextual)
+                    return std::invoke(factory, config, context);
+                else
+                    return std::invoke(factory, config);
+            };
+        }
         return *this;
     }
 
@@ -6276,11 +6829,45 @@ class RecordBinding
      */
     RecordBinding& construct(std::function<T(const Config&)> constructor)
     {
-        if (!constructor)
-            throw Error("A binding constructor cannot be empty");
-        if (initializer_)
-            throw Error("A record binding cannot combine initialize() and construct()");
-        constructor_ = std::move(constructor);
+        return construct<std::function<T(const Config&)>>(std::move(constructor));
+    }
+
+    /**
+     * @brief Installs a constructor with optional per-call application context.
+     * @tparam Factory Copyable callable, invoked as mutable when needed.
+     * @param factory Accepts const Config&, optionally followed by const ReadContext&,
+     *                and returns T. Context is borrowed only during construction.
+     * @return This binding, with the same validation and assignment rules as the
+     *         ordinary constructor overload. The contextual signature takes precedence.
+     * @throws Error For an empty callback or conflicting construction policy.
+     */
+    template <typename Factory>
+    RecordBinding& construct(Factory factory)
+    {
+        constexpr bool copyable = std::is_copy_constructible_v<Factory>;
+        constexpr bool contextual =
+            std::is_invocable_r_v<T, Factory&, const Config&, const ReadContext&>;
+        constexpr bool ordinary = std::is_invocable_r_v<T, Factory&, const Config&>;
+        static_assert(copyable, "tiny_schema: construct() callback must be copy constructible");
+        static_assert(contextual || ordinary,
+                      "tiny_schema: construct() callback must accept const Config&, optionally "
+                      "followed by const ReadContext&, and return the bound type");
+        if constexpr (copyable && (contextual || ordinary))
+        {
+            if constexpr (requires { static_cast<bool>(factory); })
+                if (!static_cast<bool>(factory))
+                    throw Error("A binding constructor cannot be empty");
+            if (initializer_)
+                throw Error("A record binding cannot combine initialize() and construct()");
+            constructor_ = [factory = std::move(factory)](const Config& config,
+                                                          const ReadContext& context) mutable -> T
+            {
+                if constexpr (contextual)
+                    return std::invoke(factory, config, context);
+                else
+                    return std::invoke(factory, config);
+            };
+        }
         return *this;
     }
 
@@ -6313,6 +6900,7 @@ class RecordBinding
     /**
      * @brief Implements the converter read operation for this record.
      * @param view Borrowed table to normalize; its path prefixes diagnostics.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An owning T constructed from values validated by this binding.
      * @throws Error For a non-table, invalid data, or construction failure.
      *               Construction/accessor exceptions are nested with the record
@@ -6321,13 +6909,13 @@ class RecordBinding
      * references to their temporary Config. Config::get<T>(name, binding) and
      * nested binding fields call this operation; direct Config input uses from_config().
      */
-    T read(ValueView view) const
+    T read(ValueView view, const ReadContext& context = {}) const
     {
         view.as_table();
         const Config validated(view.value().get<TableValue>(), schema_, std::string{view.path()});
         try
         {
-            return construct_normalized(validated, std::string{view.path()});
+            return construct_normalized(validated, context, std::string{view.path()});
         }
         catch (...)
         {
@@ -6340,14 +6928,15 @@ class RecordBinding
     /**
      * @brief Implements the converter write operation for this record.
      * @param value Record whose declared getters provide the payload entries.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An owned table Value, normalized and validated by this binding.
      * @throws Error On validation failure. Getter/converter exceptions may propagate.
      * Equivalent in content to to_config(value); use to_value(value, binding) to
      * write through the common converter interface. No discriminator is added.
      */
-    Value write(const T& value) const
+    Value write(const T& value, const WriteContext& context = {}) const
     {
-        return Value{to_config(value).values()};
+        return Value{to_config(value, context).values()};
     }
 
     /**
@@ -6366,6 +6955,7 @@ class RecordBinding
     /**
      * @brief Validates and constructs a record without changing the source config.
      * @param config Source values; may have been normalized with a different schema.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An owning T made by construct(), or by initialize()/T{} followed by
      *         named field assignments.
      * This binding's schema is applied even when config was already validated.
@@ -6374,24 +6964,25 @@ class RecordBinding
      *               initialize()/construct() callback or an unassignable mapping.
      * @note User callback exceptions may propagate unchanged.
      */
-    T from_config(const Config& config) const
+    T from_config(const Config& config, const ReadContext& context = {}) const
     {
         const Config validated(config.values(), schema_);
-        return construct_normalized(validated);
+        return construct_normalized(validated, context);
     }
 
     /**
      * @brief Serializes every declared field and validates the resulting payload.
      * @param value Source record, borrowed while its getters and converters run.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An independent Config containing the normalized payload.
      * Every field is written, including optional fields; optional() controls input
      * absence and does not suppress a getter. initialize()/construct() callbacks are not
      * involved in serialization. Cross-field validators also apply to this output.
      * @throws Error On invalid output. Getter/converter exceptions may propagate.
      */
-    Config to_config(const T& value) const
+    Config to_config(const T& value, const WriteContext& context = {}) const
     {
-        return Config(serialize_fields(value), schema_);
+        return Config(serialize_fields(value, context), schema_);
     }
 
    private:
@@ -6401,19 +6992,21 @@ class RecordBinding
      * TaggedBinding uses this after validating the selected schema, so callbacks
      * and defaults are applied only once per tagged conversion.
      */
-    T construct_normalized(const Config& validated, const std::string& path = "") const
+    T construct_normalized(const Config& validated, const ReadContext& context,
+                           const std::string& path = "") const
     {
         if (constructor_)
-            return constructor_(validated);
+            return constructor_(validated, context);
         if (initializer_)
-            return construct_and_assign(TableView(validated.values(), path),
-                                        [&] { return initializer_(validated); });
-        return construct_normalized(TableView(validated.values(), path));
+            return construct_and_assign(
+                TableView(validated.values(), path),
+                [&] { return initializer_(validated, context); }, context);
+        return construct_normalized(TableView(validated.values(), path), context);
     }
 
     // Automatic member assignment borrows each normalized subtree. Custom factories
     // continue through the owning Config overload above.
-    T construct_normalized(const TableView& validated) const
+    T construct_normalized(const TableView& validated, const ReadContext& context) const
     {
         return construct_and_assign(
             validated,
@@ -6425,13 +7018,15 @@ class RecordBinding
                     throw Error(
                         "A record binding without a default constructor needs an "
                         "initialize() or construct() callback");
-            });
+            },
+            context);
     }
 
     // Both initialization policies use the same assignment pipeline. Check the
     // mappings before invoking a factory that may have application side effects.
     template <typename Factory>
-    T construct_and_assign(const TableView& validated, Factory factory) const
+    T construct_and_assign(const TableView& validated, Factory factory,
+                           const ReadContext& context) const
     {
         if constexpr (std::is_move_constructible_v<T>)
         {
@@ -6441,7 +7036,7 @@ class RecordBinding
                         "A record binding with fields that cannot be assigned automatically "
                         "needs a construct callback");
             T value = factory();
-            for (const auto& access : accessors_) access.set(value, validated, *this);
+            for (const auto& access : accessors_) access.set(value, validated, *this, context);
             return value;
         }
         else
@@ -6453,12 +7048,12 @@ class RecordBinding
     }
 
     /** @internal @brief Collects getter output; the owning binding validates it once. */
-    TableValue serialize_fields(const T& value) const
+    TableValue serialize_fields(const T& value, const WriteContext& context) const
     {
         TableValue payload;
         payload.reserve(accessors_.size());
         for (const auto& access : accessors_)
-            payload.emplace(access.name, access.get(value, *this));
+            payload.emplace(access.name, access.get(value, *this, context));
         return payload;
     }
 
@@ -6466,8 +7061,8 @@ class RecordBinding
     struct Access
     {
         std::string name;
-        std::function<Value(const T&, const RecordBinding&)> get;
-        std::function<void(T&, const TableView&, const RecordBinding&)> set;
+        std::function<Value(const T&, const RecordBinding&, const WriteContext&)> get;
+        std::function<void(T&, const TableView&, const RecordBinding&, const ReadContext&)> set;
     };
 
     // This adapter is used only by automatic member conversion inside a binding.
@@ -6477,17 +7072,17 @@ class RecordBinding
         const RecordBinding& binding;
         bool same_schema;
 
-        T read(ValueView view) const
+        T read(ValueView view, const ReadContext& context = {}) const
         {
             if (!same_schema || binding.constructor_)
-                return binding.read(view);
+                return binding.read(view, context);
             const auto table = view.as_table();
             try
             {
                 if (binding.initializer_)
-                    return binding.construct_normalized(view.as<Config>(),
+                    return binding.construct_normalized(view.as<Config>(), context,
                                                         std::string{view.path()});
-                return binding.construct_normalized(table);
+                return binding.construct_normalized(table, context);
             }
             catch (...)
             {
@@ -6496,9 +7091,10 @@ class RecordBinding
             }
         }
 
-        Value write(const T& value) const
+        Value write(const T& value, const WriteContext& context = {}) const
         {
-            return same_schema ? Value{binding.serialize_fields(value)} : binding.write(value);
+            return same_schema ? Value{binding.serialize_fields(value, context)}
+                               : binding.write(value, context);
         }
     };
 
@@ -6556,6 +7152,9 @@ class RecordBinding
     void remove_discriminator(Value& value, const Type& type,
                               const std::string& discriminator) const
     {
+        // Optional arrays and self tables retain explicit nulls after validation.
+        if (value.holds<Null>())
+            return;
         if (type.holds<ArrayType>())
         {
             for (auto& element : value.get<ArrayValue>())
@@ -6594,8 +7193,8 @@ class RecordBinding
 
     Schema schema_;
     std::vector<Access> accessors_;
-    std::function<T(const Config&)> initializer_;
-    std::function<T(const Config&)> constructor_;
+    std::function<T(const Config&, const ReadContext&)> initializer_;
+    std::function<T(const Config&, const ReadContext&)> constructor_;
 };
 
 /**
@@ -6718,20 +7317,23 @@ class TaggedBinding
             auto candidate = schema_;
             candidate.add_case(tag, binding.schema());
             candidate.validate();
-            cases_.emplace(
-                std::move(tag),
-                Case{
-                    [binding, discriminator = discriminator_](const Storage& storage, Config config,
-                                                              const std::string& path) -> ValueType
-                    {
-                        auto payload = std::move(config).values();
-                        binding.remove_discriminator(payload, discriminator);
-                        return storage.template wrap<T>(
-                            binding.construct_normalized(Config(std::move(payload)), path));
-                    },
-                    [](const Storage& storage, const ValueType& value) -> const void*
-                    { return storage.template get_if<T>(value); }, [binding](const void* payload)
-                    { return binding.serialize_fields(*static_cast<const T*>(payload)); }});
+            cases_.emplace(std::move(tag),
+                           Case{[binding, discriminator = discriminator_](
+                                    const Storage& storage, Config config, const std::string& path,
+                                    const ReadContext& context) -> ValueType
+                                {
+                                    auto payload = std::move(config).values();
+                                    binding.remove_discriminator(payload, discriminator);
+                                    return storage.template wrap<T>(binding.construct_normalized(
+                                        Config(std::move(payload)), context, path));
+                                },
+                                [](const Storage& storage, const ValueType& value) -> const void*
+                                { return storage.template get_if<T>(value); },
+                                [binding](const void* payload, const WriteContext& context)
+                                {
+                                    return binding.serialize_fields(*static_cast<const T*>(payload),
+                                                                    context);
+                                }});
             schema_ = std::move(candidate);
         }
         return *this;
@@ -6770,33 +7372,35 @@ class TaggedBinding
     /**
      * @brief Validates input, constructs its selected payload, and wraps it in ValueType.
      * @param config Source table containing the discriminator and payload; left unchanged.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return The constructed payload in the adapter's storage.
      * Validators run once before construction. Payload constructors receive normalized
      * fields with the discriminator removed. Adapter and constructor exceptions propagate.
      * @throws Error For an empty binding, missing/invalid/unknown tags, or invalid payloads.
      */
-    ValueType from_config(const Config& config) const
+    ValueType from_config(const Config& config, const ReadContext& context = {}) const
     {
         require_cases();
-        return construct_normalized(Config(config.values(), schema_));
+        return construct_normalized(Config(config.values(), schema_), context);
     }
 
     /**
      * @brief Implements converter reading for the selected storage type.
      * @param view Borrowed table with discriminator and payload; not retained.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An owned ValueType containing the constructed payload.
      * @throws Error For invalid input or an empty binding. Construction and wrapping
      *               failures are nested with the input location.
      * Used by config.get<ValueType>(name, binding) and container composition.
      */
-    ValueType read(ValueView view) const
+    ValueType read(ValueView view, const ReadContext& context = {}) const
     {
         require_cases();
         view.as_table();
         Config validated(view.value().get<TableValue>(), schema_, std::string{view.path()});
         try
         {
-            return construct_normalized(std::move(validated), std::string{view.path()});
+            return construct_normalized(std::move(validated), context, std::string{view.path()});
         }
         catch (...)
         {
@@ -6810,19 +7414,21 @@ class TaggedBinding
      * @tparam T Deduced source type; must be exactly ValueType. This prevents implicit
      *           wrapping of a surrounding container in storage such as std::any.
      * @param value Stored payload, borrowed without transferring ownership.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return Validated table output, equivalent to to_config(value).
      * @throws Error For no matching case, ambiguous cases, or invalid output.
      */
     template <typename T>
         requires std::same_as<T, ValueType>
-    Value write(const T& value) const
+    Value write(const T& value, const WriteContext& context = {}) const
     {
-        return Value{to_config(value).values()};
+        return Value{to_config(value, context).values()};
     }
 
     /**
      * @brief Finds the unique matching case, serializes it, and adds its tag.
      * @param value Stored application value, passed to the adapter's get_if<T>().
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return An independent Config containing the validated payload and discriminator.
      * All matching checks complete before any payload getters or validators run.
      * Checked pointers are borrowed only during this call; adapters must keep them
@@ -6830,7 +7436,7 @@ class TaggedBinding
      * before tagged validators. Exceptions from adapters/getters/converters propagate.
      * @throws Error For an empty binding, no matching case, multiple matches, or invalid data.
      */
-    Config to_config(const ValueType& value) const
+    Config to_config(const ValueType& value, const WriteContext& context = {}) const
     {
         require_cases();
         const Case* selected = nullptr;
@@ -6851,16 +7457,17 @@ class TaggedBinding
         if (!selected)
             throw Error("No registered case matches tagged value for discriminator '" +
                         discriminator_ + "'");
-        auto payload = selected->serialize(selected_payload);
+        auto payload = selected->serialize(selected_payload, context);
         payload.emplace(discriminator_, to_value(*selected_tag));
         return Config(payload, schema_);
     }
 
    private:
-    ValueType construct_normalized(Config validated, const std::string& path = "") const
+    ValueType construct_normalized(Config validated, const ReadContext& context,
+                                   const std::string& path = "") const
     {
         const auto tag = validated.get<std::string>(discriminator_);
-        return find_case(tag).construct(storage_, std::move(validated), path);
+        return find_case(tag).construct(storage_, std::move(validated), path, context);
     }
 
     void require_cases() const
@@ -6871,10 +7478,11 @@ class TaggedBinding
 
     struct Case
     {
-        std::function<ValueType(const Storage&, Config, const std::string&)> construct;
+        std::function<ValueType(const Storage&, Config, const std::string&, const ReadContext&)>
+            construct;
         std::function<const void*(const Storage&, const ValueType&)> target;
         // Only receives the non-null pointer returned by this same case's target.
-        std::function<TableValue(const void*)> serialize;
+        std::function<TableValue(const void*, const WriteContext&)> serialize;
     };
 
     const Case& find_case(const std::string& tag) const
@@ -7025,6 +7633,7 @@ inline TableValue from_file(const std::string_view filename)
  * @param filename TOML input path, relative to the working directory if not absolute.
  * @param schema Contract applied to the parsed root table before conversion.
  * @param conversion Borrowed read policy for the whole T or supported container elements.
+ * @param context Borrowed per-call application options; forwarded to nested conversion.
  * @return The converted T. Custom converters must not retain references to the
  *         temporary parsed/normalized values after this call returns.
  * @throws Error On parsing, validation, or conversion failure, nesting the cause
@@ -7039,13 +7648,14 @@ inline TableValue from_file(const std::string_view filename)
  */
 template <typename T, typename Conversion = converter<T>>
     requires tiny_schema::detail::ReadableAs<T, Conversion>
-T load(std::string_view filename, const Schema& schema, const Conversion& conversion = {})
+T load(std::string_view filename, const Schema& schema, const Conversion& conversion = {},
+       const ReadContext& context = {})
 {
     try
     {
         Config config(from_file(filename), schema);
         const Value value{std::move(config).values()};
-        return ValueView(value).template as<T>(conversion);
+        return ValueView(value).template as<T>(conversion, context);
     }
     catch (...)
     {
@@ -7054,10 +7664,19 @@ T load(std::string_view filename, const Schema& schema, const Conversion& conver
     }
 }
 
+/** @brief Loads with an explicit schema, default conversion, and application context. */
+template <typename T>
+    requires tiny_schema::detail::ReadableAs<T, converter<T>>
+T load(std::string_view filename, const Schema& schema, const ReadContext& context)
+{
+    return load<T>(filename, schema, converter<T>{}, context);
+}
+
 /**
  * @brief Loads a domain type that supplies a static schema() method.
  * @tparam T Type with T::schema() convertible to Schema and a default readable converter<T>.
  * @param filename Input TOML path.
+ * @param context Borrowed per-call application options passed to the domain reader.
  * @return T after validation with T::schema() and reading through converter<T>.
  * @throws Error For failures inside the explicit-schema load operation, with filename
  *               and nested cause. Exceptions from evaluating T::schema() propagate.
@@ -7067,9 +7686,9 @@ template <typename T>
     requires tiny_schema::detail::ReadableAs<T, converter<T>> && requires {
         { T::schema() } -> std::convertible_to<Schema>;
     }
-T load(std::string_view filename)
+T load(std::string_view filename, const ReadContext& context = {})
 {
-    return load<T>(filename, T::schema());
+    return load<T>(filename, T::schema(), converter<T>{}, context);
 }
 
 namespace detail
@@ -7080,12 +7699,12 @@ namespace detail
  * This path has no independent caller-supplied schema to apply before conversion.
  */
 template <typename Binding>
-auto load_binding(std::string_view filename, const Binding& binding)
+auto load_binding(std::string_view filename, const Binding& binding, const ReadContext& context)
 {
     try
     {
         const Value value{from_file(filename)};
-        return binding.read(ValueView(value));
+        return binding.read(ValueView(value), context);
     }
     catch (...)
     {
@@ -7101,6 +7720,7 @@ auto load_binding(std::string_view filename, const Binding& binding)
  * @param filename Input TOML path.
  * @param binding Record binding, borrowed for the call; supplies fields, defaults,
  *                validators, converters, and the construction policy.
+ * @param context Borrowed per-call application options; forwarded to nested conversion.
  * @return An owning T; no explicit load<T> argument is needed.
  * @throws Error On file, schema, value, or construction failure, with filename and nested cause.
  * Root validators run once in this operation. Nested bindings still enforce their
@@ -7110,9 +7730,9 @@ auto load_binding(std::string_view filename, const Binding& binding)
  * @endcode
  */
 template <typename T>
-T load(std::string_view filename, const RecordBinding<T>& binding)
+T load(std::string_view filename, const RecordBinding<T>& binding, const ReadContext& context = {})
 {
-    return detail::load_binding(filename, binding);
+    return detail::load_binding(filename, binding, context);
 }
 
 /**
@@ -7121,6 +7741,7 @@ T load(std::string_view filename, const RecordBinding<T>& binding)
  * @tparam Storage Adapter used by the binding to wrap concrete payloads.
  * @param filename Input TOML path; the root must contain the binding's discriminator.
  * @param binding Tagged binding with at least one payload case, borrowed for the call.
+ * @param context Borrowed per-call application options; forwarded to nested conversion.
  * @return The selected payload in the binding's ValueType storage.
  * @throws Error On file/conversion failure, including missing or unknown tags;
  *               filename and the nested cause are preserved.
@@ -7128,9 +7749,10 @@ T load(std::string_view filename, const RecordBinding<T>& binding)
  * construction receives the normalized fields with the discriminator removed.
  */
 template <typename ValueType, typename Storage>
-ValueType load(std::string_view filename, const TaggedBinding<ValueType, Storage>& binding)
+ValueType load(std::string_view filename, const TaggedBinding<ValueType, Storage>& binding,
+               const ReadContext& context = {})
 {
-    return detail::load_binding(filename, binding);
+    return detail::load_binding(filename, binding, context);
 }
 
 /**
@@ -7210,6 +7832,7 @@ inline ::toml::table to_table(const TableValue& values)
  * @tparam Conversion Write policy, inferred or defaulting to converter<T>.
  * @param value Source object, borrowed during conversion.
  * @param conversion Local writer or binding; its output must be a table Value.
+ * @param context Borrowed per-call application options; forwarded to nested conversion.
  * @return A ::toml::table suitable for further toml++ processing.
  * @throws Error If the converter produces a scalar/array root. Other converter
  *               exceptions propagate unchanged; a binding also validates its output.
@@ -7217,9 +7840,9 @@ inline ::toml::table to_table(const TableValue& values)
  */
 template <typename T, typename Conversion = converter<T>>
     requires(tiny_schema::detail::WritableAs<T, Conversion>)::toml::table
-to_table(const T& value, const Conversion& conversion = {})
+to_table(const T& value, const Conversion& conversion = {}, const WriteContext& context = {})
 {
-    const auto encoded = to_value(value, conversion);
+    const auto encoded = to_value(value, conversion, context);
     if (!encoded.template holds<TableValue>())
         throw Error("TOML serialization requires a table at the root");
     return to_table(encoded.template get<TableValue>());
@@ -7231,17 +7854,19 @@ to_table(const T& value, const Conversion& conversion = {})
  * @tparam Conversion Write policy, inferred or defaulting to converter<T>.
  * @param value Object whose representation must have a table at its root.
  * @param conversion Borrowed local writer or binding; omitted for default conversion.
+ * @param context Borrowed per-call application options; forwarded to nested conversion.
  * @return An owning TOML string formatted by toml++; original comments/layout are not retained.
  * @throws Error If the converted root is not a table or binding validation fails.
  * Other conversion/formatting exceptions propagate. No file is written.
  */
 template <typename T, typename Conversion = converter<T>>
     requires(tiny_schema::detail::WritableAs<T, Conversion>)
-std::string to_string(const T& value, const Conversion& conversion = {})
+std::string to_string(const T& value, const Conversion& conversion = {},
+                      const WriteContext& context = {})
 {
     std::ostringstream output;
     output.exceptions(std::ios::failbit | std::ios::badbit);
-    output << ::toml::toml_formatter{to_table(value, conversion)};
+    output << ::toml::toml_formatter{to_table(value, conversion, context)};
     return output.str();
 }
 
@@ -7260,15 +7885,17 @@ std::string to_string(const T& value, const Conversion& conversion = {})
  * @code
  * tiny_schema::toml::write_file(settings, "resolved.toml", settings_binding);
  * @endcode
+ * @param context Borrowed per-call application options; forwarded to nested conversion.
  */
 template <typename T, typename Conversion = converter<T>>
     requires(tiny_schema::detail::WritableAs<T, Conversion>)
-void write_file(const T& value, std::string_view filename, const Conversion& conversion = {})
+void write_file(const T& value, std::string_view filename, const Conversion& conversion = {},
+                const WriteContext& context = {})
 {
     try
     {
         // Finish conversion before opening/truncating the destination.
-        const auto text = to_string(value, conversion);
+        const auto text = to_string(value, conversion, context);
         std::ofstream output;
         output.exceptions(std::ios::failbit | std::ios::badbit);
         output.open(std::string{filename}, std::ios::out | std::ios::binary | std::ios::trunc);
@@ -7279,6 +7906,30 @@ void write_file(const T& value, std::string_view filename, const Conversion& con
     {
         std::throw_with_nested(Error("Error when trying to write " + std::string{filename}));
     }
+}
+
+/** @brief Converts with the default writer and per-call application context. */
+template <typename T>
+    requires(tiny_schema::detail::WritableAs<T, converter<T>>)::toml::table
+to_table(const T& value, const WriteContext& context)
+{
+    return to_table(value, converter<T>{}, context);
+}
+
+/** @brief Formats with the default writer and per-call application context. */
+template <typename T>
+    requires tiny_schema::detail::WritableAs<T, converter<T>>
+std::string to_string(const T& value, const WriteContext& context)
+{
+    return to_string(value, converter<T>{}, context);
+}
+
+/** @brief Writes with the default converter and per-call application context. */
+template <typename T>
+    requires tiny_schema::detail::WritableAs<T, converter<T>>
+void write_file(const T& value, std::string_view filename, const WriteContext& context)
+{
+    write_file(value, filename, converter<T>{}, context);
 }
 
 }  // namespace toml

@@ -59,13 +59,13 @@ and [understanding errors](../advanced/errors.md) for diagnostic handling.
 :members:
 ```
 
-```{doxygenfunction} tiny_schema::make_tensor(const std::array< std::size_t, Rank > &shape, Getter &&getter)
+```{doxygenfunction} tiny_schema::make_tensor(const std::array< std::size_t, Rank > &shape, Getter &&getter, const WriteContext &context)
 ```
 
-```{doxygenfunction} tiny_schema::make_tensor(std::span< T, Extent > buffer, const std::array< std::size_t, Rank > &shape, const std::array< std::size_t, Rank > &strides)
+```{doxygenfunction} tiny_schema::make_tensor(std::span< T, Extent > buffer, const std::array< std::size_t, Rank > &shape, const std::array< std::size_t, Rank > &strides, const WriteContext &context)
 ```
 
-```{doxygenfunction} tiny_schema::make_tensor(std::span< T, Extent > buffer, const std::array< std::size_t, Rank > &shape)
+```{doxygenfunction} tiny_schema::make_tensor(std::span< T, Extent > buffer, const std::array< std::size_t, Rank > &shape, const WriteContext &context)
 ```
 
 ```{doxygenfunction} tiny_schema::make_table(std::initializer_list< TableEntry > entries)
@@ -74,7 +74,7 @@ and [understanding errors](../advanced/errors.md) for diagnostic handling.
 ```{doxygenfunction} tiny_schema::make_table_value(std::initializer_list< TableEntry > entries)
 ```
 
-```{doxygenfunction} tiny_schema::make_array(std::size_t size, Getter &&getter)
+```{doxygenfunction} tiny_schema::make_array(std::size_t size, Getter &&getter, const WriteContext &context)
 ```
 
 ## Errors

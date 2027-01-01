@@ -39,8 +39,9 @@ worked programs: each shows the input, the implementation, and what happens
 when you run it. The later examples generate an HTML reference from a binding's
 schema and use named schemas to describe a file inventory with nested folders.
 Value builders assemble configuration from application objects using
-`make_table`, `make_array`, and `make_tensor`. The final example wraps an existing
-type with inline/file input choices and a chosen saved representation.
+`make_table`, `make_array`, and `make_tensor`. The final examples wrap an existing
+type with inline/file input choices and share per-call options across independent
+components to control units and file paths when loading and saving.
 
 ```{toctree}
 :maxdepth: 1
@@ -60,6 +61,7 @@ examples/schema-export
 examples/named-definitions
 examples/value-builders
 examples/configuration-wrappers
+examples/shared-context
 ```
 
 ## Further reading

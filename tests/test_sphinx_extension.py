@@ -14,6 +14,7 @@ import time
 import unittest
 
 from docutils import nodes
+from schema_export_helpers import schema, field, array
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,19 +34,6 @@ class HTMLLinks(HTMLParser):
         href = attrs.get("href", "")
         if href.startswith("#") and len(href) > 1:
             self.fragments.append(href[1:])
-
-
-def schema(*fields, **options):
-    return {"format_version": 1, "fields": list(fields), "allow_extra_entries": False, **options}
-
-
-def field(name, kind="String", **options):
-    value_type = {"kind": kind} if isinstance(kind, str) else kind
-    return {"name": name, "type": value_type, "unnamed": False, "optional": False, **options}
-
-
-def array(element, **options):
-    return {"kind": "Array", "element_type": element, "rectangular": False, **options}
 
 
 class SphinxExtensionTest(unittest.TestCase):
@@ -107,6 +95,8 @@ class SphinxExtensionTest(unittest.TestCase):
             field("enabled", "Bool", default_value=False),
             field("count", "Int", default_value=0),
             field("freeform", "Any", default_value={"key": [1, "a", False]}),
+            field("nullable", "Any", default_value=None),
+            field("nested_nulls", "Any", default_value={"key": [None, {"empty": None}]}),
             field("tensor", array(array({"kind": "Float"}, exact_elements=3),
                                   rectangular=True, exact_elements=2)),
             field("bounded", array({"kind": "Int"}), min_elements=1, max_elements=4,
@@ -127,7 +117,8 @@ class SphinxExtensionTest(unittest.TestCase):
         for expected in (
             "Accepted settings", "Scalar <choices>", "Scalar<Float | Int | Bool | String>",
             "Scalar<Float | Int>", "[true, 1, 1.0, \"1\"]", "Presence: optional", "Presence: required",
-            "Default: false", "Default: 0", "Minimum (exclusive): 0", "Maximum (inclusive): 2.0",
+            "Default: false", "Default: 0", "Default: null", 'Default: {"key": [null, {"empty": null}]}',
+            "Minimum (exclusive): 0", "Maximum (inclusive): 2.0",
             "exactly 2 elements; rectangular", "exactly 3 elements", "Minimum elements: 1",
             "Maximum elements: 4", "Element constraints", "Minimum (inclusive): 5",
             "Additional entries", "Additional entry type: Table", "Table entries", "value",
@@ -214,7 +205,7 @@ class SphinxExtensionTest(unittest.TestCase):
         self.assertIn("Default:", rendered)
 
     def test_incremental_rebuild_after_export_changes(self):
-        path = self.write("data/schema.toml", 'format_version = 1\nallow_extra_entries = false\n'
+        path = self.write("data/schema.toml", 'format_version = 2\nallow_extra_entries = false\n'
                           '[[fields]]\nname = "value"\nunnamed = false\noptional = false\n'
                           'description = "Before revision"\n[fields.type]\nkind = "String"\n')
         self.write("index.md", "# Settings\n\n```{tiny-schema} data/schema.toml\n```\n")
@@ -228,7 +219,7 @@ class SphinxExtensionTest(unittest.TestCase):
         self.assertIn("After revision", html)
         self.assertNotIn("Before revision", html)
 
-    def test_real_meta_schema_links_to_its_four_definitions(self):
+    def test_real_meta_schema_links_to_its_five_definitions(self):
         self.write("meta-schema.toml", (ROOT / "docs/examples/data/meta-schema.toml").read_text())
         self.write("index.md", "# Meta-schema\n\n```{tiny-schema} meta-schema.toml\n```\n")
         self.build()
@@ -236,7 +227,8 @@ class SphinxExtensionTest(unittest.TestCase):
         definitions = [n for n in tree.findall(nodes.container)
                        if "tiny-schema-definition" in n["classes"]]
         self.assertEqual({n.parent.parent[0].astext() for n in definitions},
-                         {"Definition: schema", "Definition: field", "Definition: type", "Definition: tagged"})
+                         {"Definition: schema", "Definition: field", "Definition: type",
+                          "Definition: tagged", "Definition: default_value"})
         targets = {i: n for n in tree.findall(nodes.Element) for i in n["ids"]}
         for ref in tree.findall(nodes.reference):
             target = targets[ref["refid"]]
@@ -248,12 +240,12 @@ class SphinxExtensionTest(unittest.TestCase):
         for expected in ("Array<Ref(field)>", "Scalar<Float | Int>",
                          "Array<Scalar<Float | Int | Bool | String>>",
                          'kind = "Array"', 'kind = "TaggedTable"',
-                         "Additional entry type: Ref(schema)", "Allowed values: [1]"):
+                         "Additional entry type: Ref(schema)", "Allowed values: [2]"):
             self.assertIn(expected, rendered)
 
     def test_diagnostics_name_the_file_and_invalid_member(self):
         self.write("invalid.toml", "format_version = [")
-        self.export(schema(field("nested", {"kind": "Table", "schema": schema(format_version=2)})),
+        self.export(schema(field("nested", {"kind": "Table", "schema": schema(format_version=3)})),
                     "version.json")
         self.export(schema(field("bad", {"kind": "Scalar", "kinds": ["Table"]})), "kinds.json")
         self.export(schema(field("bad", {"kind": "Ref", "name": "Missing"})), "reference.json")
@@ -264,7 +256,7 @@ class SphinxExtensionTest(unittest.TestCase):
         output = self.build(success=False)
         for expected in (
             "index.md:", "tiny-schema: missing.toml:", "tiny-schema: invalid.toml:",
-            "$.fields[0].type.schema.format_version: unsupported version 2",
+            "$.fields[0].type.schema.format_version: unsupported version 3",
             "$.fields[0].type.kinds: expected a nonempty list of scalar kinds",
             "$.fields[0].type.name: unknown definition 'Missing'",
             "$.fields[0].optional: expected bool",

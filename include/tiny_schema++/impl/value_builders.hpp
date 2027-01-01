@@ -107,6 +107,7 @@ Value tensor_to_nested_values(const std::array<std::size_t, Rank>& shape,
  * @param getter Callable accepting const std::array<std::size_t, Rank>& and returning
  *               an element supported by to_value(). Called once per coordinate,
  *               with the last dimension varying fastest; never called for empty tensors.
+ * @param context Borrowed per-call application options; forwarded to nested conversion.
  * @return Owning nested array Value independent of the source's physical layout.
  * @throws Error If the shape's element count overflows size_t. Getter/converter
  *               exceptions propagate unchanged.
@@ -117,19 +118,19 @@ Value tensor_to_nested_values(const std::array<std::size_t, Rank>& shape,
  */
 template <std::size_t Rank, typename Getter>
     requires std::invocable<Getter&, const std::array<std::size_t, Rank>&>
-Value make_tensor(const std::array<std::size_t, Rank>& shape, Getter&& getter)
+Value make_tensor(const std::array<std::size_t, Rank>& shape, Getter&& getter,
+                  const WriteContext& context = {})
 {
     using Element =
         std::remove_cvref_t<std::invoke_result_t<Getter&, const std::array<std::size_t, Rank>&>>;
-    constexpr bool writable = requires(const Element& value) {
-        { converter<Element>{}.write(value) } -> std::same_as<Value>;
-    };
+    constexpr bool writable = detail::WritableAs<Element, converter<Element>>;
     static_assert(writable, "tiny_schema: make_tensor() getter must return a serializable value");
     if constexpr (writable)
     {
         detail::tensor_element_count(shape);
         return detail::tensor_to_nested_values(
-            shape, [&](const auto& indices) { return to_value(std::invoke(getter, indices)); });
+            shape,
+            [&](const auto& indices) { return to_value(std::invoke(getter, indices), context); });
     }
     else
         return Value{Null{}};
@@ -144,6 +145,7 @@ Value make_tensor(const std::array<std::size_t, Rank>& shape, Getter&& getter)
  * @param shape Outer-to-inner dimension lengths.
  * @param strides Nonnegative offsets in elements, not bytes, for advancing each
  *                coordinate. Zero strides repeat a value along that dimension.
+ * @param context Borrowed per-call application options; forwarded to nested conversion.
  * @return An owning array Value with the requested logical shape.
  * @throws Error For shape/offset overflow or any reachable offset beyond buffer.
  * Extra buffer elements are ignored. Empty tensors never access the buffer.
@@ -156,7 +158,7 @@ Value make_tensor(const std::array<std::size_t, Rank>& shape, Getter&& getter)
  */
 template <typename T, std::size_t Extent, std::size_t Rank>
 Value make_tensor(std::span<T, Extent> buffer, const std::array<std::size_t, Rank>& shape,
-                  const std::array<std::size_t, Rank>& strides)
+                  const std::array<std::size_t, Rank>& strides, const WriteContext& context = {})
 {
     auto effective_strides = strides;
     if (detail::tensor_element_count(shape) == 0)
@@ -178,8 +180,8 @@ Value make_tensor(std::span<T, Extent> buffer, const std::array<std::size_t, Ran
         if (maximum_offset >= buffer.size())
             throw Error("Tensor shape and strides exceed the buffer bounds");
     }
-    return detail::tensor_to_nested_values(
-        shape, effective_strides, [&](std::size_t offset) { return to_value(buffer[offset]); });
+    return detail::tensor_to_nested_values(shape, effective_strides, [&](std::size_t offset)
+                                           { return to_value(buffer[offset], context); });
 }
 
 /**
@@ -189,14 +191,16 @@ Value make_tensor(std::span<T, Extent> buffer, const std::array<std::size_t, Ran
  * @tparam Rank Positive number of dimensions, inferred from shape.
  * @param buffer Backing storage with at least the product of shape's extents.
  * @param shape Outer-to-inner lengths; the last dimension varies fastest.
+ * @param context Borrowed per-call application options; forwarded to nested conversion.
  * @return An independent array Value. Trailing buffer elements are ignored.
  * @throws Error For shape overflow or insufficient storage. Conversion errors propagate.
  * For column-major, sliced, or broadcast input, supply explicit element strides.
  */
 template <typename T, std::size_t Extent, std::size_t Rank>
-Value make_tensor(std::span<T, Extent> buffer, const std::array<std::size_t, Rank>& shape)
+Value make_tensor(std::span<T, Extent> buffer, const std::array<std::size_t, Rank>& shape,
+                  const WriteContext& context = {})
 {
-    return make_tensor(buffer, shape, detail::tensor_row_major_strides(shape));
+    return make_tensor(buffer, shape, detail::tensor_row_major_strides(shape), context);
 }
 
 /** @brief One named C++ value converted eagerly for make_table()/make_table_value(). */
@@ -255,6 +259,7 @@ inline Value make_table_value(std::initializer_list<TableEntry> entries)
  * @param size Number of output elements; zero produces an empty array.
  * @param getter Called once for each index [0, size), in increasing order.
  *               Its result is serialized with to_value().
+ * @param context Borrowed per-call application options; forwarded to nested conversion.
  * @return An owning array Value, without applying a schema.
  * Getter and conversion exceptions propagate unchanged. Use this builder for
  * custom containers that expose indexed access without a container converter.
@@ -264,19 +269,17 @@ inline Value make_table_value(std::initializer_list<TableEntry> entries)
  */
 template <typename Getter>
     requires std::invocable<Getter&, std::size_t>
-Value make_array(std::size_t size, Getter&& getter)
+Value make_array(std::size_t size, Getter&& getter, const WriteContext& context = {})
 {
     using Element = std::remove_cvref_t<std::invoke_result_t<Getter&, std::size_t>>;
-    constexpr bool writable = requires(const Element& value) {
-        { converter<Element>{}.write(value) } -> std::same_as<Value>;
-    };
+    constexpr bool writable = detail::WritableAs<Element, converter<Element>>;
     static_assert(writable, "tiny_schema: make_array() getter must return a serializable value");
     if constexpr (writable)
     {
         ArrayValue values;
         values.reserve(size);
         for (std::size_t index = 0; index < size; ++index)
-            values.push_back(to_value(std::invoke(getter, std::size_t{index})));
+            values.push_back(to_value(std::invoke(getter, std::size_t{index}), context));
         return Value{std::move(values)};
     }
     else

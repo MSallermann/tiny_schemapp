@@ -20,7 +20,10 @@ import json
 import sys
 from pathlib import Path
 from typing import Any, Mapping
-from urllib.parse import quote
+
+# The CLI and Sphinx extension share the export contract; neither needs a C++ runtime.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
+from tiny_schema_export import check_schema, decode_default
 
 
 try:
@@ -36,12 +39,6 @@ def esc(value: Value) -> str:
     """Escape text for HTML while keeping quotes safe in attributes."""
 
     return html.escape(str(value), quote=True)
-
-
-def anchor(name: str) -> str:
-    """Return a stable, HTML-safe anchor for a definition name."""
-
-    return "definition-" + quote(name, safe="-_.~")
 
 
 def format_value(value: Value) -> str:
@@ -68,10 +65,14 @@ class Renderer:
 
     def __init__(self, document: Mapping[str, Value]):
         self.document = document
-        definitions = document.get("definitions", {})
-        self.definitions = definitions if isinstance(definitions, Mapping) else {}
+        self.next_id = 0
 
-    def render_type(self, type_data: Value, depth: int = 0) -> str:
+    def new_id(self, prefix: str = "schema") -> str:
+        self.next_id += 1
+        return f"{prefix}-{self.next_id}"
+
+    def render_type(self, type_data: Value, definitions: Mapping[str, str],
+                    schema_id: str, depth: int = 0) -> str:
         if not isinstance(type_data, Mapping):
             return '<span class="invalid">invalid type</span>'
 
@@ -83,13 +84,13 @@ class Renderer:
             return "Scalar"
         if kind == "Ref":
             name = get_text(type_data, "name", "?")
-            target = anchor(name) if name in self.definitions else ""
+            target = definitions.get(name, "")
             label = f"Ref({esc(name)})"
             return f'<a href="#{target}">{label}</a>' if target else label
         if kind == "Self":
-            return '<span class="reference self">Self</span>'
+            return f'<a class="reference self" href="#{schema_id}">Self</a>'
         if kind == "Array":
-            element = self.render_type(type_data.get("element_type"), depth + 1)
+            element = self.render_type(type_data.get("element_type"), definitions, schema_id, depth + 1)
             qualifiers: list[str] = []
             if type_data.get("rectangular"):
                 qualifiers.append("rectangular")
@@ -109,7 +110,8 @@ class Renderer:
             return f"Tagged table <small>(discriminator: {esc(discriminator)})</small>"
         return esc(kind)
 
-    def render_type_details(self, type_data: Value, depth: int = 0) -> str:
+    def render_type_details(self, type_data: Value, definitions: Mapping[str, str],
+                            schema_id: str, depth: int = 0) -> str:
         """Render expandable schema content carried by a type descriptor."""
 
         if depth > 30 or not isinstance(type_data, Mapping):
@@ -118,13 +120,13 @@ class Renderer:
         if kind == "Table" and "schema" in type_data:
             return (
                 '<details class="nested"><summary>Table schema</summary>'
-                + self.render_schema(type_data["schema"], "Nested table")
+                + self.render_schema(type_data["schema"], "Nested table", definitions=definitions)
                 + "</details>"
             )
         if kind == "TaggedTable" and "tagged" in type_data:
-            return self.render_tagged(type_data["tagged"], "Tagged table alternatives")
+            return self.render_tagged(type_data["tagged"], "Tagged table alternatives", definitions)
         if kind == "Array" and "element_type" in type_data:
-            nested = self.render_type_details(type_data["element_type"], depth + 1)
+            nested = self.render_type_details(type_data["element_type"], definitions, schema_id, depth + 1)
             if nested:
                 return '<details class="nested"><summary>Array element type</summary>' + nested + "</details>"
         return ""
@@ -148,11 +150,19 @@ class Renderer:
             return ""
         return '<ul class="constraints">' + "".join(f"<li>{item}</li>" for item in constraints) + "</ul>"
 
-    def render_schema(self, schema: Value, title: str, schema_id: str | None = None) -> str:
+    def render_schema(self, schema: Value, title: str, schema_id: str | None = None,
+                      definitions: Mapping[str, str] | None = None) -> str:
         if not isinstance(schema, Mapping):
             return '<section class="schema invalid"><p>Invalid schema value.</p></section>'
 
-        identifier = f' id="{esc(schema_id)}"' if schema_id else ""
+        schema_id = schema_id or self.new_id()
+        identifier = f' id="{esc(schema_id)}"'
+        definitions = definitions or {}
+        local = schema.get("definitions", {})
+        if local:
+            # A local collection replaces its inherited namespace. Allocate every
+            # target first, so forward and mutually recursive references are links.
+            definitions = {name: self.new_id("definition") for name in sorted(local)}
         version = schema.get("format_version", "?")
         allow_extra = "yes" if schema.get("allow_extra_entries") else "no"
         parts = [
@@ -169,33 +179,42 @@ class Renderer:
             parts.append(f'<div class="field-count">{len(fields)} field(s)</div>')
             parts.append('<div class="fields">')
             for index, field in enumerate(fields):
-                parts.append(self.render_field(field, index))
+                parts.append(self.render_field(field, index, definitions, schema_id))
             parts.append("</div>")
         else:
             parts.append('<p class="invalid">The schema has no valid fields array.</p>')
 
         if "tagged" in schema:
-            parts.append(self.render_tagged(schema["tagged"], "Tagged alternatives"))
+            parts.append(self.render_tagged(schema["tagged"], "Tagged alternatives", definitions))
         if "extra_entry_type" in schema:
             parts.append(
                 '<div class="schema-note"><strong>Extra-entry type:</strong> '
-                + self.render_type(schema["extra_entry_type"])
+                + self.render_type(schema["extra_entry_type"], definitions, schema_id)
                 + "</div>"
             )
+            parts.append(self.render_type_details(schema["extra_entry_type"], definitions, schema_id))
         if "extra_entry_field" in schema:
             parts.append('<div class="schema-note"><strong>Extra-entry field:</strong></div>')
-            parts.append(self.render_field(schema["extra_entry_field"], 0, compact=True))
+            parts.append(self.render_field(schema["extra_entry_field"], 0, definitions, schema_id,
+                                           compact=True))
+
+        if local:
+            parts.append('<section class="definitions"><h2>Named definitions</h2>')
+            for name in sorted(local):
+                parts.append(self.render_schema(local[name], name, definitions[name], definitions))
+            parts.append("</section>")
 
         parts.append("</section>")
         return "".join(parts)
 
-    def render_field(self, field: Value, index: int, compact: bool = False) -> str:
+    def render_field(self, field: Value, index: int, definitions: Mapping[str, str],
+                     schema_id: str, compact: bool = False) -> str:
         if not isinstance(field, Mapping):
             return '<article class="field invalid">Invalid field declaration.</article>'
 
         name = get_text(field, "name", f"field {index + 1}")
         label = get_text(field, "label")
-        display_name = label or name
+        display_name = esc(label or name)
         if field.get("unnamed"):
             display_name += " <small>(unnamed)</small>"
         description = get_text(field, "description")
@@ -207,8 +226,9 @@ class Renderer:
         if description:
             details.append(f'<p class="description">{esc(description)}</p>')
         field_type = field.get("type")
-        details.append(f'<div class="type"><strong>Type:</strong> {self.render_type(field_type)}</div>')
-        type_details = self.render_type_details(field_type)
+        details.append(f'<div class="type"><strong>Type:</strong> '
+                       f'{self.render_type(field_type, definitions, schema_id)}</div>')
+        type_details = self.render_type_details(field_type, definitions, schema_id)
         if type_details:
             details.append(type_details)
         constraints = self.render_constraints(field)
@@ -217,19 +237,19 @@ class Renderer:
         if "default_value" in field:
             details.append(
                 '<div class="default"><strong>Default:</strong> '
-                f'<code>{esc(format_value(field["default_value"]))}</code></div>'
+                f'<code>{esc(format_value(decode_default(field["default_value"])))}</code></div>'
             )
         if "array_element_field" in field:
             details.append(
                 '<details class="nested"><summary>Array element field</summary>'
-                + self.render_field(field["array_element_field"], 0, compact=True)
+                + self.render_field(field["array_element_field"], 0, definitions, schema_id, compact=True)
                 + "</details>"
             )
         details.append("</article>")
         result = "".join(details)
         return result if not compact else '<div class="compact-field">' + result + "</div>"
 
-    def render_tagged(self, tagged: Value, title: str) -> str:
+    def render_tagged(self, tagged: Value, title: str, definitions: Mapping[str, str]) -> str:
         if not isinstance(tagged, Mapping):
             return '<div class="invalid">Invalid tagged schema.</div>'
         discriminator = get_text(tagged, "discriminator", "?")
@@ -240,20 +260,14 @@ class Renderer:
         ]
         if isinstance(alternatives, Mapping):
             for name, schema in alternatives.items():
-                parts.append(self.render_schema(schema, str(name)))
+                parts.append(self.render_schema(schema, str(name), definitions=definitions))
         else:
             parts.append('<p class="invalid">No alternatives map.</p>')
         parts.append("</details>")
         return "".join(parts)
 
     def render(self, title: str) -> str:
-        parts = [self.render_schema(self.document, title)]
-        if self.definitions:
-            parts.append('<section class="definitions"><h2>Named definitions</h2>')
-            for name, schema in self.definitions.items():
-                parts.append(self.render_schema(schema, str(name), anchor(str(name))))
-            parts.append("</section>")
-        return "".join(parts)
+        return self.render_schema(self.document, title)
 
 
 def load_document(path: Path) -> Mapping[str, Value]:
@@ -274,6 +288,7 @@ def load_document(path: Path) -> Mapping[str, Value]:
 
 
 def document_html(document: Mapping[str, Value], title: str) -> str:
+    check_schema(document)
     renderer = Renderer(document)
     body = renderer.render(title)
     return f"""<!doctype html>

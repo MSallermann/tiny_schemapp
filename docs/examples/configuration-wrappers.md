@@ -10,7 +10,8 @@ source, and chooses how to save the result. The application type and its existin
 binding remain usable on their own.
 
 This example loads two molecule types. Type `A` is inline; type `B` comes from a
-file whose path is relative to the main configuration file.
+file whose path is relative to the main configuration file. The same binding can
+then save everything inline or retain file references, selected per call.
 
 ## configs/input.toml
 
@@ -44,6 +45,7 @@ additional payload table. The two sources describe ways to obtain a
 #include <tiny_schema++/tiny_schema.hpp>
 #include <filesystem>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -62,9 +64,20 @@ tiny_schema::RecordBinding<MoleculeType> make_molecule_type_binding()
         .field(Field::Float("mass").greater_than(0.0), &MoleculeType::mass);
 }
 
+struct LoadOptions
+{
+    std::filesystem::path base_directory;
+};
+
+struct SaveOptions
+{
+    bool preserve_file_sources = false;
+};
+
 struct MoleculeTypeSettings
 {
     MoleculeType value;
+    std::optional<std::filesystem::path> source_path;
 
     static tiny_schema::Schema schema()
     {
@@ -76,27 +89,40 @@ struct MoleculeTypeSettings
 
     static MoleculeTypeSettings from_config(
         const tiny_schema::Config& config,
-        const std::filesystem::path& base_directory = {})
+        const tiny_schema::ReadContext& context = {})
     {
         using namespace tiny_schema;
         const Config validated(config.values(), schema());
         const auto binding = make_molecule_type_binding();
         if (validated.get<std::string>("source") == "file")
         {
-            const auto path = base_directory / validated.get<std::string>("path");
-            return {tiny_schema::toml::load(path.string(), binding)};
+            const auto* options = context.get_if<LoadOptions>();
+            const auto base = options ? options->base_directory : std::filesystem::path{};
+            const auto path = std::filesystem::absolute(
+                base / validated.get<std::string>("path")).lexically_normal();
+            // A nested file gets its own base directory; other options stay available.
+            const LoadOptions child_options{path.parent_path()};
+            const auto child_context = context.with(child_options);
+            return {tiny_schema::toml::load(path.string(), binding, child_context), path};
         }
 
         // The wrapper owns the tag; the molecule binding accepts only its payload.
         auto payload = validated.values();
         payload.erase("source");
-        return {binding.from_config(Config(payload, binding.schema()))};
+        return {binding.from_config(Config(payload, binding.schema()), context), std::nullopt};
     }
 
-    tiny_schema::Config to_config() const
+    tiny_schema::Config to_config(const tiny_schema::WriteContext& context = {}) const
     {
-        // Save the resolved value, including the wrapper's inline tag.
-        return make_molecule_type_binding().to_config(value)
+        using namespace tiny_schema;
+        const auto* options = context.get_if<SaveOptions>();
+        if (options && options->preserve_file_sources && source_path)
+        {
+            return Config(make_table({{"source", "file"}, {"path", source_path->string()}}),
+                          schema());
+        }
+        // The default saves resolved values in a self-contained file.
+        return make_molecule_type_binding().to_config(value, context)
             .with_values({{"source", "inline"}}, schema());
     }
 };
@@ -106,24 +132,12 @@ struct PotentialSettings
     std::vector<MoleculeTypeSettings> molecule_types;
 };
 
-tiny_schema::RecordBinding<PotentialSettings> make_potential_binding(
-    std::filesystem::path base_directory)
+tiny_schema::RecordBinding<PotentialSettings> make_potential_binding()
 {
     using namespace tiny_schema;
-
-    // Capture the directory once; container conversion passes this reader
-    // to each molecule-type entry.
-    auto molecule_type = make_converter<MoleculeTypeSettings>(
-        [base_directory = std::move(base_directory)](ValueView input) {
-            return MoleculeTypeSettings::from_config(input.as<Config>(), base_directory);
-        },
-        [](const MoleculeTypeSettings& settings) {
-            return to_value(settings); // The default converter calls to_config().
-        });
-
     return bind<PotentialSettings>()
         .field(Field::Table("molecule_types", MoleculeTypeSettings::schema()).array(),
-               member(&PotentialSettings::molecule_types).convert_with(molecule_type));
+               &PotentialSettings::molecule_types);
 }
 
 int main(int argc, char** argv)
@@ -137,8 +151,10 @@ int main(int argc, char** argv)
     try
     {
         const std::filesystem::path input = argc == 2 ? argv[1] : "configs/input.toml";
-        const auto binding = make_potential_binding(input.parent_path());
-        const auto settings = tiny_schema::toml::load(input.string(), binding);
+        const auto binding = make_potential_binding();
+        const LoadOptions load_options{input.parent_path()};
+        const auto settings = tiny_schema::toml::load(
+            input.string(), binding, tiny_schema::ReadContext{load_options});
         for (const auto& entry : settings.molecule_types)
         {
             const MoleculeType& molecule = entry.value;
@@ -146,8 +162,10 @@ int main(int argc, char** argv)
         }
 
         tiny_schema::toml::write_file(settings, "effective.toml", binding);
-        const auto restored = tiny_schema::toml::load(
-            "effective.toml", make_potential_binding({}));
+        const SaveOptions save_options{true};
+        tiny_schema::toml::write_file(settings, "references.toml", binding,
+                                      tiny_schema::WriteContext{save_options});
+        const auto restored = tiny_schema::toml::load("effective.toml", binding);
         std::cout << "Reloaded " << restored.molecule_types.size() << " molecule types\n";
     }
     catch (const tiny_schema::Error& error)
@@ -177,9 +195,9 @@ Reloaded 2 molecule types
 ```
 
 The main file lives under `configs/`, while the process runs from its parent.
-The captured base directory makes `types/B.toml` resolve to
-`configs/types/B.toml`. tiny_schema does not infer that directory from the
-loader's filename or pass it automatically to child conversions.
+The supplied `LoadOptions` makes `types/B.toml` resolve to
+`configs/types/B.toml`. tiny_schema forwards the supplied options through child
+conversions; the application supplies the directory explicitly.
 
 `effective.toml` is written in the current working directory. Both entries use
 the inline representation; key order and formatting may differ:
@@ -197,9 +215,15 @@ mass = 2.0
 ```
 
 You can move this saved file elsewhere and load it without `B.toml`. The wrapper
-stores the resolved value, so saving neither remembers the original path nor
-writes back to the referenced file. To preserve the source choice, store that
-information in the wrapper and use it in `to_config()`.
+saves resolved values inline by default. This is the portable snapshot of the data.
+
+The second export, `references.toml`, uses the same binding with
+`SaveOptions{true}`. Entry `A` remains inline, and entry `B` uses `source = "file"`
+and its absolute source path. The path is retained explicitly in the wrapper;
+conversion cannot recover it from `MoleculeType` alone. This output depends on
+the external file and is not a snapshot. It does not update that file: if you
+modify the resolved molecule, choose inline output or implement an application
+policy that also updates the referenced resource.
 
 ## Why the wrapper composes
 
@@ -217,27 +241,26 @@ therefore appear in a member, vector, or string-keyed map. `get<T>()`, `as<T>()`
 and `to_value()` use those methods through ordinary container conversion.
 The wrapper itself does not need to be a `RecordBinding`.
 
-The local converter in the complete program supplies one extra piece of context:
-the base directory. Its reader is used for every vector element, and its writer
-delegates to the wrapper's default conversion. Omitting that local converter is
-also valid:
+`ReadContext` and `WriteContext` carry the options through the record and vector.
+The default domain converter prefers `from_config(config, context)` and
+`to_config(context)` when those methods exist; ordinary methods still work.
+No binding is rebuilt when options change between calls.
 
-```cpp
-auto binding = tiny_schema::bind<PotentialSettings>()
-    .field(tiny_schema::Field::Table("molecule_types", MoleculeTypeSettings::schema()).array(),
-           &PotentialSettings::molecule_types);
-```
+These contexts borrow the option objects. Keep the options alive until conversion
+finishes. `get_if<T>()` looks up the exact option type and returns `nullptr` when
+it is absent. Omitting context supplies an empty context: this wrapper then
+resolves relative input paths from the working directory and saves inline.
+The library does not infer a directory or choose a source policy.
 
-This version calls `from_config(config)` with its default empty directory, so
-relative file references resolve from the process's working directory. A
-default argument makes the one-argument call available; it does not provide
-per-file context. Choose the explicit converter when that context matters.
+When loading an external file, `context.with(child_options)` replaces just the
+base-directory option for that nested conversion, retaining any other application
+options. Its local `child_options` remains alive until the nested load returns.
 
 You can also load a wrapper directly with
-`tiny_schema::toml::load<MoleculeTypeSettings>(filename)`. That file must contain
-one tagged entry at its root, and the same default-directory rule applies. A
-caller with context can instead call `MoleculeTypeSettings::from_config(config,
-base_directory)` directly.
+`tiny_schema::toml::load<MoleculeTypeSettings>(filename, context)`. That file must
+contain one tagged entry at its root. Or call
+`MoleculeTypeSettings::from_config(config, context)` directly. Custom converters
+can accept context too; see [conversion context](../advanced/conversion-context.md).
 
 ## Validation and the source tag
 
@@ -254,7 +277,7 @@ not while declaring or exporting the wrapper's schema.
 
 For inline input, `source` is removed before invoking the molecule binding,
 because it is part of the wrapper's interface. Passing it through would make
-that binding reject an extra key. On output, `with_values()` adds the tag and
+that binding reject an extra key. For inline output, `with_values()` adds the tag and
 validates the combined table against the wrapper schema. The same binding
 still reads and writes standalone molecule files containing only `name` and
 `mass`.
@@ -275,8 +298,8 @@ Different wrappers can give the same underlying type different interfaces.
 
 Keep these wrappers in application code. See [domain conversion
 methods](../advanced/domain-types.md) for the full contracts and
-[local converters](../advanced/converters.md#external-and-local-converters) for
-passing other construction context.
+[conversion context](../advanced/conversion-context.md) for passing other
+application options through readers and writers.
 
 [Previous: Build values from application objects](value-builders.md) ·
-[Next: Advanced guide](../advanced/index.md)
+[Next: Share context across independent components](shared-context.md)

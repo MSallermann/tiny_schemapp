@@ -27,6 +27,23 @@ std::string report(Operation operation)
 }
 }  // namespace
 
+TEST_CASE("Empty nested exception slots remain ordinary diagnostic messages")
+{
+    try
+    {
+        std::throw_with_nested(Error("rejected"));
+    }
+    catch (const std::exception& error)
+    {
+        CHECK(format_error(error) == "rejected");
+    }
+
+    Schema schema;
+    schema.add_validator([](const Config&) { std::throw_with_nested(Error("rejected")); });
+    CHECK(report([&] { const Config config({}, schema); }) ==
+          "Error while validating table '<root>'\n  caused by: rejected");
+}
+
 TEST_CASE("Tensor errors identify the row and prioritize declared extents")
 {
     const Schema schema{

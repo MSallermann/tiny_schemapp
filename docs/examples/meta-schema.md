@@ -62,17 +62,19 @@ declarations indefinitely.
 | `field` | A field's name, type, presence, defaults, bounds, and other metadata. |
 | `type` | The alternatives selected by `kind`, such as `Int`, `Scalar`, `Array`, `Table`, and `Ref`. |
 | `tagged` | A discriminator key and a map from tag values to schema declarations. |
+| `default_value` | A tagged value tree preserving scalar, array, table, and null defaults. |
 
 There are several other details to explore:
 
 - In `field`, `array_element_field` links through `Self` to the containing
   `field` definition. Array elements can have their own field constraints.
 - Bounds use `Scalar<Float | Int>`, while `allowed_values` accepts all four
-  scalar kinds. `default_value` has type `Any` because a default can also be
-  a table or an array.
+  scalar kinds. `default_value` links to its own recursive definition: `Null`
+  has no payload, `Scalar` carries a value, and `Array` and `Table` contain
+  more encoded defaults. This preserves nulls when the export is written as TOML.
 - `definitions` and `alternatives` are maps: their tables allow arbitrary keys,
   with each entry constrained by a named schema reference.
-- Every schema table requires `format_version`, whose allowed value is `1`.
+- Every schema table requires `format_version`, whose allowed value is `2`.
 
 The root and the named `schema` definition describe the same structure. The
 root is the entry point; the named definition gives recursive links a target.

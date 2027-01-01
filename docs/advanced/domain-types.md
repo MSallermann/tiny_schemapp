@@ -117,16 +117,16 @@ for conversion purposes, so members, vectors, and maps compose without a custom
 The [worked example](../examples/configuration-wrappers.md) uses `Schema::Tagged`
 to accept inline fields or a file path and resolves both to the same
 `MoleculeType`. It removes the wrapper's discriminator before delegating to the
-payload binding and restores it when saving. The wrapper stores only the
-resolved value, so its writer saves inline; retaining the original source is
-another explicit choice for the wrapper's state and writer.
+payload binding and restores it when saving. The wrapper retains both the resolved value and optional source path. It saves
+inline by default, or writes the retained reference when requested by the caller.
 
-Construction context needs an explicit route. A default converter calls
-`T::from_config(config)` with one argument. To supply a base directory or another
-application service, capture it in a local `make_converter<T>()` reader and pass
-that converter to `.convert_with()` or `get<T>()`. Container composition forwards
-it to each element. A defaulted extra argument makes the one-argument call valid,
-but it cannot discover the containing file's directory.
+For per-call application options, provide `from_config(config, const ReadContext&)`
+and/or `to_config(const WriteContext&) const`. The default converter prefers
+these methods when available; the ordinary forms remain supported. Bindings and
+containers forward context automatically, while custom conversion code must
+forward it explicitly to child conversions. The [wrapper example](../examples/configuration-wrappers.md)
+uses this to resolve paths and choose output without rebuilding the binding.
+See [conversion context](conversion-context.md) for the full contract.
 
 ## Domain classes without schema methods
 

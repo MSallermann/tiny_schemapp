@@ -7,6 +7,7 @@
  * @brief Checked, borrowed views of values, arrays, and tables with diagnostic paths.
  */
 #include "diagnostics.hpp"
+#include "conversion_context.hpp"
 #include <iterator>
 
 namespace tiny_schema
@@ -52,6 +53,7 @@ class ValueView
      * @tparam Converter Read policy, inferred from conversion when supplied.
      * @param conversion Borrowed for this call. A reader for the complete T takes
      *                   precedence; otherwise supported containers compose it for elements.
+     * @param context Borrowed per-call application options; forwarded to nested conversion.
      * @return The reader's T, without changing the source value.
      *
      * Defaults return owned values; custom converters must document any borrowing.
@@ -65,15 +67,26 @@ class ValueView
      * @endcode
      */
     template <typename T, typename Converter = converter<T>>
-    T as(const Converter& conversion = {}) const
+        requires(!std::same_as<Converter, ReadContext>)
+    T as(const Converter& conversion = {}, const ReadContext& context = {}) const
     {
         try
         {
             // Reading only needs read(); a converter may intentionally have no writer.
             if constexpr (requires {
-                              { conversion.read(*this) } -> std::same_as<T>;
+                              { conversion.read(*this, context) } -> std::same_as<T>;
                           })
+                return conversion.read(*this, context);
+            else if constexpr (requires {
+                                   { conversion.read(*this) } -> std::same_as<T>;
+                               })
                 return conversion.read(*this);
+            else if constexpr (requires {
+                                   {
+                                       converter<T>{}.read(*this, conversion, context)
+                                   } -> std::same_as<T>;
+                               })
+                return converter<T>{}.read(*this, conversion, context);
             else if constexpr (requires {
                                    { converter<T>{}.read(*this, conversion) } -> std::same_as<T>;
                                })
@@ -98,6 +111,13 @@ class ValueView
             std::throw_with_nested(
                 detail::ValueError(detail::value_location(path_) + ": conversion failed."));
         }
+    }
+
+    /** @brief Reads with the default converter and explicit per-call context. */
+    template <typename T>
+    T as(const ReadContext& context) const
+    {
+        return as<T>(converter<T>{}, context);
     }
 
     /**

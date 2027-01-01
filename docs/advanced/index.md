@@ -24,6 +24,7 @@ concepts
 schemas
 bindings
 converters
+conversion-context
 member-loading
 domain-types
 values

@@ -55,16 +55,19 @@ Generated HTML and XML belong in the build tree and are not committed.
 
 `python/tiny_schema_sphinx.py` implements the reusable `tiny-schema` directive;
 `python/tiny_schema_sphinx_assets/` holds its styles and navigation script.
+It shares export validation and default decoding with `scripts/render_schema.py`
+through `python/tiny_schema_export.py`.
 Its [integration guide](advanced/schema-export.md#sphinx-extension) explains how
 applications can include their own exported schemas. Run its tests with the
 documentation dependencies installed:
 
 ```sh
-python -m unittest discover -s tests -p 'test_sphinx_extension.py'
+python -m unittest discover -s tests -p 'test_*.py'
 ```
 
-The tests build small Sphinx projects in temporary directories, covering native
-rendering, reference scopes, diagnostics, and rebuilds after changing an export.
+The tests cover both renderers, including reference scopes, escaped text, and
+encoded defaults. Small Sphinx projects in temporary directories also check
+native rendering, diagnostics, and rebuilds after changing an export.
 Documentation CI runs these before building the full manual.
 
 `docs/examples/data/simulation-schema.toml` is the committed export used in the
