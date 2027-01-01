@@ -45,14 +45,34 @@ port with `./build_docs.sh --port 8001`, or let it select a free port with
 `./build_docs.sh --port 0`. Generated files remain under `build/docs/`, outside
 the watched source directories.
 
-The generated HTML directory is ready for static hosting. CI builds it with
-warnings treated as errors and uploads it as an artifact; publishing can be
-configured separately.
-
 Edit guides in `docs/` and API contracts in the modular headers. The pages under
 `docs/api/` select the public declarations to render. Internal `detail` namespaces
 and the duplicate single-header distribution are excluded from extraction.
 Generated HTML and XML belong in the build tree and are not committed.
+
+### Publishing to GitHub Pages
+
+The **Documentation** workflow builds the Sphinx site with warnings treated as
+errors and saves a `documentation-html` artifact. Successful builds on `main`
+also upload `build/docs/html` as a Pages artifact and deploy it using the
+`github-pages` environment. Pull requests and other branches only build the docs.
+
+To enable deployment for the repository:
+
+1. Open **Settings → Pages**.
+2. Under **Build and deployment → Source**, select **GitHub Actions**.
+3. Push the workflow to `main`, or select **Actions → Documentation → Run workflow**
+   with `main` selected if the workflow is already present there.
+
+Use the existing Documentation workflow; no additional Jekyll workflow is needed.
+Publishing directly from the source `docs/` directory invokes Jekyll, which does
+not understand the Sphinx directives and may interpret C++ `{{...}}` initializers
+as Liquid templates. The Pages artifact contains the generated HTML, assets, and
+the `.nojekyll` marker supplied by Sphinx.
+
+The deployment job reports the published URL in GitHub Actions. See GitHub's
+[publishing source instructions](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site#publishing-with-a-custom-github-actions-workflow)
+for the repository setting.
 
 ## Single-header distribution
 
