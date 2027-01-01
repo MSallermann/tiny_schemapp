@@ -114,6 +114,21 @@ TEST_CASE("Optional values use explicit null and compose with bindings")
     CHECK(saved.values().at("child").holds<Null>());
 }
 
+TEST_CASE("Defaulted fields can map to optional members but reject empty values on saving")
+{
+    struct Settings
+    {
+        std::optional<int> count;
+    };
+    const auto binding =
+        bind<Settings>().field(Field::Int("count").default_value(5), &Settings::count);
+    const auto loaded = binding.from_config(Config({}, binding.schema()));
+    CHECK(loaded.count == std::optional<int>{5});
+    CHECK(binding.to_config(Settings{7}).get<int>("count") == 7);
+    CHECK_THROWS_AS(binding.to_config(Settings{}), Error);
+    CHECK_THROWS_AS(Config(make_table({{"count", Value{Null{}}}}), binding.schema()), Error);
+}
+
 TEST_CASE("Config and bindings share external destination converters")
 {
     static_assert(!tiny_schema::detail::ConstructibleFromConfig<AtomList>);

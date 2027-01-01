@@ -165,10 +165,13 @@ Use the view's checked accessors to preserve locations in conversion errors;
 receives one selected value. For a member that depends on sibling fields, use
 [config-aware member loading](member-loading.md#config-aware-member-loading).
 
-The public `schema.hpp` header includes the converter contract and callable
-adapters from [`impl/value_converters.hpp`](../../include/tiny_schema++/impl/value_converters.hpp)
-and the supplied implementations from
-[`impl/default_value_converters.hpp`](../../include/tiny_schema++/impl/default_value_converters.hpp).
+The public `schema.hpp` header includes these implementation headers:
+
+| Header | Contents |
+| --- | --- |
+| [`impl/value_converters.hpp`](../../include/tiny_schema++/impl/value_converters.hpp) | The `converter<T>` contract, callback and deferred adapters, and both `to_value()` overloads. |
+| [`impl/value_builders.hpp`](../../include/tiny_schema++/impl/value_builders.hpp) | `make_table()`, `make_table_value()`, `make_array()`, and `make_tensor()`. |
+| [`impl/default_value_converters.hpp`](../../include/tiny_schema++/impl/default_value_converters.hpp) | Built-in converter implementations and container composition. |
 
 ### Composing custom containers with element converters
 

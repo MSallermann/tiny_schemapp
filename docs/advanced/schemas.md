@@ -129,8 +129,8 @@ is required.
 | `.array()` | Any field | Wrap its current type in an array; repeat to nest arrays. |
 | `.array(n)` | Any field | Wrap its current type in an array with exactly `n` elements. |
 | `.default_value(value)` | All shapes | Insert a value when the field is missing. For containers, supply a matching `Value`. |
-| `.default_empty()` | Arrays | Default to an empty array; length constraints still apply. |
-| `.optional()` | All shapes | Allow absence without inserting a value. A default takes precedence if both are set. |
+| `.default_empty()` | Arrays and tables (including maps) | Default to `[]` or `{}`; child defaults and validation still apply. |
+| `.optional()` | All shapes | Allow absence or explicit null without inserting a value. Cannot be combined with a default. |
 | `.min(value)` | Numeric scalar leaves | Require values greater than or equal to the bound. |
 | `.max(value)` | Numeric scalar leaves | Require values less than or equal to the bound. |
 | `.greater_than(value)` | Numeric scalar leaves | Require values strictly greater than the bound. |
@@ -158,27 +158,60 @@ to remove that bound.
 
 ### Defaults and absence
 
+Choose whether an omitted key is an error, stays absent, or receives a default:
+
+| Declaration | Missing key | Explicit `Null` |
+| --- | --- | --- |
+| `Field::Int("n")` | Error | Error |
+| `Field::Int("n").optional()` | Stays absent | Accepted |
+| `Field::Int("n").default_value(5)` | Becomes `5` | Error |
+
+These null rules apply to typed fields. `Field::Any` accepts every value, including
+`Null`, independently of whether it is optional.
+
+`.optional()` and a default are mutually exclusive, including `.default_empty()`.
+A default already accepts an omitted key. Combining it with optionality would
+also permit explicit null, which TOML omits when saving a table. Reloading would
+then insert the default, silently changing an empty value into a populated one.
+The fluent setters throw `Error` in either chaining order; `Schema::validate()`
+also checks fields modified through their public members. To replace a default
+with optionality, first clear it with `.default_value(std::nullopt)`, then call
+`.optional()`.
+
 Defaults are checked against the field's constraints, and nested schemas are
 applied when the values are normalized. A default for an inner field does not
 make its containing table optional: the table must be supplied, marked optional,
 or given its own default.
 
-This schema defaults the entire table to `{}`, allowing the inner default to
-be applied even when `output` is absent:
+For a table, `.default_empty()` is shorthand for
+`.default_value(make_table_value({}))`. This allows the inner defaults to be
+applied even when `output` is absent:
 
 ```cpp
 const Schema schema{
     Field::Table("output", {
         Field::Int("every").min(1).default_value(100)})
-        .default_value(make_table_value({}))};
+        .default_empty()};
 const Config config({}, schema);
 const auto every = config.get<Config>("output").get<int>("every");
 ```
 
-An absent optional field stays absent, including during serialization. Call
-`config.contains("name")` before accessing it. To serialize a `std::optional`
-member of your own type, add the field to the output table only when it has a
-value; see the [simulation example](../../examples/simulation_settings.hpp).
+Maps can also use `.default_empty()` to supply an empty table. This does not
+bypass validation: missing required child fields still fail, and a tagged table
+needs an explicit default containing its discriminator to select a case.
+
+An optional field stays absent when omitted. Use
+`config.get<std::optional<T>>("name")` to read either an absent or explicitly null
+value as `std::nullopt`; use `contains()` when the distinction matters.
+
+Bindings support `std::optional<T>` members directly through the default
+converter. For an optional field, an empty member writes `Null` into the output
+`Config`, and TOML serialization omits that table entry. A defaulted typed field
+can also map to a `std::optional<T>` member: loading an absent key populates it
+with the default, but saving an empty member fails validation. See the
+[optional field example](../examples/optional-fields.md) and
+[optional value rules](values.md#optional-values), including how defaults interact
+with absence and explicit nulls.
 
 ## Nested arrays and tensors
 

@@ -4,64 +4,14 @@
 #pragma once
 
 /** @file
- * @brief Value serialization entry points and builders for tables, arrays, and tensors.
+ * @brief Owning value builders for tables, arrays, and tensors.
  */
-#include "schema_definition.hpp"
+#include "value_converters.hpp"
 #include <functional>
 #include <span>
 
 namespace tiny_schema
 {
-// Convert ordinary C++ values into the format-independent representation used by the schema
-// layer. Keeping this conversion here lets domain serializers build tables without repeating
-// Scalar/ArrayValue plumbing for every field.
-struct Config;
-
-/**
- * @brief Default conversion customization point, declared early for value builders.
- * @tparam T Application type whose schema-value representation is being defined.
- * @tparam Enable Optional specialization selector; normally left as void.
- *
- * Specialize with const read(ValueView) -> T and write(const T&) -> Value.
- * The contract and local callback adapter are documented in value_converters.hpp;
- * supplied implementations are in default_value_converters.hpp.
- */
-template <typename T, typename Enable = void>
-struct converter;
-
-/**
- * @brief Serializes through converter<T>, returning an owned schema Value.
- * @tparam T Source type, inferred from value.
- * @param value Source object, borrowed during conversion.
- * @return An independent scalar, array, or table as defined by converter<T>::write().
- *
- * Table and array builders use this same customization point recursively.
- * Conversion does not itself infer a schema; validation depends on the converter
- * (for example, a domain to_config() may validate). Exceptions propagate.
- * @code
- * auto values = to_value(std::vector<double>{1.0, 2.0});
- * auto text = to_value("output.dat"); // Copies the string into owned storage.
- * @endcode
- * @see make_converter, to_value(const T&, const Converter&)
- */
-template <typename T>
-Value to_value(const T& value)
-{
-    if constexpr (requires {
-                      { converter<T>{}.write(value) } -> std::same_as<Value>;
-                  })
-        return converter<T>{}.write(value);
-    else
-    {
-        static_assert(detail::always_false_v<T>,
-                      "tiny_schema: no default value writer returning Value for this type. Define "
-                      "converter<T>::write(const T&) const -> Value or pass an explicit converter "
-                      "(nested records use field(declaration, "
-                      "member(pointer).convert_with(nested_binding))).");
-        return Value{Null{}};
-    }
-}
-
 namespace detail
 {
 /**

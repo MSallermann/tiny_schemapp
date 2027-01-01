@@ -88,6 +88,44 @@ TEST_CASE("Schema normalizes defaults and nested values")
     CHECK(child.get<std::string>("label") == "x");
 }
 
+TEST_CASE("Empty table defaults apply child defaults and validators")
+{
+    bool validated = false;
+    Schema output{Field::Int("every").default_value(100),
+                  Field::String("labels").array().default_empty()};
+    output.add_validator(
+        [&](const Config& config)
+        {
+            CHECK(config.get<int>("every") > 0);
+            validated = true;
+        });
+    const Schema schema{Field::Table("output", output).default_empty(),
+                        Field::Map("counts", Type::single(IntKind{})).default_empty()};
+
+    const Config absent({}, schema);
+    CHECK(absent.get<Config>("output").get<int>("every") == 100);
+    CHECK(absent.get<Config>("output").get<std::vector<std::string>>("labels").empty());
+    CHECK(absent.get<Config>("counts").values().empty());
+    CHECK(validated);
+
+    const Config present(make_table({{"output", make_table({{"every", 5}})}}), schema);
+    CHECK(present.get<Config>("output").get<int>("every") == 5);
+}
+
+TEST_CASE("Empty defaults require a container and preserve its validation")
+{
+    CHECK_THROWS_WITH_AS(Field::Int("count").default_empty(),
+                         doctest::Contains("requires an array or table field"), Error);
+    CHECK_THROWS_AS(Field::Any("value").default_empty(), Error);
+
+    const Schema required_child{
+        Field::Table("output", Schema{Field::Int("every")}).default_empty()};
+    CHECK_THROWS_AS(Config({}, required_child), Error);
+
+    const Schema tagged{Field::Tagged("mode", "kind", {{"fast", Schema{}}}).default_empty()};
+    CHECK_THROWS_AS(Config({}, tagged), Error);
+}
+
 TEST_CASE("Fields retain labels and descriptions as schema metadata")
 {
     auto field =
@@ -234,8 +272,7 @@ TEST_CASE("Schema rejects constraints that do not apply to the parameter type")
 TEST_CASE("Optional fields may be absent and remain visible when supplied")
 {
     const Schema child{Field::Int("count")};
-    const Schema schema{Field::Int("seed").optional(),
-                        Field::Int("defaulted").optional().default_value(5),
+    const Schema schema{Field::Int("seed").optional(), Field::Int("defaulted").default_value(5),
                         Field::Table("child", child).optional()};
 
     const Config absent({}, schema);
@@ -249,6 +286,46 @@ TEST_CASE("Optional fields may be absent and remain visible when supplied")
     CHECK(present.contains("seed"));
     CHECK(present.get<int>("seed") == 7);
     CHECK(present.get<Config>("child").get<int>("count") == 2);
+}
+
+TEST_CASE("Optional fields and defaults are mutually exclusive")
+{
+    auto optional = Field::Int("count").optional();
+    CHECK_THROWS_WITH_AS(
+        optional.default_value(5),
+        "Field 'count' cannot be both optional and defaulted: a default already handles an "
+        "absent key; use optional() to preserve absence instead",
+        Error);
+    CHECK_THROWS_AS(optional.default_value(std::optional<Value>{scalar(5)}), Error);
+    CHECK_THROWS_AS(optional.default_value(Value{Null{}}), Error);
+    CHECK_FALSE(optional.m_default_value.has_value());
+    CHECK_NOTHROW(optional.default_value(std::nullopt));
+    CHECK(optional.m_optional);
+
+    auto defaulted = Field::Int("count").default_value(5);
+    CHECK_THROWS_AS(defaulted.optional(), Error);
+    CHECK_FALSE(defaulted.m_optional);
+    CHECK_NOTHROW(defaulted.default_value(std::nullopt).optional());
+    CHECK(defaulted.m_optional);
+    CHECK_FALSE(defaulted.m_default_value.has_value());
+
+    CHECK_THROWS_AS(Field::Int("values").array().optional().default_empty(), Error);
+    CHECK_THROWS_AS(Field::Int("values").array().default_empty().optional(), Error);
+    CHECK_THROWS_AS(Field::Table("table", Schema{}).optional().default_empty(), Error);
+    CHECK_THROWS_AS(Field::Table("table", Schema{}).default_empty().optional(), Error);
+}
+
+TEST_CASE("Schema validation rejects optional defaults set through public members")
+{
+    Schema child{Field::Int("count").default_value(5)};
+    child.fields.front().m_optional = true;
+    const Schema schema{Field::Table("child", child)};
+    CHECK_THROWS_WITH_AS(
+        schema.validate(),
+        doctest::Contains("Field 'child.count' cannot be both optional and defaulted"), Error);
+    CHECK_THROWS_WITH_AS(
+        Config({}, schema),
+        doctest::Contains("Field 'child.count' cannot be both optional and defaulted"), Error);
 }
 
 TEST_CASE("Schema validators run on normalized nested tables")

@@ -152,6 +152,7 @@ shape to declare.
 | `std::vector<int>` | `Field::Int("items").array()` | Dynamic array; empty arrays are supported. |
 | `std::array<int, 3>` | `Field::Int("axes").array(3)` | Fixed array; loading checks the C++ extent even if the schema omits it. |
 | `std::vector<std::array<int, 2>>` | `Field::Int("pairs").array(2).array()` | Recursive conversion of nested containers. |
+| `std::optional<T>` | A field for `T` with `.optional()` | Non-null values use the contained type's converter; an empty optional writes `Null`. See [optional values](values.md#optional-values). |
 | `Tensor<double, 2>` | `Field::Float("matrix").tensor({Extent::Dynamic, 2})` | Owning row-major tensor with checked shape and scalar conversion. |
 | `std::map<std::string, double>` | `Field::Map("weights", Field::Float(no_name).min(0.0))` | String-keyed map; `std::unordered_map` is also supported. |
 | `TableValue` or `Config` | `Field::Table("options", options_schema)` | A normalized table, including defaults supplied by its schema. |

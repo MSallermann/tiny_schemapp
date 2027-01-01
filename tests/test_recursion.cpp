@@ -182,15 +182,19 @@ TEST_CASE("Required recursive arrays must have an empty dimension or an optional
 
 TEST_CASE("Defaults cannot terminate a mandatory self reference")
 {
-    const Schema chain{Field::Table("next", Schema::self).default_value(make_table_value({}))};
+    const Schema chain{Field::Table("next", Schema::self).default_empty()};
     CHECK_THROWS_WITH_AS(chain.validate(), doctest::Contains("requires infinite recursion"), Error);
     CHECK_THROWS_WITH_AS(Config({}, chain), doctest::Contains("requires infinite recursion"),
                          Error);
+}
 
-    const Schema optional{
-        Field::Table("next", Schema::self).optional().default_value(make_table_value({}))};
-    CHECK_THROWS_WITH_AS(optional.validate(), doctest::Contains("requires infinite recursion"),
-                         Error);
+TEST_CASE("Empty table defaults resolve named schema references")
+{
+    const auto schema = Schema::Definitions(
+        "root", {{"root", Schema{Field::Table("output", Schema::ref("output")).default_empty()}},
+                 {"output", Schema{Field::Int("every").default_value(100)}}});
+    const Config config({}, schema);
+    CHECK(config.get<Config>("output").get<int>("every") == 100);
 }
 
 TEST_CASE("Recursive default expansion is rejected while validating the schema")
@@ -205,12 +209,6 @@ TEST_CASE("Recursive default expansion is rejected while validating the schema")
 
     const Schema nested{Field::Table("tree", tree).default_value(make_table_value({}))};
     CHECK_THROWS_WITH_AS(nested.validate(), doctest::Contains("recursive default expansion"),
-                         Error);
-
-    const Schema optional{Field::Array("children", Schema::self)
-                              .optional()
-                              .default_value(array_value({make_table_value({})}))};
-    CHECK_THROWS_WITH_AS(optional.validate(), doctest::Contains("recursive default expansion"),
                          Error);
 }
 

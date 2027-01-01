@@ -13,6 +13,7 @@
  * customize converter<T> or supply a local converter.
  */
 #include "value_converters.hpp"
+#include "value_builders.hpp"
 #include "config.hpp"
 
 namespace tiny_schema
@@ -31,26 +32,6 @@ concept ConstructibleFromConfig = requires(const Config& config) {
     { T::from_config(config) } -> std::same_as<T>;
 };
 }  // namespace detail
-
-/**
- * @brief Public customization point for a type's default value representation.
- * @tparam T Application or library value type.
- * @tparam Enable Optional parameter for conditional specializations; defaults to void.
- *
- * A specialization normally provides const read(ValueView) -> T and
- * write(const T&) -> Value operations. Define it before first use, outside the
- * application type. It is shared by Config::get<T>(), ValueView::as<T>(),
- * to_value(), builders, and automatic binding fields.
- *
- * The primary template has no operations. Specializations provide the supported
- * directions explicitly; borrowed strings and spans can be written but not read.
- * Write-only getters can be used in records with a custom construct() callback.
- * @see ValueConverterFor, make_converter
- */
-template <typename T, typename Enable>
-struct converter
-{
-};
 
 /// @brief Default scalar conversion; reads check scalar kind and destination range.
 template <typename T>

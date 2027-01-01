@@ -29,9 +29,10 @@ and absent optional tables terminate branches. `Schema::validate()` rejects
 unavoidable self recursion before any input is processed. This includes required
 self tables and required arrays whose every dimension must be nonempty (through
 exact lengths or `.min_elements()`). An empty dimension can terminate a nested
-array. Defaults take precedence over `.optional()`, so a self table with a default
-still has no stopping point. These checks also apply to nested schemas and each
-tagged alternative. `Config` invokes them automatically before normalizing input.
+array. A defaulted self table still has no stopping point: an omitted key inserts
+another table. Optionality and defaults cannot be combined. These checks also
+apply to nested schemas and each tagged alternative. `Config` invokes them
+automatically before normalizing input.
 
 ```cpp
 const Schema impossible{Field::Table("next", Schema::self)};
@@ -119,7 +120,7 @@ if (tree.contains("next")) {
 ```
 
 These child configurations own copies of their subtrees. Reading them does not
-rerun validation. Optional fields without defaults remain absent; check
+rerun validation. Optional fields remain absent; check
 `contains()` before reading them. The same accessors work for named references:
 references describe validation, while the stored values are ordinary tables and
 arrays. A `Config` retains the normalized values, not the schema or its definitions.
@@ -205,12 +206,18 @@ and any explicit conversions in that callback have their usual cost.
 `read(ValueView(raw))` avoids a separate input `Config` validation. Use borrowed
 views when only traversing normalized values.
 
-An optional recursive table needs an application representation and a converter
-for it. `.optional()` permits an absent key and preserves the member's initial
-value when reading. It does not define null-pointer conversion or omit an empty
-member when writing: bindings invoke every getter. Use a custom conversion or
-writer to represent an optional link; there are no default `std::optional<T>` or
-general smart-pointer converters.
+`.optional()` permits an absent key; ordinary member mappings then keep the
+member's initial value. The built-in `std::optional<T>` converter handles an
+optional value when a converter for `T` is available, including an explicit child
+binding. Empty optionals write `Null`, which TOML omits from tables; see
+[optional values](values.md#optional-values).
+
+A recursive link still needs a suitable C++ representation: a `Node` cannot
+contain a `std::optional<Node>` member directly, because the optional stores its
+value inline. Pointer-based links need a custom converter defining construction
+and empty-link behavior. There are no general default smart-pointer converters;
+the [tagged pointer adapter](tagged.md#tagged-bindings-and-storage) is a separate
+storage policy for tagged bindings.
 
 ### Named definitions and mutual recursion
 

@@ -50,9 +50,22 @@ The default domain converter uses `to_config()` when available. Supply a local
 converter with `to_table(value, conversion)`, `to_string(value, conversion)`, or
 `write_file(value, filename, conversion)`.
 
-All supported shapes can be written: scalars, nested arrays, tables, arrays of
-tables, and maps. Scalar types and array order are preserved. Comments, original
-formatting, and original table-key order are not retained.
+Scalars, nested arrays, tables, arrays of tables, and maps can be written.
+Scalar types and array order are preserved. Comments, original formatting, and
+original table-key order are not retained.
+
+TOML has no null literal. A table entry containing `Null` is omitted, including
+one produced by an empty `std::optional<T>`. A null array element throws `Error`;
+it is not removed or replaced. See [optional values](values.md#optional-values)
+for the distinction between absent keys and explicit nulls in memory.
+
+This omission policy is why fields cannot combine `.optional()` with a default:
+an empty value could otherwise disappear when saved and become the default when
+reloaded. A defaulted typed field such as `Field::Int("count").default_value(5)`
+rejects an empty `std::optional<int>` during binding validation, before TOML
+writing. See [defaults and absence](schemas.md#defaults-and-absence).
+`Field::Any` accepts raw nulls even with a default, so its callers must account
+for this omission behavior themselves.
 
 File writing finishes conversion and any converter validation before
 opening the destination. Conversion or validation failures therefore leave an

@@ -6,11 +6,16 @@
 /** @file
  * @brief Checked, borrowed views of values, arrays, and tables with diagnostic paths.
  */
-#include "conversion.hpp"
+#include "diagnostics.hpp"
 #include <iterator>
 
 namespace tiny_schema
 {
+// ValueView::as() needs the customization point before its definition and adapters
+// in value_converters.hpp; no value builders are needed by the views.
+template <typename T, typename Enable = void>
+struct converter;
+
 class ArrayView;
 class TableView;
 

@@ -91,7 +91,7 @@ The format-independent representation consists of:
 - `ArrayValue`: `std::vector<Value>`.
 - `TableValue`: `std::unordered_map<std::string, Value>`.
 
-Use `value.holds<Scalar>()`, `value.holds<ArrayValue>()`, or
+Use `value.holds<Null>()`, `value.holds<Scalar>()`, `value.holds<ArrayValue>()`, or
 `value.holds<TableValue>()` to inspect a value, and `value.get<T>()` to access the
 matching representation. Prefer the [typed accessors](values.md#reading-validated-values)
 when reading configuration fields.

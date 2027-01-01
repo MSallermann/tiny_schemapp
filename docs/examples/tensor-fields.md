@@ -224,6 +224,9 @@ the nested arrays.
 fits the application. The schema declarations describe the input shape for all
 of these choices.
 
+The [value builder example](value-builders.md) combines tensor serialization
+with `make_table` and `make_array`, including a matrix backed by a strided buffer.
+
 See [tensor schemas](../advanced/schemas.md#nested-arrays-and-tensors) for higher
 ranks and empty dimensions, and
 [constructing tensor values](../advanced/values.md#serializing-tensors)

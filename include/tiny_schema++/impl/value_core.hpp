@@ -436,10 +436,7 @@ struct Type
      * @return A Type owning the copy through shared storage. Deeper schema pointers
      *         remain shared. Schema consistency is checked when the type is used.
      */
-    static Type table(const Schema& schema)
-    {
-        return Type{TableType{std::make_shared<Schema>(schema)}};
-    }
+    static Type table(const Schema& schema);
 
     /**
      * @brief References a table schema without owning its target.

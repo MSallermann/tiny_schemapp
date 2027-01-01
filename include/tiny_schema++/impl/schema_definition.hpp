@@ -176,6 +176,12 @@ struct Schema
     }
 };
 
+// Copying the schema needs its complete definition; keep value_core.hpp independent.
+inline Type Type::table(const Schema& schema)
+{
+    return Type{TableType{std::make_shared<Schema>(schema)}};
+}
+
 namespace detail
 {
 inline const Schema* definition_scope(const Schema& schema, const Schema* inherited)
@@ -365,6 +371,8 @@ inline void validate_field_definition(const Field& field, std::string_view path,
     {
         throw Error("Schema field names cannot be empty");
     }
+
+    check_optional_default(field_path, field.m_optional, field.m_default_value.has_value());
 
     const auto check_bound = [&](const std::optional<Scalar>& bound, std::string_view bound_name)
     {

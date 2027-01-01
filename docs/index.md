@@ -4,7 +4,7 @@ Load a TOML file into an ordinary C++ settings object, check the input, and save
 the settings your program uses.
 
 Start with [setup](getting-started.md), then follow the examples in order. Each
-includes complete C++, input TOML, and the expected saved values. The first six
+includes complete C++ and the TOML values it reads or writes. The first six
 build one small settings object; later examples focus on larger application
 problems using the same patterns.
 
@@ -38,6 +38,8 @@ construction, and configurations whose structure varies at runtime. These are
 worked programs: each shows the input, the implementation, and what happens
 when you run it. The later examples generate an HTML reference from a binding's
 schema and use named schemas to describe a file inventory with nested folders.
+The final example builds values directly from application objects using
+`make_table`, `make_array`, and `make_tensor`.
 
 ```{toctree}
 :maxdepth: 1
@@ -55,6 +57,7 @@ examples/type-erasure
 examples/recursive-configurations
 examples/schema-export
 examples/named-definitions
+examples/value-builders
 ```
 
 ## Further reading

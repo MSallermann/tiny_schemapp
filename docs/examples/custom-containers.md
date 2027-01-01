@@ -117,6 +117,8 @@ It returns owning C++ objects and keeps no borrowed input views.
 
 See [composing custom containers](../advanced/converters.md#composing-custom-containers-with-element-converters)
 for a reusable adapter accepting different container and element types.
+The [value builder example](value-builders.md) explains when to use `make_array`
+and how it composes with `make_table`, `make_tensor`, and domain converters.
 
 [Previous: Give a scalar an application type](custom-types.md) ·
 [Next: Make a binding the default converter](default-converters.md)

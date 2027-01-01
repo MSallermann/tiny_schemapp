@@ -10,6 +10,21 @@
 
 namespace tiny_schema
 {
+namespace detail
+{
+/** @internal @brief Keeps optional fields and defaulted fields mutually exclusive. */
+inline void check_optional_default(std::string_view name, bool optional, bool has_default)
+{
+    // Optional fields permit explicit null; defaults fill absent keys. Combining them
+    // would let an empty std::optional become the default after a TOML round trip:
+    // TOML omits the null entry, then loading inserts the default for the missing key.
+    if (optional && has_default)
+        throw Error("Field '" + std::string{name} +
+                    "' cannot be both optional and defaulted: a default already handles an "
+                    "absent key; use optional() to preserve absence instead");
+}
+}  // namespace detail
+
 /** @brief Tag for an element specification that has no table key of its own. */
 struct NoNameTag
 {
@@ -26,6 +41,7 @@ inline constexpr NoNameTag no_name{};
  * Map declares arbitrary string keys with a shared value type; Array (or array())
  * declares repeated values. Fields without defaults are required unless optional;
  * optional fields also accept an explicit Null value.
+ * Optional fields cannot have defaults; the fluent modifiers reject that combination.
  * Fluent modifiers mutate this Field and return Field& for chaining. Factories
  * return a new Field by value. Most declaration consistency checks occur when
  * Schema::validate(), Config construction, or a binding's field() uses the result.
@@ -107,7 +123,7 @@ struct Field
      * @param name Key of the containing table entry.
      * @param schema Child schema, copied into the type description.
      * @return A required table field. To allow a missing table and apply its child
-     *         defaults, use .default_value(make_table_value({})).
+     *         defaults, use .default_empty().
      * Nested schema pointers retain shared ownership when schema is copied.
      */
     static Field Table(const std::string& name, const Schema& schema)
@@ -323,12 +339,14 @@ struct Field
     /**
      * @brief Allows this key to be absent without inserting a value.
      * @return This field, for chaining.
-     * An explicit default takes precedence and is still inserted. Otherwise use
-     * Config::contains() before reading; automatic bindings retain the C++ initial
-     * value for missing entries. Present entries are validated normally.
+     * @throws Error If this field already has a default; defaults already handle absence.
+     * Use Config::contains() before reading; automatic bindings retain the C++ initial
+     * value for missing entries. Explicit Null is accepted; other present values are
+     * validated normally.
      */
     Field& optional()
     {
+        detail::check_optional_default(m_name, true, m_default_value.has_value());
         m_optional = true;
         return *this;
     }
@@ -495,38 +513,40 @@ struct Field
                         const std::unordered_map<std::string, Schema>& alternatives);
 
     /**
-     * @brief Uses an empty array when this field is absent.
-     * @return This field. Exact-length and minimum-length constraints still apply
-     *         to the default and may make the schema invalid.
-     * @throws Error Immediately if this is not an array field.
-     * Example: String("labels").array().default_empty().
+     * @brief Uses an empty array or table when this field is absent.
+     * @return This field. Arrays default to []; tables (including maps and schema
+     *         references) default to {}. Child defaults and validation apply normally.
+     * @throws Error Immediately if this is not an array or table field, or it is optional.
+     * Length constraints and required child fields can still reject the default.
+     * Tagged tables need a discriminator, so use an explicit table default for those.
+     * Examples: String("labels").array().default_empty(), Table("output", schema).default_empty().
      */
     Field& default_empty()
     {
-        if (!m_type.holds<ArrayType>())
-        {
-            throw Error("Tried to use `default_empty` on a non ArrayType");
-        }
-        m_default_value = ArrayValue{};
-        return *this;
+        if (m_type.holds<ArrayType>())
+            return default_value(Value{ArrayValue{}});
+        if (m_type.holds<TableType>() || m_type.holds<TaggedTableType>() || m_type.holds<RefType>())
+            return default_value(Value{TableValue{}});
+        throw Error("Field '" + m_name + "': default_empty() requires an array or table field");
     }
 
     /**
      * @brief Sets the scalar inserted when this field's key is absent.
      * @param value Scalar of an accepted kind; copied into the field.
-     * @return This field. A default is used even if optional() is also set.
+     * @return This field. The default makes an absent key valid without optional().
+     * @throws Error If this field is optional.
      * Schema validation checks its kind and constraints; the setter does not coerce it.
      */
     Field& default_value(const tiny_schema::Scalar& value)
     {
-        m_default_value = Value{value};
-        return *this;
+        return default_value(Value{value});
     }
 
     /**
      * @brief Sets an owning string default for an absent field.
      * @param value Text moved into the declaration; valid only for a string field.
      * @return This field. The default must satisfy allowed_values(), if present.
+     * @throws Error If this field is optional.
      */
     Field& default_value(std::string value)
     {
@@ -538,7 +558,8 @@ struct Field
      * @tparam T Arithmetic argument type, inferred from value.
      * @param value Default; integers use int64_t storage, floats use double, booleans stay bool.
      * @return This field. Use 1.0 for a Float field and 1 for an Int field; kinds are distinct.
-     * @throws Error If an integral argument is outside the signed 64-bit range.
+     * @throws Error If this field is optional or an integral argument is outside the
+     *               signed 64-bit range.
      * The schema later checks the default against its kind and constraints.
      */
     template <typename T>
@@ -566,6 +587,7 @@ struct Field
      * @brief Copies a C string as the default for an absent string field.
      * @param value Non-null, null-terminated text; only needed during this call.
      * @return This field. Use this overload directly with string literals.
+     * @throws Error If this field is optional.
      */
     Field& default_value(const char* value)
     {
@@ -577,21 +599,24 @@ struct Field
      * @param default_value Scalar, array, or table matching this field's representation.
      * @return This field. Nested defaults and table validators run when the value is
      *         normalized into a Config, including defaults inside an empty table.
+     * @throws Error If this field is optional.
      * Example: Table("output", output_schema).default_value(make_table_value({})).
      */
     Field& default_value(const Value& default_value)
     {
-        m_default_value = default_value;
-        return *this;
+        return this->default_value(std::optional<Value>{default_value});
     }
 
     /**
      * @brief Sets or removes a default value tree.
      * @param default_value Value to move into the declaration, or std::nullopt to clear it.
-     * @return This field. Clearing a default makes the field required unless optional().
+     * @return This field. Clearing a default leaves optionality unchanged and allows
+     *         a later call to optional().
+     * @throws Error If this field is optional and the supplied default is nonempty.
      */
     Field& default_value(std::optional<Value> default_value)
     {
+        detail::check_optional_default(m_name, m_optional, default_value.has_value());
         m_default_value = std::move(default_value);
         return *this;
     }

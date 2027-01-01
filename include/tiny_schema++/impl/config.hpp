@@ -8,6 +8,7 @@
  */
 #include "normalization.hpp"
 #include "value_converters.hpp"
+#include "value_builders.hpp"
 
 namespace tiny_schema
 {
@@ -15,7 +16,7 @@ namespace tiny_schema
  * @brief An owning table of configuration values, with typed and borrowed access.
  *
  * The public constructor applies an explicit schema. Defaults become stored values;
- * optional fields without defaults may remain absent. The schema itself is not
+ * optional fields may remain absent. The schema itself is not
  * retained. Copies own independent value trees. Reading a child with get<Config>()
  * copies its stored values without applying another schema.
  */

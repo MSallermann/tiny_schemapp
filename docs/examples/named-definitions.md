@@ -210,4 +210,4 @@ back to one another, named schemas work the same way, but their bindings need
 for that extension.
 
 [Previous: Export and render a schema](schema-export.md) ·
-[Next: Advanced guide](../advanced/index.md)
+[Next: Build values from application objects](value-builders.md)

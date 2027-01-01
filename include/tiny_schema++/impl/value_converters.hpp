@@ -5,17 +5,38 @@
 
 /**
  * @file
- * @brief Public converter contract and adapters for caller-supplied callbacks.
+ * @brief Public converter contract, callback adapters, and value serialization entry points.
  *
  * Use converter<T> for a type's default representation, or make_converter<T>()
  * for a local representation. Config, value views, bindings, and value builders
- * share this contract. Supplied type mappings and container composition are in
- * default_value_converters.hpp; schema.hpp includes both headers.
+ * share this contract. Both to_value() overloads are defined here. Supplied type
+ * mappings and container composition are in default_value_converters.hpp;
+ * table, array, and tensor builders are in value_builders.hpp.
  */
 #include "value_view.hpp"
 
 namespace tiny_schema
 {
+/**
+ * @brief Public customization point for a type's default value representation.
+ * @tparam T Application or library value type.
+ * @tparam Enable Optional parameter for conditional specializations; defaults to void.
+ *
+ * A specialization normally provides const read(ValueView) -> T and
+ * write(const T&) -> Value operations. Define it before first use, outside the
+ * application type. It is shared by Config::get<T>(), ValueView::as<T>(),
+ * to_value(), builders, and automatic binding fields.
+ *
+ * The primary template has no operations. Specializations provide the supported
+ * directions explicitly; borrowed strings and spans can be written but not read.
+ * Write-only getters can be used in records with a custom construct() callback.
+ * @see ValueConverterFor, make_converter
+ */
+template <typename T, typename Enable>
+struct converter
+{
+};
+
 /**
  * @brief Tests whether a const converter reads T from a view and writes T to Value.
  *
@@ -196,6 +217,39 @@ concept WritableAs = requires(const Conversion& c, const T& v) {
     { converter<T>{}.write(v, c) } -> std::same_as<Value>;
 };
 }  // namespace detail
+
+/**
+ * @brief Serializes through converter<T>, returning an owned schema Value.
+ * @tparam T Source type, inferred from value.
+ * @param value Source object, borrowed during conversion.
+ * @return An independent scalar, array, or table as defined by converter<T>::write().
+ *
+ * Table and array builders use this same customization point recursively.
+ * Conversion does not itself infer a schema; validation depends on the converter
+ * (for example, a domain to_config() may validate). Exceptions propagate.
+ * @code
+ * auto values = to_value(std::vector<double>{1.0, 2.0});
+ * auto text = to_value("output.dat"); // Copies the string into owned storage.
+ * @endcode
+ * @see make_converter, to_value(const T&, const Converter&)
+ */
+template <typename T>
+Value to_value(const T& value)
+{
+    if constexpr (requires {
+                      { converter<T>{}.write(value) } -> std::same_as<Value>;
+                  })
+        return converter<T>{}.write(value);
+    else
+    {
+        static_assert(detail::always_false_v<T>,
+                      "tiny_schema: no default value writer returning Value for this type. Define "
+                      "converter<T>::write(const T&) const -> Value or pass an explicit converter "
+                      "(nested records use field(declaration, "
+                      "member(pointer).convert_with(nested_binding))).");
+        return Value{Null{}};
+    }
+}
 
 /**
  * @brief Serializes a value using an explicit local converter.
