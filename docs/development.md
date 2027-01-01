@@ -35,7 +35,8 @@ After installing the dependencies above, run:
 
 The script builds the docs, opens `http://127.0.0.1:8000` in your default browser,
 and automatically rebuilds and reloads the page when you edit the Markdown,
-documentation configuration, C++ headers, or examples. Press `Ctrl+C` to stop.
+documentation configuration, C++ headers, examples, or the schema extension.
+Press `Ctrl+C` to stop.
 It uses `build/docs-venv/bin/python` when that environment exists, otherwise
 `python` from your current environment. You can invoke the script from any
 working directory; its paths are relative to the repository.
@@ -49,6 +50,31 @@ Edit guides in `docs/` and API contracts in the modular headers. The pages under
 `docs/api/` select the public declarations to render. Internal `detail` namespaces
 and the duplicate single-header distribution are excluded from extraction.
 Generated HTML and XML belong in the build tree and are not committed.
+
+### Schema directive
+
+`python/tiny_schema_sphinx.py` implements the reusable `tiny-schema` directive;
+`python/tiny_schema_sphinx_assets/` holds its styles and navigation script.
+Its [integration guide](advanced/schema-export.md#sphinx-extension) explains how
+applications can include their own exported schemas. Run its tests with the
+documentation dependencies installed:
+
+```sh
+python -m unittest discover -s tests -p 'test_sphinx_extension.py'
+```
+
+The tests build small Sphinx projects in temporary directories, covering native
+rendering, reference scopes, diagnostics, and rebuilds after changing an export.
+Documentation CI runs these before building the full manual.
+
+`docs/examples/data/simulation-schema.toml` is the committed export used in the
+schema-rendering example. If the C++ binding in that example changes, compile its
+`main.cpp`, run it with `--export-schema`, and copy the resulting `schema.toml`
+over this fixture. Sphinx itself does not run the application.
+
+Likewise, `docs/examples/data/meta-schema.toml` comes from the complete program in
+[the meta-schema example](examples/meta-schema.md). Regenerate it when
+`exported_schema_schema()` changes.
 
 ### Publishing to GitHub Pages
 

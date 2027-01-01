@@ -30,6 +30,11 @@ No containing table is needed. A domain object's `schema()` can return this sche
 and its `to_config()` can serialize the discriminator and payload at the root.
 The same schema can be reused in `Field::Table`, arrays of tables, and `Field::Map`.
 
+A tag can select different input forms that all construct the same C++ type.
+The [configuration wrapper example](../examples/configuration-wrappers.md) uses
+`source = "inline"` and `source = "file"` to produce a `MoleculeType` through
+an existing binding.
+
 `Field::Tagged(name, discriminator, alternatives)` is a convenience wrapper for
 `Field::Table(name, Schema::Tagged(discriminator, alternatives))`:
 

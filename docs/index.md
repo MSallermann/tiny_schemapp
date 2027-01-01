@@ -38,8 +38,9 @@ construction, and configurations whose structure varies at runtime. These are
 worked programs: each shows the input, the implementation, and what happens
 when you run it. The later examples generate an HTML reference from a binding's
 schema and use named schemas to describe a file inventory with nested folders.
-The final example builds values directly from application objects using
-`make_table`, `make_array`, and `make_tensor`.
+Value builders assemble configuration from application objects using
+`make_table`, `make_array`, and `make_tensor`. The final example wraps an existing
+type with inline/file input choices and a chosen saved representation.
 
 ```{toctree}
 :maxdepth: 1
@@ -58,6 +59,7 @@ examples/recursive-configurations
 examples/schema-export
 examples/named-definitions
 examples/value-builders
+examples/configuration-wrappers
 ```
 
 ## Further reading

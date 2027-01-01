@@ -247,4 +247,4 @@ conversion rules and [serializing tensors](../advanced/values.md#serializing-ten
 for buffer bounds, empty dimensions, and stride details.
 
 [Previous: Name and reuse schemas](named-definitions.md) ·
-[Next: Advanced guide](../advanced/index.md)
+[Next: Give an application type a configuration wrapper](configuration-wrappers.md)

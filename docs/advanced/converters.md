@@ -4,6 +4,9 @@ For complete programs, start with the worked examples on
 [custom types](../examples/custom-types.md),
 [custom containers](../examples/custom-containers.md), and
 [`converter<T>` specializations](../examples/default-converters.md).
+The [configuration wrapper example](../examples/configuration-wrappers.md) gives
+an existing type its own configuration interface and supplies path context
+through a local converter.
 This chapter covers the underlying contracts and other composition patterns.
 
 ## Custom converters and containers
@@ -19,6 +22,7 @@ describe the serialized representation independently of that choice.
 | Define a local representation or capture construction parameters | `make_converter<T>(read, write)` or a converter object passed explicitly. |
 | Use the same representation by default wherever `T` appears | A specialization of `tiny_schema::converter<T>`, defined before first use. |
 | Reuse an existing record binding as the default converter | A specialization that [inherits from or delegates to the binding](#making-a-binding-the-default-converter). |
+| Give an existing type an application-owned configuration interface | A [wrapper](domain-types.md#configuration-wrappers) with `schema()`, `from_config()`, and `to_config()`. |
 
 `make_converter<T>()` only constructs a converter object. It does not register
 anything globally or change `converter<T>`. Store that object and pass it at the

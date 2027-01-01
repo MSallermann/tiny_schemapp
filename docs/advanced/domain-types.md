@@ -1,5 +1,10 @@
 # Types with their own conversion methods
 
+For a complete program, see [Give an application type a configuration
+wrapper](../examples/configuration-wrappers.md). It adds inline/file input and
+path resolution around an existing binding, while the contained application
+object keeps its original interface.
+
 ## Domain types
 
 [External converters](converters.md) and [bindings](bindings.md) keep
@@ -99,6 +104,29 @@ The member's C++ type selects `converter<Entry>` for loading and saving. An expl
 conversion path. Declare the child's schema in `Field::Table`: the library does
 not look up `Entry::schema()` implicitly. The child need not have a default
 constructor if the parent initializes it itself.
+
+## Configuration wrappers
+
+The type providing these methods can be a wrapper around an existing application
+object. Its `schema()` describes a configuration interface, `from_config()`
+constructs the contained object, and `to_config()` chooses the saved form.
+All three can reuse an existing binding. A wrapper is an ordinary domain type
+for conversion purposes, so members, vectors, and maps compose without a custom
+`converter<T>` specialization.
+
+The [worked example](../examples/configuration-wrappers.md) uses `Schema::Tagged`
+to accept inline fields or a file path and resolves both to the same
+`MoleculeType`. It removes the wrapper's discriminator before delegating to the
+payload binding and restores it when saving. The wrapper stores only the
+resolved value, so its writer saves inline; retaining the original source is
+another explicit choice for the wrapper's state and writer.
+
+Construction context needs an explicit route. A default converter calls
+`T::from_config(config)` with one argument. To supply a base directory or another
+application service, capture it in a local `make_converter<T>()` reader and pass
+that converter to `.convert_with()` or `get<T>()`. Container composition forwards
+it to each element. A defaulted extra argument makes the one-argument call valid,
+but it cannot discover the containing file's directory.
 
 ## Domain classes without schema methods
 

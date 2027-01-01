@@ -199,8 +199,46 @@ and recursive references. References stay symbolic, so recursive schemas produce
 finite exports. Runtime validator callbacks and construction callbacks are not
 exported; describe application rules in field descriptions when users need them.
 The export is a documentation format, with no importer for rebuilding a schema.
-See [schema export details](../advanced/schema-export.md) for its versioning and
-validation contract.
+
+## Include it in a Sphinx page
+
+The `tiny_schema_sphinx` extension renders the same export directly into a
+documentation page. After [enabling the extension](../advanced/schema-export.md#sphinx-extension),
+put the export beside your page and include it with a MyST directive:
+
+````markdown
+```{tiny-schema} schema.toml
+:title: Simulation settings
+:name: simulation-settings
+```
+````
+
+The following reference uses [the export from this example](data/simulation-schema.toml).
+Its fields are ordinary Sphinx content: they use the documentation theme, appear
+in search, and work in other output formats too. Changing the export causes
+Sphinx to rebuild the page.
+
+```{tiny-schema} data/simulation-schema.toml
+:title: Simulation settings
+:name: simulation-settings
+```
+
+## A more complex example
+
+The same directive can document a schema that describes schemas, including
+its own export. Follow the meta-schema example for the complete C++ program,
+a walkthrough of the recursive structure, and the rendered result:
+
+```{toctree}
+:maxdepth: 1
+
+meta-schema
+```
+
+## Next steps
+
+See [schema export details](../advanced/schema-export.md) for the versioning and
+validation contract and the extension's setup and options.
 
 [Previous: Load a recursive tree](recursive-configurations.md) ·
 [Next: Name and reuse schemas](named-definitions.md)

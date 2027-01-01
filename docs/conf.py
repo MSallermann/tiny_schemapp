@@ -2,18 +2,20 @@
 
 from pathlib import Path
 import subprocess
+import sys
 
 from sphinx.errors import ConfigError
 
 
 DOCS = Path(__file__).resolve().parent
 ROOT = DOCS.parent
+sys.path.insert(0, str(ROOT / "python"))
 
 project = "tiny_schema++"
 author = "Moritz Sallermann"
 copyright = "2026, Moritz Sallermann"
 
-extensions = ["myst_parser", "breathe", "sphinx.ext.githubpages"]
+extensions = ["myst_parser", "breathe", "sphinx.ext.githubpages", "tiny_schema_sphinx"]
 source_suffix = {".md": "markdown"}
 exclude_patterns = ["_build"]
 myst_heading_anchors = 4

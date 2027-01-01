@@ -60,3 +60,98 @@ python scripts/render_schema.py schema.toml --output schema.html
 
 The renderer also accepts JSON. `Self` and named `Ref` types remain symbolic;
 named references link to their definition rather than expanding recursively.
+
+## Sphinx extension
+
+The repository also provides `python/tiny_schema_sphinx.py`, a reusable Sphinx
+extension. It renders exported schemas as native documentation content, with
+the site's theme and search indexing. Breathe can continue rendering the C++
+API alongside it; the schema directive does not require Breathe or Doxygen.
+See the {ref}`rendered application example <simulation-settings>` and the more
+complex [meta-schema example](../examples/meta-schema.md), which documents the export
+format itself using named definitions, recursive links, and tagged types.
+
+### Enable it
+
+Use Python 3.11 or newer and install Sphinx. For Markdown pages, install
+`myst-parser` as well. If your application vendors tiny_schema++ under
+`external/tiny_schema++` and keeps its documentation in `docs/`, add this to
+`docs/conf.py`:
+
+```python
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "external" / "tiny_schema++" / "python"))
+
+extensions = ["myst_parser", "tiny_schema_sphinx"]
+```
+
+Add these entries to your existing `extensions` list if you already have one.
+You can also copy `tiny_schema_sphinx.py` and its sibling
+`tiny_schema_sphinx_assets/` directory into your own Sphinx extension directory.
+
+### Include an export
+
+Run your application's schema export command before building the documentation.
+For example, save its output as `docs/generated/settings-schema.toml`. In a
+MyST Markdown page:
+
+````markdown
+```{tiny-schema} /generated/settings-schema.toml
+:title: Supported settings
+:name: supported-settings
+```
+````
+
+The equivalent reStructuredText directive is:
+
+```rst
+.. tiny-schema:: /generated/settings-schema.toml
+   :title: Supported settings
+   :name: supported-settings
+```
+
+| Argument or option | Meaning |
+| --- | --- |
+| File argument | Path relative to the page. A leading `/` makes it relative to the Sphinx source directory. Use `.json` for JSON; other extensions are read as TOML. |
+| `:title:` | Heading for the reference; defaults to `Configuration reference`. |
+| `:name:` | Optional Sphinx reference label, such as `supported-settings`. |
+
+Link to the reference with `` {ref}`supported-settings` `` in MyST, or
+`` :ref:`supported-settings` `` in reStructuredText. You can include more than
+one schema on a page; give each named inclusion a different label.
+
+The directive shows field labels and keys, descriptions, presence rules,
+defaults, bounds, allowed values, scalar kind sets, array and tensor constraints,
+nested tables, map entries, tagged alternatives, and named definitions. `Self`
+links to the containing schema; named references link to their definition in the
+active namespace. Local definition collections replace the inherited namespace,
+just as they do during validation. Recursive references remain links rather than
+expanding their targets. Default and allowed values use JSON-style notation to
+distinguish strings, booleans, integers, and floating-point values.
+
+Exported text is displayed literally. Descriptions are plain text, so embedded
+HTML or documentation directives are not executed.
+
+HTML references use compact field rows and expandable tables, alternatives, and
+named definitions. Field names are permalinks. The navigation above each schema
+links to its fields and definitions; following a reference opens the enclosing
+sections automatically. **Expand all** and **Collapse all** apply to that schema
+reference, and printing expands all declarations. The extension supplies scoped
+styles that inherit the theme's colors and a small navigation script. Disclosures
+also work without JavaScript; expand them manually when following links in that
+case. Sphinx search still indexes their contents. Other output formats, including
+text and LaTeX, render the full expanded content from the same standard nodes.
+
+The input file is registered as a build dependency, so editing it rebuilds the
+including page. The extension reads the export; it does not compile or run your
+application. If you use `sphinx-autobuild` and keep exports outside its watched
+source directories, add that directory with `--watch`.
+
+Missing files, malformed exports, unsupported format versions, and unresolved
+named references produce diagnostics at the directive's source location. Use
+Sphinx's `-W` option to make them fail the build. The extension checks structure
+and reference links, not application semantics; continue calling
+`schema.validate()` before exporting.

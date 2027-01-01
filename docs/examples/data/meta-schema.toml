@@ -1,0 +1,548 @@
+allow_extra_entries = false
+format_version = 1
+
+[definitions.field]
+allow_extra_entries = false
+format_version = 1
+
+    [[definitions.field.fields]]
+    name = 'name'
+    optional = false
+    unnamed = false
+
+        [definitions.field.fields.type]
+        kind = 'String'
+
+    [[definitions.field.fields]]
+    name = 'type'
+    optional = false
+    unnamed = false
+
+        [definitions.field.fields.type]
+        kind = 'Ref'
+        name = 'type'
+
+    [[definitions.field.fields]]
+    name = 'unnamed'
+    optional = false
+    unnamed = false
+
+        [definitions.field.fields.type]
+        kind = 'Bool'
+
+    [[definitions.field.fields]]
+    name = 'optional'
+    optional = false
+    unnamed = false
+
+        [definitions.field.fields.type]
+        kind = 'Bool'
+
+    [[definitions.field.fields]]
+    name = 'label'
+    optional = true
+    unnamed = false
+
+        [definitions.field.fields.type]
+        kind = 'String'
+
+    [[definitions.field.fields]]
+    name = 'description'
+    optional = true
+    unnamed = false
+
+        [definitions.field.fields.type]
+        kind = 'String'
+
+    [[definitions.field.fields]]
+    name = 'default_value'
+    optional = true
+    unnamed = false
+
+        [definitions.field.fields.type]
+        kind = 'Any'
+
+    [[definitions.field.fields]]
+    name = 'min'
+    optional = true
+    unnamed = false
+
+        [definitions.field.fields.type]
+        kind = 'Scalar'
+        kinds = [ 'Float', 'Int' ]
+
+    [[definitions.field.fields]]
+    name = 'max'
+    optional = true
+    unnamed = false
+
+        [definitions.field.fields.type]
+        kind = 'Scalar'
+        kinds = [ 'Float', 'Int' ]
+
+    [[definitions.field.fields]]
+    name = 'min_exclusive'
+    optional = true
+    unnamed = false
+
+        [definitions.field.fields.type]
+        kind = 'Bool'
+
+    [[definitions.field.fields]]
+    name = 'max_exclusive'
+    optional = true
+    unnamed = false
+
+        [definitions.field.fields.type]
+        kind = 'Bool'
+
+    [[definitions.field.fields]]
+    min = 0
+    min_exclusive = false
+    name = 'min_elements'
+    optional = true
+    unnamed = false
+
+        [definitions.field.fields.type]
+        kind = 'Int'
+
+    [[definitions.field.fields]]
+    min = 0
+    min_exclusive = false
+    name = 'max_elements'
+    optional = true
+    unnamed = false
+
+        [definitions.field.fields.type]
+        kind = 'Int'
+
+    [[definitions.field.fields]]
+    name = 'allowed_values'
+    optional = true
+    unnamed = false
+
+        [definitions.field.fields.type]
+        kind = 'Array'
+        rectangular = false
+
+            [definitions.field.fields.type.element_type]
+            kind = 'Scalar'
+            kinds = [ 'Float', 'Int', 'Bool', 'String' ]
+
+    [[definitions.field.fields]]
+    name = 'array_element_field'
+    optional = true
+    unnamed = false
+
+        [definitions.field.fields.type]
+        kind = 'Self'
+
+[definitions.schema]
+allow_extra_entries = false
+format_version = 1
+
+    [[definitions.schema.fields]]
+    allowed_values = [ 1 ]
+    name = 'format_version'
+    optional = false
+    unnamed = false
+
+        [definitions.schema.fields.type]
+        kind = 'Int'
+
+    [[definitions.schema.fields]]
+    name = 'fields'
+    optional = false
+    unnamed = false
+
+        [definitions.schema.fields.type]
+        kind = 'Array'
+        rectangular = false
+
+            [definitions.schema.fields.type.element_type]
+            kind = 'Ref'
+            name = 'field'
+
+    [[definitions.schema.fields]]
+    name = 'allow_extra_entries'
+    optional = false
+    unnamed = false
+
+        [definitions.schema.fields.type]
+        kind = 'Bool'
+
+    [[definitions.schema.fields]]
+    name = 'tagged'
+    optional = true
+    unnamed = false
+
+        [definitions.schema.fields.type]
+        kind = 'Ref'
+        name = 'tagged'
+
+    [[definitions.schema.fields]]
+    name = 'extra_entry_type'
+    optional = true
+    unnamed = false
+
+        [definitions.schema.fields.type]
+        kind = 'Ref'
+        name = 'type'
+
+    [[definitions.schema.fields]]
+    name = 'extra_entry_field'
+    optional = true
+    unnamed = false
+
+        [definitions.schema.fields.type]
+        kind = 'Ref'
+        name = 'field'
+
+    [[definitions.schema.fields]]
+    name = 'definitions'
+    optional = true
+    unnamed = false
+
+        [definitions.schema.fields.type]
+        kind = 'Table'
+
+            [definitions.schema.fields.type.schema]
+            allow_extra_entries = true
+            fields = []
+            format_version = 1
+
+                [definitions.schema.fields.type.schema.extra_entry_type]
+                kind = 'Ref'
+                name = 'schema'
+
+[definitions.tagged]
+allow_extra_entries = false
+format_version = 1
+
+    [[definitions.tagged.fields]]
+    name = 'discriminator'
+    optional = false
+    unnamed = false
+
+        [definitions.tagged.fields.type]
+        kind = 'String'
+
+    [[definitions.tagged.fields]]
+    name = 'alternatives'
+    optional = false
+    unnamed = false
+
+        [definitions.tagged.fields.type]
+        kind = 'Table'
+
+            [definitions.tagged.fields.type.schema]
+            allow_extra_entries = true
+            fields = []
+            format_version = 1
+
+                [definitions.tagged.fields.type.schema.extra_entry_type]
+                kind = 'Ref'
+                name = 'schema'
+
+[definitions.type]
+allow_extra_entries = false
+fields = []
+format_version = 1
+
+    [definitions.type.tagged]
+    discriminator = 'kind'
+
+        [definitions.type.tagged.alternatives.Any]
+        allow_extra_entries = false
+        format_version = 1
+
+            [[definitions.type.tagged.alternatives.Any.fields]]
+            allowed_values = [ 'Any' ]
+            default_value = 'Any'
+            name = 'kind'
+            optional = false
+            unnamed = false
+
+                [definitions.type.tagged.alternatives.Any.fields.type]
+                kind = 'String'
+
+        [definitions.type.tagged.alternatives.Array]
+        allow_extra_entries = false
+        format_version = 1
+
+            [[definitions.type.tagged.alternatives.Array.fields]]
+            allowed_values = [ 'Array' ]
+            default_value = 'Array'
+            name = 'kind'
+            optional = false
+            unnamed = false
+
+                [definitions.type.tagged.alternatives.Array.fields.type]
+                kind = 'String'
+
+            [[definitions.type.tagged.alternatives.Array.fields]]
+            name = 'element_type'
+            optional = false
+            unnamed = false
+
+                [definitions.type.tagged.alternatives.Array.fields.type]
+                kind = 'Ref'
+                name = 'type'
+
+            [[definitions.type.tagged.alternatives.Array.fields]]
+            name = 'rectangular'
+            optional = false
+            unnamed = false
+
+                [definitions.type.tagged.alternatives.Array.fields.type]
+                kind = 'Bool'
+
+            [[definitions.type.tagged.alternatives.Array.fields]]
+            min = 0
+            min_exclusive = false
+            name = 'exact_elements'
+            optional = true
+            unnamed = false
+
+                [definitions.type.tagged.alternatives.Array.fields.type]
+                kind = 'Int'
+
+        [definitions.type.tagged.alternatives.Bool]
+        allow_extra_entries = false
+        format_version = 1
+
+            [[definitions.type.tagged.alternatives.Bool.fields]]
+            allowed_values = [ 'Bool' ]
+            default_value = 'Bool'
+            name = 'kind'
+            optional = false
+            unnamed = false
+
+                [definitions.type.tagged.alternatives.Bool.fields.type]
+                kind = 'String'
+
+        [definitions.type.tagged.alternatives.Float]
+        allow_extra_entries = false
+        format_version = 1
+
+            [[definitions.type.tagged.alternatives.Float.fields]]
+            allowed_values = [ 'Float' ]
+            default_value = 'Float'
+            name = 'kind'
+            optional = false
+            unnamed = false
+
+                [definitions.type.tagged.alternatives.Float.fields.type]
+                kind = 'String'
+
+        [definitions.type.tagged.alternatives.Int]
+        allow_extra_entries = false
+        format_version = 1
+
+            [[definitions.type.tagged.alternatives.Int.fields]]
+            allowed_values = [ 'Int' ]
+            default_value = 'Int'
+            name = 'kind'
+            optional = false
+            unnamed = false
+
+                [definitions.type.tagged.alternatives.Int.fields.type]
+                kind = 'String'
+
+        [definitions.type.tagged.alternatives.Ref]
+        allow_extra_entries = false
+        format_version = 1
+
+            [[definitions.type.tagged.alternatives.Ref.fields]]
+            allowed_values = [ 'Ref' ]
+            default_value = 'Ref'
+            name = 'kind'
+            optional = false
+            unnamed = false
+
+                [definitions.type.tagged.alternatives.Ref.fields.type]
+                kind = 'String'
+
+            [[definitions.type.tagged.alternatives.Ref.fields]]
+            name = 'name'
+            optional = false
+            unnamed = false
+
+                [definitions.type.tagged.alternatives.Ref.fields.type]
+                kind = 'String'
+
+        [definitions.type.tagged.alternatives.Scalar]
+        allow_extra_entries = false
+        format_version = 1
+
+            [[definitions.type.tagged.alternatives.Scalar.fields]]
+            allowed_values = [ 'Scalar' ]
+            default_value = 'Scalar'
+            name = 'kind'
+            optional = false
+            unnamed = false
+
+                [definitions.type.tagged.alternatives.Scalar.fields.type]
+                kind = 'String'
+
+            [[definitions.type.tagged.alternatives.Scalar.fields]]
+            allowed_values = [ 'Float', 'Int', 'Bool', 'String' ]
+            min_elements = 1
+            name = 'kinds'
+            optional = false
+            unnamed = false
+
+                [definitions.type.tagged.alternatives.Scalar.fields.type]
+                kind = 'Array'
+                rectangular = false
+
+                    [definitions.type.tagged.alternatives.Scalar.fields.type.element_type]
+                    kind = 'String'
+
+        [definitions.type.tagged.alternatives.Self]
+        allow_extra_entries = false
+        format_version = 1
+
+            [[definitions.type.tagged.alternatives.Self.fields]]
+            allowed_values = [ 'Self' ]
+            default_value = 'Self'
+            name = 'kind'
+            optional = false
+            unnamed = false
+
+                [definitions.type.tagged.alternatives.Self.fields.type]
+                kind = 'String'
+
+        [definitions.type.tagged.alternatives.String]
+        allow_extra_entries = false
+        format_version = 1
+
+            [[definitions.type.tagged.alternatives.String.fields]]
+            allowed_values = [ 'String' ]
+            default_value = 'String'
+            name = 'kind'
+            optional = false
+            unnamed = false
+
+                [definitions.type.tagged.alternatives.String.fields.type]
+                kind = 'String'
+
+        [definitions.type.tagged.alternatives.Table]
+        allow_extra_entries = false
+        format_version = 1
+
+            [[definitions.type.tagged.alternatives.Table.fields]]
+            allowed_values = [ 'Table' ]
+            default_value = 'Table'
+            name = 'kind'
+            optional = false
+            unnamed = false
+
+                [definitions.type.tagged.alternatives.Table.fields.type]
+                kind = 'String'
+
+            [[definitions.type.tagged.alternatives.Table.fields]]
+            name = 'schema'
+            optional = false
+            unnamed = false
+
+                [definitions.type.tagged.alternatives.Table.fields.type]
+                kind = 'Ref'
+                name = 'schema'
+
+        [definitions.type.tagged.alternatives.TaggedTable]
+        allow_extra_entries = false
+        format_version = 1
+
+            [[definitions.type.tagged.alternatives.TaggedTable.fields]]
+            allowed_values = [ 'TaggedTable' ]
+            default_value = 'TaggedTable'
+            name = 'kind'
+            optional = false
+            unnamed = false
+
+                [definitions.type.tagged.alternatives.TaggedTable.fields.type]
+                kind = 'String'
+
+            [[definitions.type.tagged.alternatives.TaggedTable.fields]]
+            name = 'tagged'
+            optional = false
+            unnamed = false
+
+                [definitions.type.tagged.alternatives.TaggedTable.fields.type]
+                kind = 'Ref'
+                name = 'tagged'
+
+[[fields]]
+allowed_values = [ 1 ]
+name = 'format_version'
+optional = false
+unnamed = false
+
+    [fields.type]
+    kind = 'Int'
+
+[[fields]]
+name = 'fields'
+optional = false
+unnamed = false
+
+    [fields.type]
+    kind = 'Array'
+    rectangular = false
+
+        [fields.type.element_type]
+        kind = 'Ref'
+        name = 'field'
+
+[[fields]]
+name = 'allow_extra_entries'
+optional = false
+unnamed = false
+
+    [fields.type]
+    kind = 'Bool'
+
+[[fields]]
+name = 'tagged'
+optional = true
+unnamed = false
+
+    [fields.type]
+    kind = 'Ref'
+    name = 'tagged'
+
+[[fields]]
+name = 'extra_entry_type'
+optional = true
+unnamed = false
+
+    [fields.type]
+    kind = 'Ref'
+    name = 'type'
+
+[[fields]]
+name = 'extra_entry_field'
+optional = true
+unnamed = false
+
+    [fields.type]
+    kind = 'Ref'
+    name = 'field'
+
+[[fields]]
+name = 'definitions'
+optional = true
+unnamed = false
+
+    [fields.type]
+    kind = 'Table'
+
+        [fields.type.schema]
+        allow_extra_entries = true
+        fields = []
+        format_version = 1
+
+            [fields.type.schema.extra_entry_type]
+            kind = 'Ref'
+            name = 'schema'

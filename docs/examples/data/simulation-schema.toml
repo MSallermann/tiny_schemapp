@@ -1,0 +1,76 @@
+allow_extra_entries = false
+format_version = 1
+
+[[fields]]
+default_value = 1000
+description = 'Number of integration steps to run.'
+label = 'Simulation steps'
+min = 1
+min_exclusive = false
+name = 'steps'
+optional = false
+unnamed = false
+
+    [fields.type]
+    kind = 'Int'
+
+[[fields]]
+default_value = 300.0
+description = 'Target temperature in kelvin.'
+label = 'Temperature'
+min = 0.0
+min_exclusive = true
+name = 'temperature'
+optional = false
+unnamed = false
+
+    [fields.type]
+    kind = 'Float'
+
+[[fields]]
+description = 'Optional restart file; omit to start from a new state.'
+label = 'Initial state'
+name = 'initial_state_file'
+optional = true
+unnamed = false
+
+    [fields.type]
+    kind = 'String'
+
+[[fields]]
+description = 'Where and how often to save frames.'
+label = 'Trajectory output'
+name = 'output'
+optional = false
+unnamed = false
+
+    [fields.type]
+    kind = 'Table'
+
+        [fields.type.schema]
+        allow_extra_entries = false
+        format_version = 1
+
+            [[fields.type.schema.fields]]
+            default_value = 'trajectory.xyz'
+            description = 'Destination for the saved trajectory.'
+            label = 'Output file'
+            name = 'file'
+            optional = false
+            unnamed = false
+
+                [fields.type.schema.fields.type]
+                kind = 'String'
+
+            [[fields.type.schema.fields]]
+            default_value = 100
+            description = 'Write one frame every this many steps.'
+            label = 'Output interval'
+            min = 1
+            min_exclusive = false
+            name = 'every'
+            optional = false
+            unnamed = false
+
+                [fields.type.schema.fields.type]
+                kind = 'Int'

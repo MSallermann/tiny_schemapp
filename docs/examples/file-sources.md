@@ -135,5 +135,9 @@ keys and child binding by value.
 For retaining the source path and the exact callback rules, see
 [member loading](../advanced/member-loading.md).
 
+The [configuration wrapper example](configuration-wrappers.md) puts inline/file
+selection in a reusable settings type. It keeps the tag beside the payload
+fields, resolves paths relative to the main file, and composes through a vector.
+
 [Previous: Make a binding the default converter](default-converters.md) ·
 [Next: Initialize before assigning members](initialization.md)

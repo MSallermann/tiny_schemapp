@@ -19,6 +19,6 @@ fi
 exec "$docs_python" -m sphinx_autobuild \
     -b html -W \
     --host 127.0.0.1 --port 8000 --open-browser \
-    --watch include/tiny_schema++ --watch examples \
+    --watch include/tiny_schema++ --watch examples --watch python \
     -d build/docs/doctrees \
     "$@" docs build/docs/html
