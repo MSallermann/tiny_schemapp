@@ -119,6 +119,42 @@ const Schema schema{
 build reusable type descriptions. Use the field-based overloads below when
 array elements or map values also need constraints.
 
+### Copying and editing schemas
+
+An ordinary schema copy duplicates its immediate fields and callbacks, but
+shares nested schemas, array element types, constrained element fields, tagged
+alternatives, and named definitions. Use `deep_copy()` before changing those
+nested declarations independently:
+
+```cpp
+const Schema original{
+    Field::Table("output", {Field::Int("every").default_value(100)}).default_empty()};
+auto customized = original.deep_copy();
+customized.fields[0].m_type.get<TableType>().schema->fields[0].default_value(10);
+
+const Config standard({}, original);
+const Config frequent({}, customized);
+// standard.get<Config>("output").get<int>("every") == 100
+// frequent.get<Config>("output").get<int>("every") == 10
+```
+
+For a binding's exported schema, use `binding.schema().deep_copy()`.
+The result owns its declaration graph independently of the source. When several
+pointers share one declaration in the original, they share one cloned declaration
+in the copy. Editing that clone affects those uses within the copy only.
+Defaults, constraints, labels, and descriptions are copied as well.
+
+`Schema::self` and `Schema::ref(name)` stay symbolic. They resolve in the copied
+schema's namespaces, including nested `Schema::Definitions` collections. Actual
+cycles through owning pointers throw `Error`; use those symbolic references to
+express recursion.
+
+Validators are copied as `std::function` objects. Captured values follow their
+usual copy semantics; captured references and shared pointers can still refer to
+the same application state. `deep_copy()` does not invoke validators, validate the
+declarations, or expand defaults. Call `validate()` or construct a `Config` when
+you want to check the edited schema.
+
 ## Field options
 
 Chain these methods onto a field. Without a default or `.optional()`, a field

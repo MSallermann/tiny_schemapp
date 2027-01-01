@@ -45,6 +45,8 @@ class Error : public std::runtime_error
 
 namespace detail
 {
+struct SchemaCopier;
+
 /** @internal @brief Tests storage membership without instantiating std::get. */
 template <typename T, typename Variant>
 inline constexpr bool variant_contains_v = false;
@@ -486,6 +488,8 @@ struct Type
     }
 
    private:
+    friend struct detail::SchemaCopier;
+
     std::variant<SingleType, ScalarType, AnyType, ArrayType, TableType, TaggedTableType, RefType>
         value_;
 

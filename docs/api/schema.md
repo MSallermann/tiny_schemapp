@@ -7,6 +7,8 @@ and constraints, and [recursive configurations](../advanced/recursion.md) for re
 
 The [named definitions example](../examples/named-definitions.md) demonstrates
 `Schema::Definitions`, `Schema::ref`, and selecting another root with `.definition()`.
+Use [`Schema::deep_copy()`](../advanced/schemas.md#copying-and-editing-schemas)
+to edit nested declarations independently of their source.
 
 ```{doxygenstruct} tiny_schema::Schema
 :members:

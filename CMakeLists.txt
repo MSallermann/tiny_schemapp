@@ -65,6 +65,7 @@ if(TINY_SCHEMA_BUILD_TESTS)
     add_executable(tiny_schema_tests
         tests/test_main.cpp
         tests/test_schema.cpp
+        tests/test_schema_copy.cpp
         tests/test_schema_export.cpp
         tests/test_value_kinds.cpp
         tests/test_value_safety.cpp

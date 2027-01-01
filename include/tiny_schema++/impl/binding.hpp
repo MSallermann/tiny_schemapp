@@ -683,6 +683,7 @@ class RecordBinding
      * Top-level fields and validators are copied; nested schema/type pointers retain
      * their shared ownership. This is not a recursive deep copy. The schema contains
      * no discriminator; a TaggedBinding adds one when it owns this payload.
+     * Use schema().deep_copy() before independently editing nested declarations.
      */
     Schema schema() const
     {

@@ -19,6 +19,7 @@ struct Config;
  * payload schema using a discriminator in the same table. Config applies these
  * declarations to values; validate() only checks the declaration itself.
  * Copies duplicate fields and callbacks but share nested schema/type pointers.
+ * Use deep_copy() to edit nested declarations independently of the original.
  */
 struct Schema
 {
@@ -55,6 +56,21 @@ struct Schema
      * @throws Error If the name does not exist in this collection.
      */
     Schema definition(const std::string& name) const;
+
+    /**
+     * @brief Copies the complete declaration graph into independent owned storage.
+     * @return A schema with detached nested schemas, array types, element fields,
+     *         tagged alternatives, and named definitions. Repeated shared pointers
+     *         still share one cloned pointee within the result.
+     * Defaults and metadata are copied. Self and named references remain symbolic
+     * and resolve within the copied schema and its namespaces as usual.
+     * Validators are copied as std::function objects, without being invoked;
+     * pointers and references captured by them retain their normal copy semantics.
+     * No schema validation or default expansion is performed.
+     * @throws Error For a cycle through owning pointers. Express recursion using
+     *               Schema::self or Schema::ref(), which do not create ownership cycles.
+     */
+    Schema deep_copy() const;
 
     /// Named fields in normalization order; names must be nonempty and unique.
     std::vector<Field> fields;
@@ -184,6 +200,78 @@ inline Type Type::table(const Schema& schema)
 
 namespace detail
 {
+/** @internal @brief Detaches declaration pointers while preserving shared subgraphs. */
+struct SchemaCopier
+{
+    std::unordered_map<const Schema*, std::shared_ptr<Schema>> schemas;
+    std::unordered_map<const Type*, std::shared_ptr<Type>> types;
+    std::unordered_map<const Field*, std::shared_ptr<Field>> fields;
+
+    template <typename T>
+    std::shared_ptr<T> copy_pointer(const std::shared_ptr<T>& source,
+                                    std::unordered_map<const T*, std::shared_ptr<T>>& copies)
+    {
+        if (!source)
+            return {};
+        // A null entry marks a node still being copied. Reject owning cycles
+        // before constructing one in the result, including on an exception path.
+        const auto [found, inserted] = copies.try_emplace(source.get());
+        if (!inserted)
+        {
+            if (!found->second)
+                throw Error(
+                    "Schema::deep_copy() cannot copy an owning pointer cycle; "
+                    "use Schema::self or Schema::ref() for recursion");
+            return found->second;
+        }
+        auto result = std::make_shared<T>(*source);
+        detach(*result);
+        // Recursive calls can rehash copies, so do not reuse the iterator above.
+        copies.at(source.get()) = result;
+        return result;
+    }
+
+    void detach(TaggedTableType& tagged)
+    {
+        for (auto& [tag, schema] : tagged.alternatives) schema = copy_pointer(schema, schemas);
+    }
+
+    void detach(Type& type)
+    {
+        std::visit(
+            [this](auto& descriptor)
+            {
+                using Descriptor = std::remove_cvref_t<decltype(descriptor)>;
+                if constexpr (std::same_as<Descriptor, ArrayType>)
+                    descriptor.element_type = copy_pointer(descriptor.element_type, types);
+                else if constexpr (std::same_as<Descriptor, TableType>)
+                    descriptor.schema = copy_pointer(descriptor.schema, schemas);
+                else if constexpr (std::same_as<Descriptor, TaggedTableType>)
+                    detach(descriptor);
+            },
+            type.value_);
+    }
+
+    void detach(Field& field)
+    {
+        detach(field.m_type);
+        field.m_array_element_field = copy_pointer(field.m_array_element_field, fields);
+    }
+
+    void detach(Schema& schema)
+    {
+        for (auto& field : schema.fields) detach(field);
+        if (schema.tagged)
+            detach(*schema.tagged);
+        for (auto& [name, definition] : schema.definitions)
+            definition = copy_pointer(definition, schemas);
+        if (schema.extra_entry_type)
+            detach(*schema.extra_entry_type);
+        if (schema.extra_entry_field)
+            detach(*schema.extra_entry_field);
+    }
+};
+
 inline const Schema* definition_scope(const Schema& schema, const Schema* inherited)
 {
     return schema.definitions.empty() ? inherited : &schema;
@@ -230,6 +318,15 @@ inline std::shared_ptr<Schema> make_open_table_schema(const Field& entry_field)
 }
 
 }  // namespace detail
+
+inline Schema Schema::deep_copy() const
+{
+    detail::SchemaCopier copier;
+    copier.schemas.emplace(this, nullptr);
+    Schema result = *this;
+    copier.detach(result);
+    return result;
+}
 
 inline Schema Schema::definition(const std::string& name) const
 {

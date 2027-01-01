@@ -91,8 +91,13 @@ keeps that inner namespace.
 Schema copies duplicate their immediate fields and callbacks, but share nested
 types, element fields, tagged alternatives, and named definitions through pointers.
 Editing a shared pointee changes every schema using it. Finish building nested
-definitions before sharing them, or replace a pointee with an independent schema
-before editing it. `Value` and `Config` copies, in contrast, own independent trees.
+definitions before sharing them, or use `auto editable = schema.deep_copy()`
+before editing nested declarations independently. This copies all named
+definitions while keeping self and named references symbolic, so recursive
+resolution and nested namespaces still work. See
+[copying and editing schemas](schemas.md#copying-and-editing-schemas) for sharing
+within the copy and callback capture semantics. `Value` and `Config` copies
+already own independent trees.
 
 Self and named references share resolution, default expansion, and definition
 validation. The termination check follows the whole graph: a table needs finite

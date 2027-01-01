@@ -12,6 +12,11 @@ int main()
     static_assert([] { return Tensor<int, 1>({2}, {3, 4})(1); }() == 4);
 
     Schema schema{Field::Int("count")};
+    const Schema nested_schema{Field::Table("child", schema)};
+    auto detached = nested_schema.deep_copy();
+    detached.fields[0].m_type.get<TableType>().schema->fields[0].default_value(2);
+    if (nested_schema.fields[0].m_type.get<TableType>().schema->fields[0].m_default_value)
+        return 1;
     schema.add_validator(
         [](const Config& config)
         {
