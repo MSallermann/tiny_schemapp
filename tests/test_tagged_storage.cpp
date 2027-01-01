@@ -92,6 +92,62 @@ struct RecordStorage
 };
 }  // namespace
 
+TEST_CASE("Record and tagged bindings support explicitly deleted move constructors")
+{
+    // A deleted move wins overload resolution over a copy, unlike an absent move constructor.
+    // Exercise record construction and each supplied storage adapter with that stricter case.
+    struct Base
+    {
+        virtual ~Base() = default;
+    };
+    struct CopyOnly : Base
+    {
+        int value = 0;
+        CopyOnly() = default;
+        CopyOnly(const CopyOnly&) = default;
+        CopyOnly(CopyOnly&&) = delete;
+    };
+    const auto binding = bind<CopyOnly>().field(Field::Int("value"), &CopyOnly::value);
+    const Config input(make_table({{"value", 42}}), binding.schema());
+    CHECK(binding.from_config(input).value == 42);
+    auto initialized = binding;
+    initialized.initialize([](const Config&) { return CopyOnly{}; });
+    CHECK(initialized.from_config(input).value == 42);
+
+    const auto erased = tagged<std::any>("kind").add_case("copy", binding);
+    const Config tagged_input(make_table({{"kind", "copy"}, {"value", 42}}), erased.schema());
+    const auto any = erased.from_config(tagged_input);
+    CHECK(std::any_cast<const CopyOnly&>(any).value == 42);
+    CHECK(erased.to_config(any).get<int>("value") == 42);
+    const auto variant_binding = tagged<std::variant<CopyOnly>>("kind").add_case("copy", binding);
+    const auto variant = variant_binding.from_config(tagged_input);
+    CHECK(std::get<CopyOnly>(variant).value == 42);
+    const auto pointer_binding = tagged<std::unique_ptr<Base>>("kind").add_case("copy", binding);
+    const auto pointer = pointer_binding.from_config(tagged_input);
+    CHECK(dynamic_cast<const CopyOnly&>(*pointer).value == 42);
+}
+
+TEST_CASE("The tagged factory accepts copy-only storage adapters from lvalues and prvalues")
+{
+    // The factory adds a by-value hop; it must honor the same contract as direct construction.
+    struct CopyOnlyStorage : tagged_storage<std::any>
+    {
+        CopyOnlyStorage() = default;
+        CopyOnlyStorage(const CopyOnlyStorage&) = default;
+        CopyOnlyStorage(CopyOnlyStorage&&) = delete;
+    };
+    const CopyOnlyStorage storage;
+    for (const auto& binding :
+         {tagged<std::any>("kind", storage).add_case("number", number_binding()),
+          tagged<std::any>("kind", CopyOnlyStorage{}).add_case("number", number_binding())})
+    {
+        const Config input(make_table({{"kind", "number"}, {"value", 42}}), binding.schema());
+        const auto value = binding.from_config(input);
+        CHECK(std::any_cast<const Number&>(value).value == 42);
+        CHECK(binding.to_config(value).get<int>("value") == 42);
+    }
+}
+
 TEST_CASE("Tagged payloads retain null optional arrays and self tables")
 {
     struct Payload

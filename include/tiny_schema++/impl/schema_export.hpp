@@ -20,6 +20,17 @@ inline constexpr std::int64_t exported_schema_format_version = 2;
  */
 inline Schema exported_schema_schema()
 {
+    // Any preserves nonfinite defaults, but the Scalar encoding must never carry a container.
+    // A structural validator enforces that distinction without imposing numeric constraints.
+    Schema scalar_default{Field::Any("value")};
+    scalar_default.add_validator(
+        [](const Config& config)
+        {
+            if (!config.at("value").holds<Scalar>())
+                throw Error(
+                    "Scalar default encoding requires 'value' to be a scalar "
+                    "(string, bool, int or float), not an array or table");
+        });
     Schema field{Field::String("name"),
                  Field::Table("type", Schema::ref("type")),
                  Field::Bool("unnamed"),
@@ -48,12 +59,11 @@ inline Schema exported_schema_schema()
               Field::Map("definitions", Schema::ref("schema")).optional()}},
          {"field", std::move(field)},
          {"default_value",
-          Schema::Tagged(
-              "kind", {{"Null", Schema{}},
-                       // Any preserves nonfinite scalars in defaults of unconstrained Any fields.
-                       {"Scalar", Schema{Field::Any("value")}},
-                       {"Array", Schema{Field::Array("items", Schema::ref("default_value"))}},
-                       {"Table", Schema{Field::Map("entries", Schema::ref("default_value"))}}})},
+          Schema::Tagged("kind",
+                         {{"Null", Schema{}},
+                          {"Scalar", std::move(scalar_default)},
+                          {"Array", Schema{Field::Array("items", Schema::ref("default_value"))}},
+                          {"Table", Schema{Field::Map("entries", Schema::ref("default_value"))}}})},
          {"tagged", Schema{Field::String("discriminator"),
                            Field::Map("alternatives", Schema::ref("schema"))}},
          {"type",

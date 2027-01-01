@@ -72,6 +72,42 @@ struct converter<application::Point>
 }  // namespace tiny_schema
 
 using namespace tiny_schema;
+
+TEST_CASE("Map conversion rejects keys made equivalent by application policies")
+{
+    // Length-based policies are valid but merge different spellings. Conversion must diagnose
+    // those collisions while still accepting keys that remain distinct under the same policies.
+    struct ByLength
+    {
+        bool operator()(const std::string& a, const std::string& b) const
+        {
+            return a.size() < b.size();
+        }
+    };
+    struct HashLength
+    {
+        std::size_t operator()(const std::string& a) const
+        {
+            return a.size();
+        }
+    };
+    struct EqualLength
+    {
+        bool operator()(const std::string& a, const std::string& b) const
+        {
+            return a.size() == b.size();
+        }
+    };
+    using Ordered = std::map<std::string, int, ByLength>;
+    using Unordered = std::unordered_map<std::string, int, HashLength, EqualLength>;
+    const auto value = make_table_value({{"one", 1}, {"two", 2}});
+    CHECK_THROWS_WITH_AS(ValueView(value).as<Ordered>(), doctest::Contains("key collides"), Error);
+    CHECK_THROWS_WITH_AS(ValueView(value).as<Unordered>(), doctest::Contains("key collides"),
+                         Error);
+    const auto distinct = make_table_value({{"a", 1}, {"bb", 2}});
+    CHECK(ValueView(distinct).as<Ordered>().size() == 2);
+    CHECK(ValueView(distinct).as<Unordered>().size() == 2);
+}
 using application::AtomList;
 using application::Point;
 

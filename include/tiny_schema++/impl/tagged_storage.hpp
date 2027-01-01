@@ -41,11 +41,13 @@ struct tagged_storage
 template <>
 struct tagged_storage<std::any>
 {
+    // std::any requires copying, not moving; preserve support for explicitly deleted moves.
     template <typename T>
-        requires std::is_copy_constructible_v<T> && std::is_constructible_v<T, T&&>
+        requires std::is_copy_constructible_v<T>
     std::any wrap(T value) const
     {
-        return std::any(std::in_place_type<T>, std::move(value));
+        // Copy when moving is unavailable or may throw and a copy is available.
+        return std::any(std::in_place_type<T>, std::move_if_noexcept(value));
     }
 
     template <typename T>
@@ -59,12 +61,14 @@ struct tagged_storage<std::any>
 template <typename... Alternatives>
 struct tagged_storage<std::variant<Alternatives...>>
 {
+    // A copy-only alternative can still be placed in its variant slot.
     template <typename T>
         requires((std::size_t{0} + ... + std::size_t(std::same_as<T, Alternatives>)) == 1) &&
-                std::is_constructible_v<T, T&&>
+                (std::is_move_constructible_v<T> || std::is_copy_constructible_v<T>)
     std::variant<Alternatives...> wrap(T value) const
     {
-        return std::variant<Alternatives...>(std::in_place_type<T>, std::move(value));
+        // Do not force a deleted move when constructing the selected alternative.
+        return std::variant<Alternatives...>(std::in_place_type<T>, std::move_if_noexcept(value));
     }
 
     template <typename T>
@@ -84,12 +88,15 @@ struct tagged_storage<std::variant<Alternatives...>>
 template <typename Base>
 struct tagged_storage<std::unique_ptr<Base>>
 {
+    // Allocating a concrete polymorphic case only needs one usable copy or move constructor.
     template <typename T>
         requires std::derived_from<T, Base> && std::has_virtual_destructor_v<Base> &&
-                 (!std::is_abstract_v<T>) && std::is_constructible_v<T, T&&>
+                 (!std::is_abstract_v<T>) &&
+                 (std::is_move_constructible_v<T> || std::is_copy_constructible_v<T>)
     std::unique_ptr<Base> wrap(T value) const
     {
-        return std::make_unique<T>(std::move(value));
+        // Preserve the copy fallback when transferring the by-value payload into owned storage.
+        return std::make_unique<T>(std::move_if_noexcept(value));
     }
 
     template <typename T>

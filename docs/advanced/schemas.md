@@ -235,6 +235,9 @@ const auto every = config.get<Config>("output").get<int>("every");
 Maps can also use `.default_empty()` to supply an empty table. This does not
 bypass validation: missing required child fields still fail, and a tagged table
 needs an explicit default containing its discriminator to select a case.
+`default_empty()` rejects an explicitly tagged table immediately. References are
+resolved later: an empty default for a reference to a tagged table fails when
+normalized into a `Config`. Supply an explicit discriminator in that default too.
 
 An optional field stays absent when omitted. Use
 `config.get<std::optional<T>>("name")` to read either an absent or explicitly null

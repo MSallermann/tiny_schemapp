@@ -493,6 +493,9 @@ class RecordBinding
                                                          const RecordBinding& binding,
                                                          const WriteContext& context)
                 {
+                    // Default policies disappear in some specializations; keep their
+                    // captures warning-free when compiling with unused-capture checks.
+                    (void)conversion;
                     if constexpr (!default_conversion)
                         return to_value(std::invoke(getter, value), conversion, context);
                     else if constexpr (detail::WritableAs<Member, converter<Member>>)
@@ -512,6 +515,12 @@ class RecordBinding
                             T& value, const TableView& config, const RecordBinding& binding,
                             const ReadContext& context) mutable
                     {
+                        // Compile-time mapping choices can leave any of these captures unused;
+                        // retain them without triggering warnings in consumer instantiations.
+                        (void)getter;
+                        (void)setter;
+                        (void)conversion;
+                        (void)reader;
                         auto assign = [&](Member loaded)
                         {
                             if constexpr (assign_through_getter)
@@ -622,13 +631,16 @@ class RecordBinding
                       "followed by const ReadContext&, and return the bound type");
         if constexpr (copyable && (contextual || ordinary))
         {
-            if constexpr (requires { static_cast<bool>(factory); })
+            // Stateless lambdas also convert to bool via a function pointer, which is always
+            // non-null. Only test actual nullable callbacks to avoid spurious -Waddress warnings.
+            if constexpr (std::is_pointer_v<Factory> || requires { factory.operator bool(); })
                 if (!static_cast<bool>(factory))
                     throw Error("A binding initializer cannot be empty");
             if (constructor_)
                 throw Error("A record binding cannot combine initialize() and construct()");
-            initializer_ = [factory = std::move(factory)](const Config& config,
-                                                          const ReadContext& context) mutable -> T
+            // Copy-only callbacks satisfy the contract even when they explicitly delete moving.
+            initializer_ = [factory = std::move_if_noexcept(factory)](
+                               const Config& config, const ReadContext& context) mutable -> T
             {
                 if constexpr (contextual)
                     return std::invoke(factory, config, context);
@@ -690,13 +702,16 @@ class RecordBinding
                       "followed by const ReadContext&, and return the bound type");
         if constexpr (copyable && (contextual || ordinary))
         {
-            if constexpr (requires { static_cast<bool>(factory); })
+            // Test function pointers and explicit bool operators, not a stateless lambda's
+            // always-non-null conversion to a function pointer.
+            if constexpr (std::is_pointer_v<Factory> || requires { factory.operator bool(); })
                 if (!static_cast<bool>(factory))
                     throw Error("A binding constructor cannot be empty");
             if (initializer_)
                 throw Error("A record binding cannot combine initialize() and construct()");
-            constructor_ = [factory = std::move(factory)](const Config& config,
-                                                          const ReadContext& context) mutable -> T
+            // Capture with the same copyability requirement checked above, not a hidden move.
+            constructor_ = [factory = std::move_if_noexcept(factory)](
+                               const Config& config, const ReadContext& context) mutable -> T
             {
                 if constexpr (contextual)
                     return std::invoke(factory, config, context);
@@ -864,7 +879,8 @@ class RecordBinding
     T construct_and_assign(const TableView& validated, Factory factory,
                            const ReadContext& context) const
     {
-        if constexpr (std::is_move_constructible_v<T>)
+        // Assignment-based loading can return a copy-only record as well as a movable one.
+        if constexpr (std::is_move_constructible_v<T> || std::is_copy_constructible_v<T>)
         {
             for (const auto& access : accessors_)
                 if (!access.set)
@@ -873,7 +889,12 @@ class RecordBinding
                         "needs a construct callback");
             T value = factory();
             for (const auto& access : accessors_) access.set(value, validated, *this, context);
-            return value;
+            if constexpr (std::is_move_constructible_v<T>)
+                return value;
+            else
+                // Force the copy path: an explicitly deleted move can otherwise win overload
+                // resolution.
+                return std::as_const(value);
         }
         else
         {
@@ -957,8 +978,10 @@ class RecordBinding
     template <typename Member>
     RecursiveConversion recursive_conversion(const std::string& name) const
     {
-        const auto field = std::find_if(schema_.fields.begin(), schema_.fields.end(),
-                                        [&](const Field& field) { return field.m_name == name; });
+        // Name the predicate argument separately from the result to keep -Wshadow builds clean.
+        const auto field =
+            std::find_if(schema_.fields.begin(), schema_.fields.end(),
+                         [&](const Field& existing) { return existing.m_name == name; });
         return {*this,
                 field != schema_.fields.end() && references_this_schema<Member>(field->m_type)};
     }
@@ -973,9 +996,11 @@ class RecordBinding
         {
             const auto& name = entry.first;
             auto& value = entry.second;
+            // Keep the predicate's candidate distinct from the resulting field iterator for
+            // -Wshadow.
             const auto field =
                 std::find_if(schema_.fields.begin(), schema_.fields.end(),
-                             [&](const Field& field) { return field.m_name == name; });
+                             [&](const Field& existing) { return existing.m_name == name; });
             const Type* type = field != schema_.fields.end() ? &field->m_type
                                : schema_.extra_entry_field   ? &schema_.extra_entry_field->m_type
                                : schema_.extra_entry_type    ? &*schema_.extra_entry_type
@@ -1016,8 +1041,10 @@ class RecordBinding
         }
         else
         {
+            // Avoid shadowing the if-initializer's field pointer, which is also in scope in this
+            // else.
             if (std::none_of(schema_.fields.begin(), schema_.fields.end(),
-                             [&](const Field& field) { return field.m_name == access.name; }))
+                             [&](const Field& existing) { return existing.m_name == access.name; }))
                 throw Error("Unknown binding field '" + access.name + "'");
             accessors_.push_back(std::move(access));
         }
@@ -1087,7 +1114,9 @@ class TaggedBinding
     static_assert(std::is_same_v<ValueType, std::remove_cvref_t<ValueType>> &&
                       std::is_object_v<ValueType>,
                   "tiny_schema: a tagged value must be an unqualified object type");
-    static_assert(std::is_constructible_v<ValueType, ValueType&&>,
+    // An explicitly deleted move must not disqualify an otherwise copyable tagged value.
+    static_assert(std::is_move_constructible_v<ValueType> ||
+                      std::is_copy_constructible_v<ValueType>,
                   "tiny_schema: a tagged value must be movable or copyable");
     static_assert(std::is_copy_constructible_v<Storage>,
                   "tiny_schema: tagged storage adapters must be copy constructible");
@@ -1103,7 +1132,8 @@ class TaggedBinding
      * Add cases before requesting a schema or performing conversions.
      */
     explicit TaggedBinding(std::string discriminator, Storage storage = {})
-        : discriminator_(std::move(discriminator)), storage_(std::move(storage))
+        // Storage is required to be copyable, so retain that fallback when its move is deleted.
+        : discriminator_(std::move(discriminator)), storage_(std::move_if_noexcept(storage))
     {
         if (discriminator_.empty())
             throw Error("A tagged table discriminator cannot be empty");
@@ -1130,9 +1160,12 @@ class TaggedBinding
     TaggedBinding& add_case(std::string tag, RecordBinding<T> binding)
     {
         constexpr bool concrete = !std::is_abstract_v<T>;
-        constexpr bool constructible = std::is_constructible_v<T, T&&>;
-        constexpr bool can_wrap = requires(const Storage& storage, T&& value) {
-            { storage.template wrap<T>(std::move(value)) } -> std::same_as<ValueType>;
+        // Copy-only cases are valid; model the actual prvalue passed from the binding to wrap().
+        // An artificial T&& argument would instead select an explicitly deleted move constructor.
+        constexpr bool constructible =
+            std::is_move_constructible_v<T> || std::is_copy_constructible_v<T>;
+        constexpr bool can_wrap = requires(const Storage& storage, const Config& config) {
+            { storage.template wrap<T>(binding.from_config(config)) } -> std::same_as<ValueType>;
         };
         constexpr bool can_access = requires(const Storage& storage, const ValueType& value) {
             { storage.template get_if<T>(value) } -> std::same_as<const T*>;
@@ -1354,6 +1387,8 @@ class TaggedBinding
 template <typename ValueType, typename Storage = tagged_storage<ValueType>>
 TaggedBinding<ValueType, Storage> tagged(std::string discriminator, Storage storage = {})
 {
-    return TaggedBinding<ValueType, Storage>(std::move(discriminator), std::move(storage));
+    // Match TaggedBinding's copy-only adapter support at this extra by-value boundary.
+    return TaggedBinding<ValueType, Storage>(std::move(discriminator),
+                                             std::move_if_noexcept(storage));
 }
 }  // namespace tiny_schema

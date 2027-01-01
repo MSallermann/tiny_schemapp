@@ -170,24 +170,32 @@ struct Schema
      *         discriminator and the union of keys from all alternatives.
      * Does not descend through ordinary child fields or enumerate arbitrary map keys.
      * A name returned for a tagged alternative is not necessarily valid in every case.
+     * @throws Error For null alternatives or a cycle in tagged alternatives.
      */
     std::unordered_set<std::string> known_names() const
     {
         std::unordered_set<std::string> known_names;
 
-        for (const auto& desc : fields)
+        // Schemas expose mutable shared declarations. Track the active path to reject cycles
+        // while still allowing different branches to reuse the same alternative schema.
+        std::unordered_set<const Schema*> active;
+        auto collect = [&](const Schema& schema, auto&& recurse) -> void
         {
-            known_names.insert(desc.m_name);
-        }
-        if (tagged)
-        {
-            known_names.insert(tagged->discriminator);
-            for (const auto& [tag, alternative] : tagged->alternatives)
+            detail::ActiveDeclaration guard(
+                active, schema, "Schema::known_names() found a cycle in tagged alternatives");
+            for (const auto& desc : schema.fields) known_names.insert(desc.m_name);
+            if (!schema.tagged)
+                return;
+            known_names.insert(schema.tagged->discriminator);
+            for (const auto& [tag, alternative] : schema.tagged->alternatives)
             {
-                const auto names = alternative->known_names();
-                known_names.insert(names.begin(), names.end());
+                // Public declaration mutation can leave an alternative without a schema.
+                if (!alternative)
+                    throw Error("Tagged alternative '" + tag + "' needs a non-null schema");
+                recurse(*alternative, recurse);
             }
-        }
+        };
+        collect(*this, collect);
         return known_names;
     }
 };
@@ -396,6 +404,23 @@ inline Field Field::Tagged(const std::string& name, const std::string& discrimin
     return Field::Table(name, Schema::Tagged(discriminator, alternatives));
 }
 
+inline Field& Field::default_empty()
+{
+    if (m_type.holds<ArrayType>())
+        return default_value(Value{ArrayValue{}});
+    // An empty table has no discriminator, so it cannot select a tagged branch.
+    if (m_type.holds<TaggedTableType>() ||
+        (m_type.holds<TableType>() && m_type.get<TableType>().schema &&
+         m_type.get<TableType>().schema->tagged))
+        throw Error("Field '" + m_name +
+                    "': a tagged table needs an explicit default containing "
+                    "its discriminator; default_empty() cannot select a case");
+    // References need the surrounding definition scope; their defaults are checked by Config.
+    if (m_type.holds<TableType>() || m_type.holds<RefType>())
+        return default_value(Value{TableValue{}});
+    throw Error("Field '" + m_name + "': default_empty() requires an array or table field");
+}
+
 inline Field Field::Map(const std::string& name, const Field& entry_field)
 {
     if (!entry_field.m_unnamed)
@@ -524,6 +549,22 @@ inline void validate_field_definition(const Field& field, std::string_view path,
         throw Error("Schema field '" + field_path +
                     "' has a minimum length greater than its maximum length");
     }
+
+    // Conflicting outer-dimension lengths admit no value; reject the declaration itself.
+    if (field.m_type.holds<ArrayType>())
+        if (const auto exact = field.m_type.get<ArrayType>().exact_elements)
+        {
+            if (field.m_min_elements && static_cast<std::size_t>(*field.m_min_elements) > *exact)
+                throw Error("Schema field '" + field_path +
+                            "' has a minimum length greater "
+                            "than its exact array length " +
+                            std::to_string(*exact));
+            if (field.m_max_elements && static_cast<std::size_t>(*field.m_max_elements) < *exact)
+                throw Error("Schema field '" + field_path +
+                            "' has a maximum length smaller "
+                            "than its exact array length " +
+                            std::to_string(*exact));
+        }
 
     if (field.m_allowed_values.has_value())
     {
@@ -745,12 +786,41 @@ inline void validate_type_definition(const Type& type, std::string_view path,
             }
             else if constexpr (std::is_same_v<T, TaggedTableType>)
             {
+                // Raw or subsequently mutated descriptors must obey the factory's invariants too.
+                if (value.discriminator.empty() || value.alternatives.empty())
+                    throw Error("A tagged table needs a nonempty discriminator and alternatives");
                 for (const auto& tag : sorted_names(value.alternatives))
                 {
+                    if (tag.empty())
+                        throw Error("A tagged table alternative cannot have an empty tag");
                     if (!value.alternatives.at(tag))
                         throw Error("Tagged alternative '" + tag + "' needs a non-null schema");
-                    validate_schema_definition(*value.alternatives.at(tag),
-                                               child_parameter_path(path, tag), graph, scope);
+                    const auto& alternative = *value.alternatives.at(tag);
+                    // A case consumes this table's payload. Dispatching the same table
+                    // again can loop without descending into a child value. Recursion
+                    // belongs in payload fields using Schema::self or Schema::ref().
+                    if (alternative.tagged)
+                        throw Error("Tagged alternative '" + tag +
+                                    "' must be a field-based "
+                                    "schema; recursive tagged dispatch is not supported");
+                    // Low-level tagged descriptors do not inject this field. Require each
+                    // payload's discriminator contract to agree with the dispatch tag.
+                    const auto selector = std::find_if(
+                        alternative.fields.begin(), alternative.fields.end(),
+                        [&](const Field& entry) { return entry.m_name == value.discriminator; });
+                    if (selector == alternative.fields.end() || selector->m_optional ||
+                        !selector->m_type.template holds<SingleType>() ||
+                        !std::holds_alternative<StringKind>(
+                            selector->m_type.template get<SingleType>().kind) ||
+                        !selector->m_allowed_values || selector->m_allowed_values->size() != 1 ||
+                        selector->m_allowed_values->front() != Scalar{tag})
+                        throw Error("Tagged alternative '" + tag +
+                                    "' must declare required string discriminator '" +
+                                    value.discriminator +
+                                    "' with allowed_values containing only "
+                                    "its tag; prefer Schema::Tagged() to prepare alternatives");
+                    validate_schema_definition(alternative, child_parameter_path(path, tag), graph,
+                                               scope);
                 }
             }
         });

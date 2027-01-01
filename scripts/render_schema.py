@@ -186,17 +186,18 @@ class Renderer:
 
         if "tagged" in schema:
             parts.append(self.render_tagged(schema["tagged"], "Tagged alternatives", definitions))
-        if "extra_entry_type" in schema:
+        # A field rule overrides the type rule, just as in C++ validation and the Sphinx renderer.
+        if "extra_entry_field" in schema:
+            parts.append('<div class="schema-note"><strong>Extra-entry field:</strong></div>')
+            parts.append(self.render_field(schema["extra_entry_field"], 0, definitions, schema_id,
+                                           compact=True))
+        elif "extra_entry_type" in schema:
             parts.append(
                 '<div class="schema-note"><strong>Extra-entry type:</strong> '
                 + self.render_type(schema["extra_entry_type"], definitions, schema_id)
                 + "</div>"
             )
             parts.append(self.render_type_details(schema["extra_entry_type"], definitions, schema_id))
-        if "extra_entry_field" in schema:
-            parts.append('<div class="schema-note"><strong>Extra-entry field:</strong></div>')
-            parts.append(self.render_field(schema["extra_entry_field"], 0, definitions, schema_id,
-                                           compact=True))
 
         if local:
             parts.append('<section class="definitions"><h2>Named definitions</h2>')

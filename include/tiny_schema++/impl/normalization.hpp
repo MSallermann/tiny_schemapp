@@ -80,9 +80,10 @@ inline std::conditional_t<Normalize, Value, void> normalize_value(
                                               &observed, 0, context);
                 if (errors.messages.size() != first_error && scalar_leaf_type(type))
                 {
-                    const auto context = expected_shape(type);
+                    // This diagnostic suffix is distinct from the enclosing normalization context.
+                    const auto shape_context = expected_shape(type);
                     for (auto i = first_error; i < errors.messages.size(); ++i)
-                        errors.messages[i] += context;
+                        errors.messages[i] += shape_context;
                 }
                 return result;
             }

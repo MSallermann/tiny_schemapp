@@ -4,6 +4,62 @@
 
 using namespace tiny_schema;
 
+TEST_CASE("Construction hooks own copy-only callbacks and preserve their invocation policy")
+{
+    // An explicitly deleted move must not invalidate the advertised copyable callback contract.
+    struct Record
+    {
+        int value = 0;
+    };
+    struct Factory
+    {
+        int next = 40;
+        Factory() = default;
+        Factory(const Factory&) = default;
+        Factory(Factory&&) = delete;
+        Record operator()(const Config&)
+        {
+            return {++next};
+        }
+    };
+    struct ContextFactory
+    {
+        int next = 0;
+        ContextFactory() = default;
+        ContextFactory(const ContextFactory&) = default;
+        ContextFactory(ContextFactory&&) = delete;
+        Record operator()(const Config&, const ReadContext& context)
+        {
+            return {*context.get_if<int>() + ++next};
+        }
+    };
+    const auto check = []<typename Callback>()
+    {
+        Callback callback;
+        const int offset = 40;
+        const ReadContext context(offset);
+        const Config absent({}, Schema{});
+        const Config supplied(make_table({{"value", 9}}), Schema{Field::Int("value")});
+        auto initialized = bind<Record>().field(Field::Int("value").optional(), &Record::value);
+        auto constructed = initialized;
+        initialized.initialize(callback);
+        constructed.construct(Callback{});
+        const auto copy = initialized;
+        CHECK(initialized.from_config(absent, context).value == 41);
+        CHECK(initialized.from_config(absent, context).value == 42);
+        CHECK(copy.from_config(absent, context).value == 41);
+        CHECK(initialized.from_config(supplied, context).value == 9);
+        CHECK(constructed.from_config(supplied, context).value == 41);
+        // Cover both argument forms for each hook, including callback replacement.
+        initialized.initialize(Callback{});
+        constructed.construct(callback);
+        CHECK(initialized.from_config(absent, context).value == 41);
+        CHECK(constructed.from_config(absent, context).value == 41);
+    };
+    check.template operator()<Factory>();
+    check.template operator()<ContextFactory>();
+}
+
 TEST_CASE("initializers create move-only records before all mapped assignments")
 {
     struct Settings

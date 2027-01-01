@@ -96,6 +96,41 @@ Use `value.holds<Null>()`, `value.holds<Scalar>()`, `value.holds<ArrayValue>()`,
 matching representation. Prefer the [typed accessors](values.md#reading-validated-values)
 when reading configuration fields.
 
+`value.visit(visitor)` passes a const reference to the active logical category:
+`Scalar`, `Null`, `ArrayValue`, or `TableValue`. The visitor must handle all four
+with the same return type and reference category. Container ownership pointers
+are implementation details and cannot be requested through `get<T>()` or
+`holds<T>()`. Const values, including those borrowed from a `Config` or
+`ValueView`, expose read-only container contents through both getters and visitors.
+
 Nested values have owning, deep-copy semantics. Copying a `Value`, `TableValue`,
 or `Config` produces an independent value tree. Array order is preserved; table
 and map key order is not.
+
+For checked insertion into a raw `Value`, use `append()` for arrays and
+`insert_or_assign()` for tables. These methods check the destination category and
+reject moves that would make a value own itself. They do not apply a schema.
+
+```cpp
+Value items{ArrayValue{}};
+items.append(to_value(3));
+
+Value record{TableValue{}};
+record.insert_or_assign("items", std::move(items)); // items now holds Null.
+record.insert_or_assign("snapshot", record);      // An independent copy before insertion.
+```
+
+Passing an lvalue copies its complete tree before insertion, so copying an owner
+into a child is safe. Passing an rvalue transfers its storage; moving a value into
+itself or one of its descendants throws `Error` before changing either value.
+Wrong destination categories also throw `Error` before consuming the source.
+Allocation failures may consume a moved source. Normal container invalidation
+rules still apply to borrowed references and views.
+
+Mutable `get<ArrayValue>()` and `get<TableValue>()` remain available for direct
+container access. **Raw edits must preserve acyclic ownership:** do not move a
+`Value` or its backing container into its own subtree, including through
+insertion or swaps. For example, `items.get<ArrayValue>().push_back(std::move(items))`
+violates this precondition and can leak an owning cycle. Standard container
+operations bypass the checks in the insertion helpers; the library does not make
+that raw expression safe.

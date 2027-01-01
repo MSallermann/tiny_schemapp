@@ -27,10 +27,12 @@ class ContextStorage
    public:
     ContextStorage() = default;
 
+    // These contexts borrow their options. Options& can still bind const temporaries;
+    // forwarding references let the constraint reject every rvalue before storing pointers.
     template <typename... Options>
-        requires(sizeof...(Options) > 0 &&
-                 (!std::is_base_of_v<ContextStorage, std::remove_cv_t<Options>> && ...))
-    explicit ContextStorage(Options&... options)
+        requires(sizeof...(Options) > 0 && (std::is_lvalue_reference_v<Options &&> && ...) &&
+                 (!std::is_base_of_v<ContextStorage, std::remove_cvref_t<Options>> && ...))
+    explicit ContextStorage(Options&&... options)
     {
         replace(options...);
     }
@@ -128,8 +130,10 @@ class ReadContext : public detail::ContextStorage
      * child context to override one subtree's options while retaining other services.
      */
     template <typename... Options>
-    ReadContext with(Options&... options) const
+        requires(std::is_lvalue_reference_v<Options &&> && ...)
+    ReadContext with(Options&&... options) const
     {
+        // Overrides borrow options too, so the lvalue constraint also applies to child contexts.
         auto result = *this;
         result.replace(options...);
         return result;
@@ -164,8 +168,10 @@ class WriteContext : public detail::ContextStorage
      * child context to override one subtree's options while retaining other services.
      */
     template <typename... Options>
-    WriteContext with(Options&... options) const
+        requires(std::is_lvalue_reference_v<Options &&> && ...)
+    WriteContext with(Options&&... options) const
     {
+        // Overrides borrow options too, so the lvalue constraint also applies to child contexts.
         auto result = *this;
         result.replace(options...);
         return result;

@@ -18,6 +18,8 @@ from docutils.parsers.rst import directives
 from sphinx.util.docutils import SphinxDirective
 
 
+# Retain the module so incremental builds can track its source file as a dependency.
+import tiny_schema_export
 from tiny_schema_export import check_schema, decode_default
 
 
@@ -237,6 +239,8 @@ class TinySchemaDirective(SphinxDirective):
         self.env.note_dependency(filename)
         # Also refresh cached doctrees when developing a vendored extension.
         self.env.note_dependency(__file__)
+        # Validation and decoding changes must invalidate pages even if their schema is unchanged.
+        self.env.note_dependency(tiny_schema_export.__file__)
         path = Path(filename)
         try:
             source = path.read_text(encoding="utf-8")

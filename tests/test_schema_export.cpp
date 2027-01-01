@@ -3,6 +3,43 @@
 
 using namespace tiny_schema;
 
+TEST_CASE("Scalar default encodings reject containers but preserve every scalar kind")
+{
+    // Edited exports must agree with the Python decoder without losing Any's nonfinite defaults.
+    const auto meta = exported_schema_schema();
+    for (const Value& value : {to_value(1), to_value(1.5), to_value(true), to_value("text"),
+                               to_value(std::numeric_limits<double>::infinity()),
+                               to_value(-std::numeric_limits<double>::infinity()),
+                               to_value(std::numeric_limits<double>::quiet_NaN())})
+    {
+        const auto raw = export_schema(Schema{Field::Any("sample").default_value(value)});
+        CHECK_NOTHROW(Config(raw, meta));
+    }
+    for (const Value& invalid : {Value{ArrayValue{}}, Value{TableValue{}}, Value{Null{}}})
+    {
+        auto raw = export_schema(Schema{Field::Any("sample").default_value(1)});
+        raw.at("fields")
+            .get<ArrayValue>()[0]
+            .get<TableValue>()
+            .at("default_value")
+            .get<TableValue>()
+            .at("value") = invalid;
+        try
+        {
+            Config checked(raw, meta);
+            FAIL("a Scalar encoding must reject a non-scalar payload");
+        }
+        catch (const Error& error)
+        {
+            const auto message = format_error(error);
+            CHECK(message.find("fields[0].default_value") != std::string::npos);
+            CHECK(message.find("value") != std::string::npos);
+            if (!invalid.holds<Null>())
+                CHECK(message.find("requires 'value' to be a scalar") != std::string::npos);
+        }
+    }
+}
+
 TEST_CASE("Export schema factory results have independent mutable definitions")
 {
     auto first = exported_schema_schema();

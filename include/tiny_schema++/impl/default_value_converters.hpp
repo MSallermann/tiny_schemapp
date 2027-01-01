@@ -109,6 +109,12 @@ struct converter<T>
      */
     Value write(const T& value) const
     {
+        // A null C string cannot construct std::string; absence has its own Value representation.
+        if constexpr (std::is_pointer_v<T>)
+            if (!value)
+                throw Error(
+                    "A string value cannot be a null pointer; use Null or std::optional "
+                    "to represent absence");
         return Value{Scalar{std::string{value}}};
     }
 };
@@ -608,8 +614,17 @@ struct converter<std::map<std::string, T, Compare, Allocator>>
         {
             container_type result;
             for (auto entry : view.as_table())
-                result.emplace(std::string{entry.key},
-                               entry.value.template as<T>(conversion, context));
+            {
+                // Distinct source keys may compare equivalent under the application's comparator.
+                // Reject the collision instead of silently discarding an entry.
+                const auto [position, inserted] = result.emplace(
+                    std::string{entry.key}, entry.value.template as<T>(conversion, context));
+                if (!inserted)
+                    throw detail::ValueError(std::string{entry.value.path()} +
+                                             ": key collides with " +
+                                             detail::quoted_text(position->first) +
+                                             " under the destination map's comparison policy.");
+            }
             return result;
         }
         else
@@ -694,8 +709,17 @@ struct converter<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
             container_type result;
             result.reserve(table.size());
             for (auto entry : table)
-                result.emplace(std::string{entry.key},
-                               entry.value.template as<T>(conversion, context));
+            {
+                // Application-defined equality can merge distinct source keys; losing an entry
+                // during conversion must be reported even when the hash/equality policy is valid.
+                const auto [position, inserted] = result.emplace(
+                    std::string{entry.key}, entry.value.template as<T>(conversion, context));
+                if (!inserted)
+                    throw detail::ValueError(std::string{entry.value.path()} +
+                                             ": key collides with " +
+                                             detail::quoted_text(position->first) +
+                                             " under the destination map's equality policy.");
+            }
             return result;
         }
         else

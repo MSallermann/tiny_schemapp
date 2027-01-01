@@ -212,14 +212,15 @@ struct TableEntry
     /**
      * @brief Stores a key and serializes its value using the default converter.
      * @tparam T Source type, inferred from value.
-     * @param key Literal table key, copied/moved into this entry.
-     * @param value Source value converted immediately with to_value().
+     * @param entry_key Literal table key, copied/moved into this entry.
+     * @param entry_value Source value converted immediately with to_value().
      * To use a local converter, pass to_value(object, conversion) as value.
      * Conversion exceptions propagate; no field schema is applied here.
      */
+    // Distinct parameter names avoid shadowing the public members in consumer -Wshadow builds.
     template <typename T>
-    TableEntry(std::string key, T&& value)
-        : key(std::move(key)), value(to_value(std::forward<T>(value)))
+    TableEntry(std::string entry_key, T&& entry_value)
+        : key(std::move(entry_key)), value(to_value(std::forward<T>(entry_value)))
     {
     }
 };

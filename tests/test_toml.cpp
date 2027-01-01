@@ -11,6 +11,34 @@ using namespace tiny_schema;
 
 namespace schema_toml = tiny_schema::toml;
 
+TEST_CASE("TOML writing rejects invalid UTF-8 instead of changing its representation")
+{
+    // Cover invalid leaders, overlong encodings, surrogates, out-of-range scalars and truncation
+    // in every emitted position; valid multibyte keys and values must still round-trip unchanged.
+    for (const std::string text :
+         {"\xff", "\xc0\xaf", "\xed\xa0\x80", "\xf4\x90\x80\x80", "\xe2\x82"})
+    {
+        CHECK_THROWS_WITH_AS(schema_toml::to_string(make_table({{"text", text}})),
+                             doctest::Contains("valid UTF-8"), Error);
+        CHECK_THROWS_WITH_AS(schema_toml::to_string(make_table({{text, 1}})),
+                             doctest::Contains("valid UTF-8"), Error);
+        CHECK_THROWS_WITH_AS(
+            schema_toml::to_string(make_table({{"items", std::vector<std::string>{text}}})),
+            doctest::Contains("items[0]"), Error);
+    }
+    const std::string valid = "\xc3\xbf\xe2\x82\xac\xf0\x9f\x98\x80";
+    const auto text = schema_toml::to_string(make_table({{valid, valid}}));
+    CHECK(::toml::parse(text)[valid].value<std::string>() == valid);
+}
+
+TEST_CASE("Unsupported TOML values identify their complete nested location")
+{
+    // Crossing both a table and an array must not discard the location of an unsupported date.
+    const auto input = ::toml::parse("[outer]\nitems = [{date = 1979-05-27}]\n");
+    CHECK_THROWS_WITH_AS(schema_toml::to_raw_parameters(input),
+                         doctest::Contains("outer.items[0].date"), Error);
+}
+
 TableValue load_from_other_translation_unit(std::string_view filename);
 
 namespace

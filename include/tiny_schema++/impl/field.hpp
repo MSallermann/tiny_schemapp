@@ -516,19 +516,14 @@ struct Field
      * @brief Uses an empty array or table when this field is absent.
      * @return This field. Arrays default to []; tables (including maps and schema
      *         references) default to {}. Child defaults and validation apply normally.
-     * @throws Error Immediately if this is not an array or table field, or it is optional.
+     * @throws Error Immediately if this is not an array or table field, is optional,
+     *               or explicitly describes a tagged table.
      * Length constraints and required child fields can still reject the default.
      * Tagged tables need a discriminator, so use an explicit table default for those.
      * Examples: String("labels").array().default_empty(), Table("output", schema).default_empty().
      */
-    Field& default_empty()
-    {
-        if (m_type.holds<ArrayType>())
-            return default_value(Value{ArrayValue{}});
-        if (m_type.holds<TableType>() || m_type.holds<TaggedTableType>() || m_type.holds<RefType>())
-            return default_value(Value{TableValue{}});
-        throw Error("Field '" + m_name + "': default_empty() requires an array or table field");
-    }
+    // Defined after Schema is complete so ordinary table descriptors can be checked for tagging.
+    Field& default_empty();
 
     /**
      * @brief Sets the scalar inserted when this field's key is absent.
@@ -591,6 +586,9 @@ struct Field
      */
     Field& default_value(const char* value)
     {
+        // Diagnose null before constructing std::string, whose pointer constructor requires text.
+        if (!value)
+            throw Error("Field '" + m_name + "': a string default cannot be a null pointer");
         return default_value(std::string{value});
     }
 
@@ -747,7 +745,13 @@ struct Field
     {
         std::vector<tiny_schema::Scalar> converted;
         converted.reserve(values.size());
-        for (const char* value : values) converted.emplace_back(std::string{value});
+        for (const char* value : values)
+        {
+            // An allowed string must contain text; nullptr is not a spelling of a null Value.
+            if (!value)
+                throw Error("Field '" + m_name + "': an allowed string cannot be a null pointer");
+            converted.emplace_back(std::string{value});
+        }
         return allowed_values(std::move(converted));
     }
 

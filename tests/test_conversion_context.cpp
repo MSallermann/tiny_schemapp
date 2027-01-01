@@ -10,6 +10,22 @@ struct Options
 {
     int offset = 0;
 };
+
+// Borrowed options must outlive the context. Test const rvalues explicitly: deduction through
+// Options& can accept them even though non-const temporaries are already rejected.
+template <typename Context, typename Option>
+concept CanOverrideContext = requires(const Context& context, Option&& option) {
+    context.with(std::forward<Option>(option));
+};
+
+static_assert(std::is_constructible_v<ReadContext, const Options&>);
+static_assert(std::is_constructible_v<WriteContext, Options&>);
+static_assert(!std::is_constructible_v<ReadContext, Options&&>);
+static_assert(!std::is_constructible_v<ReadContext, const Options&&>);
+static_assert(!std::is_constructible_v<WriteContext, const Options&&>);
+static_assert(CanOverrideContext<ReadContext, const Options&>);
+static_assert(!CanOverrideContext<ReadContext, const Options>);
+static_assert(!CanOverrideContext<WriteContext, const Options>);
 struct Service
 {
     std::unique_ptr<int> token = std::make_unique<int>(42);

@@ -49,6 +49,29 @@ class Sections(HTMLParser):
 
 
 class StandaloneRendererTest(unittest.TestCase):
+    def test_extra_entry_field_overrides_type_including_nested_details(self):
+        # A stale type may describe a whole subtree; neither its heading nor details are active.
+        inactive_type = {"kind": "Table", "schema": schema(field("inactive_marker"))}
+        document = schema(allow_extra_entries=True, extra_entry_type=inactive_type,
+                          extra_entry_field=field("", "Float", unnamed=True, min=0))
+        page = renderer.document_html(document, "Reference")
+        self.assertIn("Extra-entry field:", page)
+        self.assertNotIn("Extra-entry type:", page)
+        self.assertNotIn("inactive_marker", page)
+        del document["extra_entry_field"]
+        page = renderer.document_html(document, "Reference")
+        self.assertIn("Extra-entry type:", page)
+        self.assertIn("inactive_marker", page)
+
+    def test_scalar_default_payload_contract_matches_the_cpp_meta_schema(self):
+        # The structural tag disallows null/containers, while nonfinite floats remain scalars.
+        for value in (None, [], {}):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "value: expected"):
+                renderer.decode_default({"kind": "Scalar", "value": value})
+        for value in ("text", True, 1, 1.5, float("inf"), float("-inf"), float("nan")):
+            with self.subTest(value=value):
+                self.assertIs(renderer.decode_default({"kind": "Scalar", "value": value}), value)
+
     def test_field_headings_escape_labels_and_names(self):
         for options in ({"label": '<b id="injected">label</b>'}, {}):
             with self.subTest(options=options):

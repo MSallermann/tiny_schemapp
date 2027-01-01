@@ -104,8 +104,10 @@ inline std::string quoted_text(std::string_view text, std::size_t limit = 80)
         --length;
     std::string result = "\"";
     constexpr char hex[] = "0123456789abcdef";
-    for (unsigned char ch : text.substr(0, length))
+    for (char byte : text.substr(0, length))
     {
+        // Classify bytes as unsigned explicitly, avoiding sign-conversion warnings for UTF-8 text.
+        const auto ch = static_cast<unsigned char>(byte);
         switch (ch)
         {
             case '"':

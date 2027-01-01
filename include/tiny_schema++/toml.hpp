@@ -49,7 +49,14 @@ inline Value node_to_raw_value(const ::toml::node& node, const std::string& key)
 {
     if (const auto* tbl = node.as_table())
     {
-        return to_raw_parameters(*tbl);
+        // Retain the parent path while descending; restarting at to_raw_parameters() loses it.
+        TableValue values;
+        values.reserve(tbl->size());
+        for (const auto& [name, child] : *tbl)
+            values.emplace(std::string{name.str()},
+                           node_to_raw_value(
+                               child, tiny_schema::detail::child_parameter_path(key, name.str())));
+        return Value{std::move(values)};
     }
 
     if (const auto* arr = node.as_array())
@@ -57,9 +64,11 @@ inline Value node_to_raw_value(const ::toml::node& node, const std::string& key)
         ArrayValue values;
         values.reserve(arr->size());
 
-        for (const auto& elem : *arr)
+        // Include indices so unsupported values identify their exact nested location.
+        for (std::size_t index = 0; index < arr->size(); ++index)
         {
-            values.push_back(node_to_raw_value(elem, key));
+            values.push_back(
+                node_to_raw_value((*arr)[index], key + "[" + std::to_string(index) + "]"));
         }
 
         return Value{std::move(values)};
@@ -78,7 +87,10 @@ inline TableValue to_raw_parameters(const ::toml::table& tbl)
     for (const auto& [name, node] : tbl)
     {
         const auto key = std::string{name.str()};
-        values.emplace(key, detail::node_to_raw_value(node, key));
+        // Quote literal keys containing dots or brackets instead of presenting them as nested
+        // paths.
+        values.emplace(key, detail::node_to_raw_value(
+                                node, tiny_schema::detail::child_parameter_path("", key)));
     }
 
     return values;
@@ -241,42 +253,108 @@ ValueType load(std::string_view filename, const TaggedBinding<ValueType, Storage
  * No schema is applied, and source formatting/comments are not represented in Value.
  * Null table entries are omitted because TOML has no null literal; null array elements
  * are rejected because omitting them would change the array's meaning.
+ * @throws Error For invalid UTF-8 in emitted keys or string values, or null array elements.
  * Use the converter overload for application objects or Config.
  */
 inline ::toml::table to_table(const TableValue& values);
 
 namespace detail
 {
-/** @internal @brief Recursively writes array elements into an owning TOML array. */
-inline ::toml::array raw_array_to_table(const ArrayValue& values)
+/** @internal @brief Rejects invalid Unicode before toml++ can change its byte sequence. */
+inline void require_utf8(std::string_view text, std::string_view path)
 {
-    ::toml::array result;
-    result.reserve(values.size());
-    for (const auto& value : values)
+    const auto fail = [&]
+    { throw Error(std::string{path} + ": TOML strings and keys require valid UTF-8"); };
+    for (std::size_t i = 0; i < text.size();)
     {
-        if (value.holds<TableValue>())
+        const auto first = static_cast<unsigned char>(text[i++]);
+        if (first < 0x80)
+            continue;
+        std::size_t remaining;
+        unsigned int code;
+        unsigned int minimum;
+        // Only these leading-byte ranges can start a valid multibyte Unicode scalar value.
+        if (first >= 0xc2 && first <= 0xdf)
         {
-            result.push_back(to_table(value.get<TableValue>()));
+            remaining = 1;
+            code = first & 0x1fU;
+            minimum = 0x80;
         }
-        else if (value.holds<ArrayValue>())
+        else if (first >= 0xe0 && first <= 0xef)
         {
-            result.push_back(raw_array_to_table(value.get<ArrayValue>()));
+            remaining = 2;
+            code = first & 0x0fU;
+            minimum = 0x800;
         }
-        else if (value.holds<Null>())
+        else if (first >= 0xf0 && first <= 0xf4)
         {
-            throw Error("TOML cannot represent a null array element");
+            remaining = 3;
+            code = first & 0x07U;
+            minimum = 0x10000;
         }
         else
         {
-            std::visit([&](const auto& scalar) { result.push_back(scalar); }, value.get<Scalar>());
+            fail();
+            return;
+        }
+        // Reject truncation before reading continuation bytes beyond the input.
+        if (remaining > text.size() - i)
+            fail();
+        for (std::size_t j = 0; j < remaining; ++j)
+        {
+            const auto next = static_cast<unsigned char>(text[i++]);
+            if ((next & 0xc0U) != 0x80U)
+                fail();
+            code = (code << 6U) | (next & 0x3fU);
+        }
+        // Exclude overlong encodings, values beyond Unicode, and UTF-16 surrogate code points.
+        if (code < minimum || code > 0x10ffffU || (code >= 0xd800U && code <= 0xdfffU))
+            fail();
+    }
+}
+
+inline ::toml::table raw_table_to_table(const TableValue& values, const std::string& path);
+
+/** @internal @brief Recursively writes array elements into an owning TOML array. */
+inline ::toml::array raw_array_to_table(const ArrayValue& values, const std::string& path)
+{
+    ::toml::array result;
+    result.reserve(values.size());
+    for (std::size_t i = 0; i < values.size(); ++i)
+    {
+        const auto& value = values[i];
+        // Carry the index through both table and array recursion so write errors stay actionable.
+        const auto element_path = path + "[" + std::to_string(i) + "]";
+        if (value.holds<TableValue>())
+        {
+            result.push_back(raw_table_to_table(value.get<TableValue>(), element_path));
+        }
+        else if (value.holds<ArrayValue>())
+        {
+            result.push_back(raw_array_to_table(value.get<ArrayValue>(), element_path));
+        }
+        else if (value.holds<Null>())
+        {
+            throw Error(element_path + ": TOML cannot represent a null array element");
+        }
+        else
+        {
+            std::visit(
+                [&](const auto& scalar)
+                {
+                    // Validate bytes before toml++ formatting can change an invalid string.
+                    if constexpr (std::is_same_v<std::decay_t<decltype(scalar)>, std::string>)
+                        require_utf8(scalar, element_path);
+                    result.push_back(scalar);
+                },
+                value.get<Scalar>());
         }
     }
     return result;
 }
-}  // namespace detail
-
-inline ::toml::table to_table(const TableValue& values)
+inline ::toml::table raw_table_to_table(const TableValue& values, const std::string& path)
 {
+    // Keep an internal path-aware entry point for tables nested inside other tables or arrays.
     ::toml::table result;
     for (const auto& entry : values)
     {
@@ -288,21 +366,38 @@ inline ::toml::table to_table(const TableValue& values)
             // representation of an absent optional key, so omit it.
             continue;
         }
+        // Check only emitted keys: a Null entry and its key have already been omitted above.
+        const auto field_path = tiny_schema::detail::child_parameter_path(path, name);
+        require_utf8(name, field_path);
         if (value.holds<TableValue>())
         {
-            result.insert(name, to_table(value.get<TableValue>()));
+            result.insert(name, raw_table_to_table(value.get<TableValue>(), field_path));
         }
         else if (value.holds<ArrayValue>())
         {
-            result.insert(name, detail::raw_array_to_table(value.get<ArrayValue>()));
+            result.insert(name, raw_array_to_table(value.get<ArrayValue>(), field_path));
         }
         else
         {
-            std::visit([&](const auto& scalar) { result.insert(name, scalar); },
-                       value.get<Scalar>());
+            std::visit(
+                [&](const auto& scalar)
+                {
+                    // Invalid string bytes must fail rather than be rewritten by the formatter.
+                    if constexpr (std::is_same_v<std::decay_t<decltype(scalar)>, std::string>)
+                        require_utf8(scalar, field_path);
+                    result.insert(name, scalar);
+                },
+                value.get<Scalar>());
         }
     }
     return result;
+}
+}  // namespace detail
+
+inline ::toml::table to_table(const TableValue& values)
+{
+    // The public conversion starts at the root; recursive calls retain their accumulated path.
+    return detail::raw_table_to_table(values, "");
 }
 
 /**

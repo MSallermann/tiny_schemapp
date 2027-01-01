@@ -53,6 +53,8 @@ converter with `to_table(value, conversion)`, `to_string(value, conversion)`, or
 Scalars, nested arrays, tables, arrays of tables, and maps can be written.
 Scalar types and array order are preserved. Comments, original formatting, and
 original table-key order are not retained.
+Keys and string values emitted to TOML must contain valid UTF-8. Invalid byte sequences throw
+`Error` with their location before formatting or opening an output file.
 
 TOML has no null literal. A table entry containing `Null` is omitted, including
 one produced by an empty `std::optional<T>`. A null array element throws `Error`;

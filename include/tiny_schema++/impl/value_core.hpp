@@ -497,10 +497,11 @@ struct Type
     /**
      * @brief Builds a tagged descriptor from already-prepared alternative schemas.
      * @param discriminator Nonempty string key used to select the alternative.
-     * @param alternatives Nonempty tag-to-schema map; pointers must be non-null.
-     *                     Each schema must already describe its discriminator entry.
+     * @param alternatives Nonempty tag-to-schema map with nonempty tags and non-null pointers.
+     *                     Each alternative must be field-based and declare a required string
+     *                     discriminator constrained to its tag; validate() checks these rules.
      * @return A Type retaining the supplied schemas through shared ownership.
-     * @throws Error If discriminator or alternatives is empty, or a schema pointer is null.
+     * @throws Error If discriminator, alternatives, or a tag is empty, or a schema pointer is null.
      * This low-level factory does not insert discriminator fields. Prefer
      * Schema::Tagged or Field::Tagged to assemble payload-only alternatives.
      */
@@ -512,8 +513,13 @@ struct Type
         if (alternatives.empty())
             throw Error("A tagged table needs at least one alternative");
         for (const auto& [tag, schema] : alternatives)
+        {
+            // Keep low-level tag names consistent with Schema::Tagged's nonempty-tag contract.
+            if (tag.empty())
+                throw Error("A tagged table alternative cannot have an empty tag");
             if (!schema)
                 throw Error("Tagged alternative '" + tag + "' needs a non-null schema");
+        }
         return Type{TaggedTableType{std::move(discriminator), std::move(alternatives)}};
     }
 
@@ -577,6 +583,8 @@ using TableValuePtr = std::shared_ptr<TableValue>;
  * Copies duplicate nested storage; changing a copied Value does not change the source.
  * Use to_value()/make_table_value()/make_array() for construction and ValueView for
  * checked application conversion. holds<T>() and get<T>() expose raw storage categories.
+ * Raw containers must form an acyclic ownership tree. append() and insert_or_assign()
+ * check insertion ownership; direct raw-container edits must preserve this invariant.
  */
 struct Value
 {
@@ -584,8 +592,13 @@ struct Value
     Value() = default;
     /** @brief Deep-copies raw storage. @param other Source value, unchanged by the copy. */
     Value(const Value& other) : value_(clone_storage(other)) {}
-    /// @brief Transfers storage; reassign a moved-from Value before inspecting its contents.
-    Value(Value&&) noexcept = default;
+    /// @brief Transfers storage and leaves the source holding Null.
+    Value(Value&& other) noexcept : value_(std::move(other.value_))
+    {
+        // Moving a container leaves a null shared_ptr inside the variant; expose Null instead
+        // so querying or copying the moved-from Value cannot dereference that pointer.
+        other.value_ = Null{};
+    }
     /**
      * @brief Replaces this value with an independent copy of another value tree.
      * @param other Source to copy; self-assignment is allowed.
@@ -597,14 +610,27 @@ struct Value
             value_ = clone_storage(other);
         return *this;
     }
-    /// @brief Transfers storage; invalidates views into the destination's replaced storage.
-    Value& operator=(Value&& other) noexcept
+    /**
+     * @brief Transfers storage and leaves the source holding Null.
+     * Invalidates views into the destination's replaced storage. Moving a descendant
+     * into its parent is supported; moving an ancestor into its descendant throws Error
+     * before changing either value, because it would create an owning cycle.
+     */
+    Value& operator=(Value&& other)
     {
         if (this != &other)
         {
+            // Check before transferring ownership so a rejected ancestor move changes neither
+            // value.
+            if (other.contains_address(this))
+                throw Error(
+                    "Cannot move a Value into its own descendant: this would create an "
+                    "owning cycle");
             // The source may be a descendant owned by this value. Take its storage
             // before releasing the parent container that holds the source object.
             auto storage = std::move(other.value_);
+            // Preserve the same usable moved-from state as the move constructor.
+            other.value_ = Null{};
             value_ = std::move(storage);
         }
         return *this;
@@ -643,7 +669,8 @@ struct Value
         }
         else
         {
-            constexpr bool valid = detail::variant_contains_v<T, decltype(value_)>;
+            // Pointer wrappers are private ownership details, not public storage categories.
+            constexpr bool valid = std::is_same_v<T, Null> || std::is_same_v<T, Scalar>;
             static_assert(valid,
                           "tiny_schema: Value::holds<T>() requires a storage category (Null, "
                           "Scalar, ArrayValue or TableValue); use Scalar for primitive values");
@@ -676,7 +703,8 @@ struct Value
         }
         else
         {
-            constexpr bool valid = detail::variant_contains_v<T, decltype(value_)>;
+            // A const shared_ptr still permits mutation of its pointee; never expose it here.
+            constexpr bool valid = std::is_same_v<T, Null> || std::is_same_v<T, Scalar>;
             static_assert(valid,
                           "tiny_schema: Value::get<T>() requires a storage category (Null, Scalar, "
                           "ArrayValue or TableValue); use ValueView::as<T>() for conversion");
@@ -693,6 +721,10 @@ struct Value
      * @return A mutable reference; changes can invalidate views/iterators into this tree.
      * @throws std::bad_variant_access If the stored category is not T.
      * Copies of this Value have independent storage and are not changed by the mutation.
+     * @pre Raw edits must preserve acyclic ownership. Do not move a Value or its backing
+     *      container into its own subtree, including through container insertion or swaps.
+     * Standard container operations bypass Value's ownership checks. Prefer append() or
+     * insert_or_assign() for checked insertion; these do not apply schema validation either.
      */
     template <typename T>
     T& get()
@@ -707,7 +739,8 @@ struct Value
         }
         else
         {
-            constexpr bool valid = detail::variant_contains_v<T, decltype(value_)>;
+            // Hide owning pointers on mutable values too, so callers cannot create aliases.
+            constexpr bool valid = std::is_same_v<T, Null> || std::is_same_v<T, Scalar>;
             static_assert(valid,
                           "tiny_schema: Value::get<T>() requires a storage category (Null, Scalar, "
                           "ArrayValue or TableValue); use ValueView::as<T>() for conversion");
@@ -719,18 +752,126 @@ struct Value
     }
 
     /**
-     * @brief Visits the underlying storage alternatives for low-level integrations.
-     * @tparam Visitor Callable handling const Scalar&, const Null&, const ArrayValuePtr&, and
-     *                 const TableValuePtr& with the same result type.
-     * @param visitor Called once with the active storage alternative.
+     * @brief Appends an independent copy to an array Value without applying a schema.
+     * @param value Source to copy; may be this Value or one of its ancestors/descendants.
+     * @throws Error If this Value does not contain an array; source and destination are unchanged.
+     * Array growth can invalidate borrowed views and references, as with std::vector.
+     */
+    void append(const Value& value)
+    {
+        if (!holds<ArrayValue>())
+            throw Error("Value::append() requires an array destination");
+        // Snapshot aliases before growth: copying an ancestor must not observe its new child.
+        Value copy(value);
+        get<ArrayValue>().push_back(std::move(copy));
+    }
+
+    /**
+     * @brief Appends a moved value to an array, rejecting owning cycles before mutation.
+     * @param value Source to move; normally becomes Null on success.
+     * @throws Error If the destination is not an array or belongs to the source's subtree.
+     * An Error from these checks leaves both values unchanged. Allocation failures may
+     * consume the source. Array growth invalidates references as with std::vector.
+     */
+    void append(Value&& value)
+    {
+        if (!holds<ArrayValue>())
+            throw Error("Value::append() requires an array destination");
+        // Accept by reference so the owner is still intact when checking the insertion target.
+        // A move constructor alone cannot see a vector element that has not been published yet.
+        if (value.contains_address(this))
+            throw Error(
+                "Cannot append a Value to itself or its own descendant: this would "
+                "create an owning cycle; pass an lvalue to insert an independent copy");
+        // The source may be an existing array element; detach it before reallocation invalidates
+        // it.
+        Value moved(std::move(value));
+        get<ArrayValue>().push_back(std::move(moved));
+    }
+
+    /**
+     * @brief Inserts or replaces a literal table key with an independent copy, without a schema.
+     * @param name Key to insert or replace; dots have no special meaning.
+     * @param value Source to copy; may alias this table or any of its entries.
+     * @throws Error If this Value does not contain a table; source and destination are unchanged.
+     * Replacing an entry invalidates views into its old storage; insertion may rehash the table.
+     */
+    void insert_or_assign(std::string name, const Value& value)
+    {
+        if (!holds<TableValue>())
+            throw Error("Value::insert_or_assign() requires a table destination");
+        // Copy before touching the map so an ancestor snapshot cannot include its own insertion.
+        Value copy(value);
+        get<TableValue>().insert_or_assign(std::move(name), std::move(copy));
+    }
+
+    /**
+     * @brief Inserts or replaces a literal table key by moving, rejecting owning cycles.
+     * @param name Key to insert or replace; dots have no special meaning.
+     * @param value Source to move; becomes Null unless it is the entry being replaced.
+     * @throws Error If the destination is not a table or belongs to the source's subtree.
+     * An Error from these checks leaves both values unchanged. Allocation failures may
+     * consume the source. No schema is applied; replacement invalidates old entry views.
+     */
+    void insert_or_assign(std::string name, Value&& value)
+    {
+        if (!holds<TableValue>())
+            throw Error("Value::insert_or_assign() requires a table destination");
+        // Checking the table owner also catches new-key insertion, before a mapped Value exists.
+        if (value.contains_address(this))
+            throw Error(
+                "Cannot insert a Value into itself or its own descendant: this would "
+                "create an owning cycle; pass an lvalue to insert an independent copy");
+        // Detach first because replacing an ancestor entry may destroy the source Value object.
+        Value moved(std::move(value));
+        get<TableValue>().insert_or_assign(std::move(name), std::move(moved));
+    }
+
+    /**
+     * @brief Visits the logical storage categories without exposing owning pointers.
+     * @tparam Visitor Callable handling const Scalar&, const Null&, const ArrayValue&, and
+     *                 const TableValue& with the same result type.
+     * @param visitor Called once with a const reference to the active category.
      * @return The visitor's result, preserving references; visitor exceptions propagate.
-     * Container alternatives are shared_ptr wrappers here. Prefer get<ArrayValue>()
-     * or get<TableValue>() when a caller does not need to handle storage wrappers.
+     * Returned references borrow this Value's storage and must not outlive it.
      */
     template <typename Visitor>
     decltype(auto) visit(Visitor&& visitor) const
     {
-        return detail::visit_storage(std::forward<Visitor>(visitor), value_);
+        // Check the public, const-qualified categories before instantiating variant dispatch.
+        // Exposing const shared_ptr<T>& here would still allow edits to validated Config data.
+        constexpr bool callable = std::is_invocable_v<Visitor, const Scalar&> &&
+                                  std::is_invocable_v<Visitor, const Null&> &&
+                                  std::is_invocable_v<Visitor, const ArrayValue&> &&
+                                  std::is_invocable_v<Visitor, const TableValue&>;
+        static_assert(callable,
+                      "tiny_schema: Value::visit() requires a visitor accepting const Scalar&, "
+                      "const Null&, const ArrayValue& and const TableValue&; owning pointers "
+                      "are not exposed");
+        if constexpr (callable)
+        {
+            using Result = std::invoke_result_t<Visitor, const Scalar&>;
+            constexpr bool same_result =
+                std::is_same_v<Result, std::invoke_result_t<Visitor, const Null&>> &&
+                std::is_same_v<Result, std::invoke_result_t<Visitor, const ArrayValue&>> &&
+                std::is_same_v<Result, std::invoke_result_t<Visitor, const TableValue&>>;
+            static_assert(same_result,
+                          "tiny_schema: Value::visit() requires the same return type and "
+                          "reference category for every alternative");
+            if constexpr (same_result)
+                return std::visit(
+                    [&](const auto& storage) -> Result
+                    {
+                        using Storage = std::remove_cvref_t<decltype(storage)>;
+                        if constexpr (std::is_same_v<Storage, ArrayValuePtr> ||
+                                      std::is_same_v<Storage, TableValuePtr>)
+                            return std::invoke(std::forward<Visitor>(visitor),
+                                               std::as_const(*storage));
+                        else
+                            return std::invoke(std::forward<Visitor>(visitor), storage);
+                    },
+                    value_);
+        }
     }
 
    private:
@@ -739,12 +880,35 @@ struct Value
     /** @internal @brief Recursively copies pointees so Value copies never alias mutable trees. */
     static storage_t clone_storage(const Value& source);
 
+    /** @internal @brief Checks whether destination belongs to this value's owned subtree. */
+    bool contains_address(const Value* destination) const
+    {
+        // If the destination already lives inside the source, assigning the source's owning
+        // storage to it would make that storage own itself through a child Value.
+        if (this == destination)
+            return true;
+        if (holds<ArrayValue>())
+        {
+            for (const auto& child : get<ArrayValue>())
+                if (child.contains_address(destination))
+                    return true;
+        }
+        else if (holds<TableValue>())
+        {
+            for (const auto& [key, child] : get<TableValue>())
+                if (child.contains_address(destination))
+                    return true;
+        }
+        return false;
+    }
+
     storage_t value_;
 };
 
 inline Value::storage_t Value::clone_storage(const Value& source)
 {
-    return source.visit(
+    // Cloning is the only visitor that needs the private ownership wrappers.
+    return std::visit(
         [](const auto& value) -> storage_t
         {
             using T = std::decay_t<decltype(value)>;
@@ -767,7 +931,8 @@ inline Value::storage_t Value::clone_storage(const Value& source)
                 for (const auto& [key, entry] : *value) copy.emplace(key, entry);
                 return std::make_shared<TableValue>(std::move(copy));
             }
-        });
+        },
+        source.value_);
 }
 
 struct Field;

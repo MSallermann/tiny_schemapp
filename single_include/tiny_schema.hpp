@@ -521,10 +521,11 @@ struct Type
     /**
      * @brief Builds a tagged descriptor from already-prepared alternative schemas.
      * @param discriminator Nonempty string key used to select the alternative.
-     * @param alternatives Nonempty tag-to-schema map; pointers must be non-null.
-     *                     Each schema must already describe its discriminator entry.
+     * @param alternatives Nonempty tag-to-schema map with nonempty tags and non-null pointers.
+     *                     Each alternative must be field-based and declare a required string
+     *                     discriminator constrained to its tag; validate() checks these rules.
      * @return A Type retaining the supplied schemas through shared ownership.
-     * @throws Error If discriminator or alternatives is empty, or a schema pointer is null.
+     * @throws Error If discriminator, alternatives, or a tag is empty, or a schema pointer is null.
      * This low-level factory does not insert discriminator fields. Prefer
      * Schema::Tagged or Field::Tagged to assemble payload-only alternatives.
      */
@@ -536,8 +537,13 @@ struct Type
         if (alternatives.empty())
             throw Error("A tagged table needs at least one alternative");
         for (const auto& [tag, schema] : alternatives)
+        {
+            // Keep low-level tag names consistent with Schema::Tagged's nonempty-tag contract.
+            if (tag.empty())
+                throw Error("A tagged table alternative cannot have an empty tag");
             if (!schema)
                 throw Error("Tagged alternative '" + tag + "' needs a non-null schema");
+        }
         return Type{TaggedTableType{std::move(discriminator), std::move(alternatives)}};
     }
 
@@ -601,6 +607,8 @@ using TableValuePtr = std::shared_ptr<TableValue>;
  * Copies duplicate nested storage; changing a copied Value does not change the source.
  * Use to_value()/make_table_value()/make_array() for construction and ValueView for
  * checked application conversion. holds<T>() and get<T>() expose raw storage categories.
+ * Raw containers must form an acyclic ownership tree. append() and insert_or_assign()
+ * check insertion ownership; direct raw-container edits must preserve this invariant.
  */
 struct Value
 {
@@ -608,8 +616,13 @@ struct Value
     Value() = default;
     /** @brief Deep-copies raw storage. @param other Source value, unchanged by the copy. */
     Value(const Value& other) : value_(clone_storage(other)) {}
-    /// @brief Transfers storage; reassign a moved-from Value before inspecting its contents.
-    Value(Value&&) noexcept = default;
+    /// @brief Transfers storage and leaves the source holding Null.
+    Value(Value&& other) noexcept : value_(std::move(other.value_))
+    {
+        // Moving a container leaves a null shared_ptr inside the variant; expose Null instead
+        // so querying or copying the moved-from Value cannot dereference that pointer.
+        other.value_ = Null{};
+    }
     /**
      * @brief Replaces this value with an independent copy of another value tree.
      * @param other Source to copy; self-assignment is allowed.
@@ -621,14 +634,27 @@ struct Value
             value_ = clone_storage(other);
         return *this;
     }
-    /// @brief Transfers storage; invalidates views into the destination's replaced storage.
-    Value& operator=(Value&& other) noexcept
+    /**
+     * @brief Transfers storage and leaves the source holding Null.
+     * Invalidates views into the destination's replaced storage. Moving a descendant
+     * into its parent is supported; moving an ancestor into its descendant throws Error
+     * before changing either value, because it would create an owning cycle.
+     */
+    Value& operator=(Value&& other)
     {
         if (this != &other)
         {
+            // Check before transferring ownership so a rejected ancestor move changes neither
+            // value.
+            if (other.contains_address(this))
+                throw Error(
+                    "Cannot move a Value into its own descendant: this would create an "
+                    "owning cycle");
             // The source may be a descendant owned by this value. Take its storage
             // before releasing the parent container that holds the source object.
             auto storage = std::move(other.value_);
+            // Preserve the same usable moved-from state as the move constructor.
+            other.value_ = Null{};
             value_ = std::move(storage);
         }
         return *this;
@@ -667,7 +693,8 @@ struct Value
         }
         else
         {
-            constexpr bool valid = detail::variant_contains_v<T, decltype(value_)>;
+            // Pointer wrappers are private ownership details, not public storage categories.
+            constexpr bool valid = std::is_same_v<T, Null> || std::is_same_v<T, Scalar>;
             static_assert(valid,
                           "tiny_schema: Value::holds<T>() requires a storage category (Null, "
                           "Scalar, ArrayValue or TableValue); use Scalar for primitive values");
@@ -700,7 +727,8 @@ struct Value
         }
         else
         {
-            constexpr bool valid = detail::variant_contains_v<T, decltype(value_)>;
+            // A const shared_ptr still permits mutation of its pointee; never expose it here.
+            constexpr bool valid = std::is_same_v<T, Null> || std::is_same_v<T, Scalar>;
             static_assert(valid,
                           "tiny_schema: Value::get<T>() requires a storage category (Null, Scalar, "
                           "ArrayValue or TableValue); use ValueView::as<T>() for conversion");
@@ -717,6 +745,10 @@ struct Value
      * @return A mutable reference; changes can invalidate views/iterators into this tree.
      * @throws std::bad_variant_access If the stored category is not T.
      * Copies of this Value have independent storage and are not changed by the mutation.
+     * @pre Raw edits must preserve acyclic ownership. Do not move a Value or its backing
+     *      container into its own subtree, including through container insertion or swaps.
+     * Standard container operations bypass Value's ownership checks. Prefer append() or
+     * insert_or_assign() for checked insertion; these do not apply schema validation either.
      */
     template <typename T>
     T& get()
@@ -731,7 +763,8 @@ struct Value
         }
         else
         {
-            constexpr bool valid = detail::variant_contains_v<T, decltype(value_)>;
+            // Hide owning pointers on mutable values too, so callers cannot create aliases.
+            constexpr bool valid = std::is_same_v<T, Null> || std::is_same_v<T, Scalar>;
             static_assert(valid,
                           "tiny_schema: Value::get<T>() requires a storage category (Null, Scalar, "
                           "ArrayValue or TableValue); use ValueView::as<T>() for conversion");
@@ -743,18 +776,126 @@ struct Value
     }
 
     /**
-     * @brief Visits the underlying storage alternatives for low-level integrations.
-     * @tparam Visitor Callable handling const Scalar&, const Null&, const ArrayValuePtr&, and
-     *                 const TableValuePtr& with the same result type.
-     * @param visitor Called once with the active storage alternative.
+     * @brief Appends an independent copy to an array Value without applying a schema.
+     * @param value Source to copy; may be this Value or one of its ancestors/descendants.
+     * @throws Error If this Value does not contain an array; source and destination are unchanged.
+     * Array growth can invalidate borrowed views and references, as with std::vector.
+     */
+    void append(const Value& value)
+    {
+        if (!holds<ArrayValue>())
+            throw Error("Value::append() requires an array destination");
+        // Snapshot aliases before growth: copying an ancestor must not observe its new child.
+        Value copy(value);
+        get<ArrayValue>().push_back(std::move(copy));
+    }
+
+    /**
+     * @brief Appends a moved value to an array, rejecting owning cycles before mutation.
+     * @param value Source to move; normally becomes Null on success.
+     * @throws Error If the destination is not an array or belongs to the source's subtree.
+     * An Error from these checks leaves both values unchanged. Allocation failures may
+     * consume the source. Array growth invalidates references as with std::vector.
+     */
+    void append(Value&& value)
+    {
+        if (!holds<ArrayValue>())
+            throw Error("Value::append() requires an array destination");
+        // Accept by reference so the owner is still intact when checking the insertion target.
+        // A move constructor alone cannot see a vector element that has not been published yet.
+        if (value.contains_address(this))
+            throw Error(
+                "Cannot append a Value to itself or its own descendant: this would "
+                "create an owning cycle; pass an lvalue to insert an independent copy");
+        // The source may be an existing array element; detach it before reallocation invalidates
+        // it.
+        Value moved(std::move(value));
+        get<ArrayValue>().push_back(std::move(moved));
+    }
+
+    /**
+     * @brief Inserts or replaces a literal table key with an independent copy, without a schema.
+     * @param name Key to insert or replace; dots have no special meaning.
+     * @param value Source to copy; may alias this table or any of its entries.
+     * @throws Error If this Value does not contain a table; source and destination are unchanged.
+     * Replacing an entry invalidates views into its old storage; insertion may rehash the table.
+     */
+    void insert_or_assign(std::string name, const Value& value)
+    {
+        if (!holds<TableValue>())
+            throw Error("Value::insert_or_assign() requires a table destination");
+        // Copy before touching the map so an ancestor snapshot cannot include its own insertion.
+        Value copy(value);
+        get<TableValue>().insert_or_assign(std::move(name), std::move(copy));
+    }
+
+    /**
+     * @brief Inserts or replaces a literal table key by moving, rejecting owning cycles.
+     * @param name Key to insert or replace; dots have no special meaning.
+     * @param value Source to move; becomes Null unless it is the entry being replaced.
+     * @throws Error If the destination is not a table or belongs to the source's subtree.
+     * An Error from these checks leaves both values unchanged. Allocation failures may
+     * consume the source. No schema is applied; replacement invalidates old entry views.
+     */
+    void insert_or_assign(std::string name, Value&& value)
+    {
+        if (!holds<TableValue>())
+            throw Error("Value::insert_or_assign() requires a table destination");
+        // Checking the table owner also catches new-key insertion, before a mapped Value exists.
+        if (value.contains_address(this))
+            throw Error(
+                "Cannot insert a Value into itself or its own descendant: this would "
+                "create an owning cycle; pass an lvalue to insert an independent copy");
+        // Detach first because replacing an ancestor entry may destroy the source Value object.
+        Value moved(std::move(value));
+        get<TableValue>().insert_or_assign(std::move(name), std::move(moved));
+    }
+
+    /**
+     * @brief Visits the logical storage categories without exposing owning pointers.
+     * @tparam Visitor Callable handling const Scalar&, const Null&, const ArrayValue&, and
+     *                 const TableValue& with the same result type.
+     * @param visitor Called once with a const reference to the active category.
      * @return The visitor's result, preserving references; visitor exceptions propagate.
-     * Container alternatives are shared_ptr wrappers here. Prefer get<ArrayValue>()
-     * or get<TableValue>() when a caller does not need to handle storage wrappers.
+     * Returned references borrow this Value's storage and must not outlive it.
      */
     template <typename Visitor>
     decltype(auto) visit(Visitor&& visitor) const
     {
-        return detail::visit_storage(std::forward<Visitor>(visitor), value_);
+        // Check the public, const-qualified categories before instantiating variant dispatch.
+        // Exposing const shared_ptr<T>& here would still allow edits to validated Config data.
+        constexpr bool callable = std::is_invocable_v<Visitor, const Scalar&> &&
+                                  std::is_invocable_v<Visitor, const Null&> &&
+                                  std::is_invocable_v<Visitor, const ArrayValue&> &&
+                                  std::is_invocable_v<Visitor, const TableValue&>;
+        static_assert(callable,
+                      "tiny_schema: Value::visit() requires a visitor accepting const Scalar&, "
+                      "const Null&, const ArrayValue& and const TableValue&; owning pointers "
+                      "are not exposed");
+        if constexpr (callable)
+        {
+            using Result = std::invoke_result_t<Visitor, const Scalar&>;
+            constexpr bool same_result =
+                std::is_same_v<Result, std::invoke_result_t<Visitor, const Null&>> &&
+                std::is_same_v<Result, std::invoke_result_t<Visitor, const ArrayValue&>> &&
+                std::is_same_v<Result, std::invoke_result_t<Visitor, const TableValue&>>;
+            static_assert(same_result,
+                          "tiny_schema: Value::visit() requires the same return type and "
+                          "reference category for every alternative");
+            if constexpr (same_result)
+                return std::visit(
+                    [&](const auto& storage) -> Result
+                    {
+                        using Storage = std::remove_cvref_t<decltype(storage)>;
+                        if constexpr (std::is_same_v<Storage, ArrayValuePtr> ||
+                                      std::is_same_v<Storage, TableValuePtr>)
+                            return std::invoke(std::forward<Visitor>(visitor),
+                                               std::as_const(*storage));
+                        else
+                            return std::invoke(std::forward<Visitor>(visitor), storage);
+                    },
+                    value_);
+        }
     }
 
    private:
@@ -763,12 +904,35 @@ struct Value
     /** @internal @brief Recursively copies pointees so Value copies never alias mutable trees. */
     static storage_t clone_storage(const Value& source);
 
+    /** @internal @brief Checks whether destination belongs to this value's owned subtree. */
+    bool contains_address(const Value* destination) const
+    {
+        // If the destination already lives inside the source, assigning the source's owning
+        // storage to it would make that storage own itself through a child Value.
+        if (this == destination)
+            return true;
+        if (holds<ArrayValue>())
+        {
+            for (const auto& child : get<ArrayValue>())
+                if (child.contains_address(destination))
+                    return true;
+        }
+        else if (holds<TableValue>())
+        {
+            for (const auto& [key, child] : get<TableValue>())
+                if (child.contains_address(destination))
+                    return true;
+        }
+        return false;
+    }
+
     storage_t value_;
 };
 
 inline Value::storage_t Value::clone_storage(const Value& source)
 {
-    return source.visit(
+    // Cloning is the only visitor that needs the private ownership wrappers.
+    return std::visit(
         [](const auto& value) -> storage_t
         {
             using T = std::decay_t<decltype(value)>;
@@ -791,7 +955,8 @@ inline Value::storage_t Value::clone_storage(const Value& source)
                 for (const auto& [key, entry] : *value) copy.emplace(key, entry);
                 return std::make_shared<TableValue>(std::move(copy));
             }
-        });
+        },
+        source.value_);
 }
 
 struct Field;
@@ -1396,19 +1561,14 @@ struct Field
      * @brief Uses an empty array or table when this field is absent.
      * @return This field. Arrays default to []; tables (including maps and schema
      *         references) default to {}. Child defaults and validation apply normally.
-     * @throws Error Immediately if this is not an array or table field, or it is optional.
+     * @throws Error Immediately if this is not an array or table field, is optional,
+     *               or explicitly describes a tagged table.
      * Length constraints and required child fields can still reject the default.
      * Tagged tables need a discriminator, so use an explicit table default for those.
      * Examples: String("labels").array().default_empty(), Table("output", schema).default_empty().
      */
-    Field& default_empty()
-    {
-        if (m_type.holds<ArrayType>())
-            return default_value(Value{ArrayValue{}});
-        if (m_type.holds<TableType>() || m_type.holds<TaggedTableType>() || m_type.holds<RefType>())
-            return default_value(Value{TableValue{}});
-        throw Error("Field '" + m_name + "': default_empty() requires an array or table field");
-    }
+    // Defined after Schema is complete so ordinary table descriptors can be checked for tagging.
+    Field& default_empty();
 
     /**
      * @brief Sets the scalar inserted when this field's key is absent.
@@ -1471,6 +1631,9 @@ struct Field
      */
     Field& default_value(const char* value)
     {
+        // Diagnose null before constructing std::string, whose pointer constructor requires text.
+        if (!value)
+            throw Error("Field '" + m_name + "': a string default cannot be a null pointer");
         return default_value(std::string{value});
     }
 
@@ -1627,7 +1790,13 @@ struct Field
     {
         std::vector<tiny_schema::Scalar> converted;
         converted.reserve(values.size());
-        for (const char* value : values) converted.emplace_back(std::string{value});
+        for (const char* value : values)
+        {
+            // An allowed string must contain text; nullptr is not a spelling of a null Value.
+            if (!value)
+                throw Error("Field '" + m_name + "': an allowed string cannot be a null pointer");
+            converted.emplace_back(std::string{value});
+        }
         return allowed_values(std::move(converted));
     }
 
@@ -1775,8 +1944,10 @@ inline std::string quoted_text(std::string_view text, std::size_t limit = 80)
         --length;
     std::string result = "\"";
     constexpr char hex[] = "0123456789abcdef";
-    for (unsigned char ch : text.substr(0, length))
+    for (char byte : text.substr(0, length))
     {
+        // Classify bytes as unsigned explicitly, avoiding sign-conversion warnings for UTF-8 text.
+        const auto ch = static_cast<unsigned char>(byte);
         switch (ch)
         {
             case '"':
@@ -2354,10 +2525,14 @@ inline void validate_scalar_constraints(const Field& field, const Scalar& scalar
 inline void validate_array_length(const Field& field, std::size_t size, std::string_view path,
                                   ValidationErrors& errors)
 {
+    // Declaration validation rejects negative limits, making these explicit unsigned conversions
+    // safe for both comparisons and diagnostics in consumers using -Wsign-conversion.
     if (field.m_min_elements && size < static_cast<std::size_t>(*field.m_min_elements))
-        errors.add(array_length_error(path, *field.m_min_elements, size, "at least "));
+        errors.add(array_length_error(path, static_cast<std::size_t>(*field.m_min_elements), size,
+                                      "at least "));
     if (field.m_max_elements && size > static_cast<std::size_t>(*field.m_max_elements))
-        errors.add(array_length_error(path, *field.m_max_elements, size, "at most "));
+        errors.add(array_length_error(path, static_cast<std::size_t>(*field.m_max_elements), size,
+                                      "at most "));
 }
 }  // namespace tiny_schema::detail
 // SPDX-License-Identifier: MIT
@@ -2530,24 +2705,32 @@ struct Schema
      *         discriminator and the union of keys from all alternatives.
      * Does not descend through ordinary child fields or enumerate arbitrary map keys.
      * A name returned for a tagged alternative is not necessarily valid in every case.
+     * @throws Error For null alternatives or a cycle in tagged alternatives.
      */
     std::unordered_set<std::string> known_names() const
     {
         std::unordered_set<std::string> known_names;
 
-        for (const auto& desc : fields)
+        // Schemas expose mutable shared declarations. Track the active path to reject cycles
+        // while still allowing different branches to reuse the same alternative schema.
+        std::unordered_set<const Schema*> active;
+        auto collect = [&](const Schema& schema, auto&& recurse) -> void
         {
-            known_names.insert(desc.m_name);
-        }
-        if (tagged)
-        {
-            known_names.insert(tagged->discriminator);
-            for (const auto& [tag, alternative] : tagged->alternatives)
+            detail::ActiveDeclaration guard(
+                active, schema, "Schema::known_names() found a cycle in tagged alternatives");
+            for (const auto& desc : schema.fields) known_names.insert(desc.m_name);
+            if (!schema.tagged)
+                return;
+            known_names.insert(schema.tagged->discriminator);
+            for (const auto& [tag, alternative] : schema.tagged->alternatives)
             {
-                const auto names = alternative->known_names();
-                known_names.insert(names.begin(), names.end());
+                // Public declaration mutation can leave an alternative without a schema.
+                if (!alternative)
+                    throw Error("Tagged alternative '" + tag + "' needs a non-null schema");
+                recurse(*alternative, recurse);
             }
-        }
+        };
+        collect(*this, collect);
         return known_names;
     }
 };
@@ -2756,6 +2939,23 @@ inline Field Field::Tagged(const std::string& name, const std::string& discrimin
     return Field::Table(name, Schema::Tagged(discriminator, alternatives));
 }
 
+inline Field& Field::default_empty()
+{
+    if (m_type.holds<ArrayType>())
+        return default_value(Value{ArrayValue{}});
+    // An empty table has no discriminator, so it cannot select a tagged branch.
+    if (m_type.holds<TaggedTableType>() ||
+        (m_type.holds<TableType>() && m_type.get<TableType>().schema &&
+         m_type.get<TableType>().schema->tagged))
+        throw Error("Field '" + m_name +
+                    "': a tagged table needs an explicit default containing "
+                    "its discriminator; default_empty() cannot select a case");
+    // References need the surrounding definition scope; their defaults are checked by Config.
+    if (m_type.holds<TableType>() || m_type.holds<RefType>())
+        return default_value(Value{TableValue{}});
+    throw Error("Field '" + m_name + "': default_empty() requires an array or table field");
+}
+
 inline Field Field::Map(const std::string& name, const Field& entry_field)
 {
     if (!entry_field.m_unnamed)
@@ -2884,6 +3084,22 @@ inline void validate_field_definition(const Field& field, std::string_view path,
         throw Error("Schema field '" + field_path +
                     "' has a minimum length greater than its maximum length");
     }
+
+    // Conflicting outer-dimension lengths admit no value; reject the declaration itself.
+    if (field.m_type.holds<ArrayType>())
+        if (const auto exact = field.m_type.get<ArrayType>().exact_elements)
+        {
+            if (field.m_min_elements && static_cast<std::size_t>(*field.m_min_elements) > *exact)
+                throw Error("Schema field '" + field_path +
+                            "' has a minimum length greater "
+                            "than its exact array length " +
+                            std::to_string(*exact));
+            if (field.m_max_elements && static_cast<std::size_t>(*field.m_max_elements) < *exact)
+                throw Error("Schema field '" + field_path +
+                            "' has a maximum length smaller "
+                            "than its exact array length " +
+                            std::to_string(*exact));
+        }
 
     if (field.m_allowed_values.has_value())
     {
@@ -3105,12 +3321,41 @@ inline void validate_type_definition(const Type& type, std::string_view path,
             }
             else if constexpr (std::is_same_v<T, TaggedTableType>)
             {
+                // Raw or subsequently mutated descriptors must obey the factory's invariants too.
+                if (value.discriminator.empty() || value.alternatives.empty())
+                    throw Error("A tagged table needs a nonempty discriminator and alternatives");
                 for (const auto& tag : sorted_names(value.alternatives))
                 {
+                    if (tag.empty())
+                        throw Error("A tagged table alternative cannot have an empty tag");
                     if (!value.alternatives.at(tag))
                         throw Error("Tagged alternative '" + tag + "' needs a non-null schema");
-                    validate_schema_definition(*value.alternatives.at(tag),
-                                               child_parameter_path(path, tag), graph, scope);
+                    const auto& alternative = *value.alternatives.at(tag);
+                    // A case consumes this table's payload. Dispatching the same table
+                    // again can loop without descending into a child value. Recursion
+                    // belongs in payload fields using Schema::self or Schema::ref().
+                    if (alternative.tagged)
+                        throw Error("Tagged alternative '" + tag +
+                                    "' must be a field-based "
+                                    "schema; recursive tagged dispatch is not supported");
+                    // Low-level tagged descriptors do not inject this field. Require each
+                    // payload's discriminator contract to agree with the dispatch tag.
+                    const auto selector = std::find_if(
+                        alternative.fields.begin(), alternative.fields.end(),
+                        [&](const Field& entry) { return entry.m_name == value.discriminator; });
+                    if (selector == alternative.fields.end() || selector->m_optional ||
+                        !selector->m_type.template holds<SingleType>() ||
+                        !std::holds_alternative<StringKind>(
+                            selector->m_type.template get<SingleType>().kind) ||
+                        !selector->m_allowed_values || selector->m_allowed_values->size() != 1 ||
+                        selector->m_allowed_values->front() != Scalar{tag})
+                        throw Error("Tagged alternative '" + tag +
+                                    "' must declare required string discriminator '" +
+                                    value.discriminator +
+                                    "' with allowed_values containing only "
+                                    "its tag; prefer Schema::Tagged() to prepare alternatives");
+                    validate_schema_definition(alternative, child_parameter_path(path, tag), graph,
+                                               scope);
                 }
             }
         });
@@ -3267,10 +3512,12 @@ class ContextStorage
    public:
     ContextStorage() = default;
 
+    // These contexts borrow their options. Options& can still bind const temporaries;
+    // forwarding references let the constraint reject every rvalue before storing pointers.
     template <typename... Options>
-        requires(sizeof...(Options) > 0 &&
-                 (!std::is_base_of_v<ContextStorage, std::remove_cv_t<Options>> && ...))
-    explicit ContextStorage(Options&... options)
+        requires(sizeof...(Options) > 0 && (std::is_lvalue_reference_v<Options &&> && ...) &&
+                 (!std::is_base_of_v<ContextStorage, std::remove_cvref_t<Options>> && ...))
+    explicit ContextStorage(Options&&... options)
     {
         replace(options...);
     }
@@ -3368,8 +3615,10 @@ class ReadContext : public detail::ContextStorage
      * child context to override one subtree's options while retaining other services.
      */
     template <typename... Options>
-    ReadContext with(Options&... options) const
+        requires(std::is_lvalue_reference_v<Options &&> && ...)
+    ReadContext with(Options&&... options) const
     {
+        // Overrides borrow options too, so the lvalue constraint also applies to child contexts.
         auto result = *this;
         result.replace(options...);
         return result;
@@ -3404,8 +3653,10 @@ class WriteContext : public detail::ContextStorage
      * child context to override one subtree's options while retaining other services.
      */
     template <typename... Options>
-    WriteContext with(Options&... options) const
+        requires(std::is_lvalue_reference_v<Options &&> && ...)
+    WriteContext with(Options&&... options) const
     {
+        // Overrides borrow options too, so the lvalue constraint also applies to child contexts.
         auto result = *this;
         result.replace(options...);
         return result;
@@ -4382,14 +4633,15 @@ struct TableEntry
     /**
      * @brief Stores a key and serializes its value using the default converter.
      * @tparam T Source type, inferred from value.
-     * @param key Literal table key, copied/moved into this entry.
-     * @param value Source value converted immediately with to_value().
+     * @param entry_key Literal table key, copied/moved into this entry.
+     * @param entry_value Source value converted immediately with to_value().
      * To use a local converter, pass to_value(object, conversion) as value.
      * Conversion exceptions propagate; no field schema is applied here.
      */
+    // Distinct parameter names avoid shadowing the public members in consumer -Wshadow builds.
     template <typename T>
-    TableEntry(std::string key, T&& value)
-        : key(std::move(key)), value(to_value(std::forward<T>(value)))
+    TableEntry(std::string entry_key, T&& entry_value)
+        : key(std::move(entry_key)), value(to_value(std::forward<T>(entry_value)))
     {
     }
 };
@@ -4537,9 +4789,10 @@ inline std::conditional_t<Normalize, Value, void> normalize_value(
                                               &observed, 0, context);
                 if (errors.messages.size() != first_error && scalar_leaf_type(type))
                 {
-                    const auto context = expected_shape(type);
+                    // This diagnostic suffix is distinct from the enclosing normalization context.
+                    const auto shape_context = expected_shape(type);
                     for (auto i = first_error; i < errors.messages.size(); ++i)
-                        errors.messages[i] += context;
+                        errors.messages[i] += shape_context;
                 }
                 return result;
             }
@@ -5059,6 +5312,17 @@ inline constexpr std::int64_t exported_schema_format_version = 2;
  */
 inline Schema exported_schema_schema()
 {
+    // Any preserves nonfinite defaults, but the Scalar encoding must never carry a container.
+    // A structural validator enforces that distinction without imposing numeric constraints.
+    Schema scalar_default{Field::Any("value")};
+    scalar_default.add_validator(
+        [](const Config& config)
+        {
+            if (!config.at("value").holds<Scalar>())
+                throw Error(
+                    "Scalar default encoding requires 'value' to be a scalar "
+                    "(string, bool, int or float), not an array or table");
+        });
     Schema field{Field::String("name"),
                  Field::Table("type", Schema::ref("type")),
                  Field::Bool("unnamed"),
@@ -5087,12 +5351,11 @@ inline Schema exported_schema_schema()
               Field::Map("definitions", Schema::ref("schema")).optional()}},
          {"field", std::move(field)},
          {"default_value",
-          Schema::Tagged(
-              "kind", {{"Null", Schema{}},
-                       // Any preserves nonfinite scalars in defaults of unconstrained Any fields.
-                       {"Scalar", Schema{Field::Any("value")}},
-                       {"Array", Schema{Field::Array("items", Schema::ref("default_value"))}},
-                       {"Table", Schema{Field::Map("entries", Schema::ref("default_value"))}}})},
+          Schema::Tagged("kind",
+                         {{"Null", Schema{}},
+                          {"Scalar", std::move(scalar_default)},
+                          {"Array", Schema{Field::Array("items", Schema::ref("default_value"))}},
+                          {"Table", Schema{Field::Map("entries", Schema::ref("default_value"))}}})},
          {"tagged", Schema{Field::String("discriminator"),
                            Field::Map("alternatives", Schema::ref("schema"))}},
          {"type",
@@ -5448,6 +5711,12 @@ struct converter<T>
      */
     Value write(const T& value) const
     {
+        // A null C string cannot construct std::string; absence has its own Value representation.
+        if constexpr (std::is_pointer_v<T>)
+            if (!value)
+                throw Error(
+                    "A string value cannot be a null pointer; use Null or std::optional "
+                    "to represent absence");
         return Value{Scalar{std::string{value}}};
     }
 };
@@ -5947,8 +6216,17 @@ struct converter<std::map<std::string, T, Compare, Allocator>>
         {
             container_type result;
             for (auto entry : view.as_table())
-                result.emplace(std::string{entry.key},
-                               entry.value.template as<T>(conversion, context));
+            {
+                // Distinct source keys may compare equivalent under the application's comparator.
+                // Reject the collision instead of silently discarding an entry.
+                const auto [position, inserted] = result.emplace(
+                    std::string{entry.key}, entry.value.template as<T>(conversion, context));
+                if (!inserted)
+                    throw detail::ValueError(std::string{entry.value.path()} +
+                                             ": key collides with " +
+                                             detail::quoted_text(position->first) +
+                                             " under the destination map's comparison policy.");
+            }
             return result;
         }
         else
@@ -6033,8 +6311,17 @@ struct converter<std::unordered_map<std::string, T, Hash, Equal, Allocator>>
             container_type result;
             result.reserve(table.size());
             for (auto entry : table)
-                result.emplace(std::string{entry.key},
-                               entry.value.template as<T>(conversion, context));
+            {
+                // Application-defined equality can merge distinct source keys; losing an entry
+                // during conversion must be reported even when the hash/equality policy is valid.
+                const auto [position, inserted] = result.emplace(
+                    std::string{entry.key}, entry.value.template as<T>(conversion, context));
+                if (!inserted)
+                    throw detail::ValueError(std::string{entry.value.path()} +
+                                             ": key collides with " +
+                                             detail::quoted_text(position->first) +
+                                             " under the destination map's equality policy.");
+            }
             return result;
         }
         else
@@ -6113,11 +6400,13 @@ struct tagged_storage
 template <>
 struct tagged_storage<std::any>
 {
+    // std::any requires copying, not moving; preserve support for explicitly deleted moves.
     template <typename T>
-        requires std::is_copy_constructible_v<T> && std::is_constructible_v<T, T&&>
+        requires std::is_copy_constructible_v<T>
     std::any wrap(T value) const
     {
-        return std::any(std::in_place_type<T>, std::move(value));
+        // Copy when moving is unavailable or may throw and a copy is available.
+        return std::any(std::in_place_type<T>, std::move_if_noexcept(value));
     }
 
     template <typename T>
@@ -6131,12 +6420,14 @@ struct tagged_storage<std::any>
 template <typename... Alternatives>
 struct tagged_storage<std::variant<Alternatives...>>
 {
+    // A copy-only alternative can still be placed in its variant slot.
     template <typename T>
         requires((std::size_t{0} + ... + std::size_t(std::same_as<T, Alternatives>)) == 1) &&
-                std::is_constructible_v<T, T&&>
+                (std::is_move_constructible_v<T> || std::is_copy_constructible_v<T>)
     std::variant<Alternatives...> wrap(T value) const
     {
-        return std::variant<Alternatives...>(std::in_place_type<T>, std::move(value));
+        // Do not force a deleted move when constructing the selected alternative.
+        return std::variant<Alternatives...>(std::in_place_type<T>, std::move_if_noexcept(value));
     }
 
     template <typename T>
@@ -6156,12 +6447,15 @@ struct tagged_storage<std::variant<Alternatives...>>
 template <typename Base>
 struct tagged_storage<std::unique_ptr<Base>>
 {
+    // Allocating a concrete polymorphic case only needs one usable copy or move constructor.
     template <typename T>
         requires std::derived_from<T, Base> && std::has_virtual_destructor_v<Base> &&
-                 (!std::is_abstract_v<T>) && std::is_constructible_v<T, T&&>
+                 (!std::is_abstract_v<T>) &&
+                 (std::is_move_constructible_v<T> || std::is_copy_constructible_v<T>)
     std::unique_ptr<Base> wrap(T value) const
     {
-        return std::make_unique<T>(std::move(value));
+        // Preserve the copy fallback when transferring the by-value payload into owned storage.
+        return std::make_unique<T>(std::move_if_noexcept(value));
     }
 
     template <typename T>
@@ -6657,6 +6951,9 @@ class RecordBinding
                                                          const RecordBinding& binding,
                                                          const WriteContext& context)
                 {
+                    // Default policies disappear in some specializations; keep their
+                    // captures warning-free when compiling with unused-capture checks.
+                    (void)conversion;
                     if constexpr (!default_conversion)
                         return to_value(std::invoke(getter, value), conversion, context);
                     else if constexpr (detail::WritableAs<Member, converter<Member>>)
@@ -6676,6 +6973,12 @@ class RecordBinding
                             T& value, const TableView& config, const RecordBinding& binding,
                             const ReadContext& context) mutable
                     {
+                        // Compile-time mapping choices can leave any of these captures unused;
+                        // retain them without triggering warnings in consumer instantiations.
+                        (void)getter;
+                        (void)setter;
+                        (void)conversion;
+                        (void)reader;
                         auto assign = [&](Member loaded)
                         {
                             if constexpr (assign_through_getter)
@@ -6786,13 +7089,16 @@ class RecordBinding
                       "followed by const ReadContext&, and return the bound type");
         if constexpr (copyable && (contextual || ordinary))
         {
-            if constexpr (requires { static_cast<bool>(factory); })
+            // Stateless lambdas also convert to bool via a function pointer, which is always
+            // non-null. Only test actual nullable callbacks to avoid spurious -Waddress warnings.
+            if constexpr (std::is_pointer_v<Factory> || requires { factory.operator bool(); })
                 if (!static_cast<bool>(factory))
                     throw Error("A binding initializer cannot be empty");
             if (constructor_)
                 throw Error("A record binding cannot combine initialize() and construct()");
-            initializer_ = [factory = std::move(factory)](const Config& config,
-                                                          const ReadContext& context) mutable -> T
+            // Copy-only callbacks satisfy the contract even when they explicitly delete moving.
+            initializer_ = [factory = std::move_if_noexcept(factory)](
+                               const Config& config, const ReadContext& context) mutable -> T
             {
                 if constexpr (contextual)
                     return std::invoke(factory, config, context);
@@ -6854,13 +7160,16 @@ class RecordBinding
                       "followed by const ReadContext&, and return the bound type");
         if constexpr (copyable && (contextual || ordinary))
         {
-            if constexpr (requires { static_cast<bool>(factory); })
+            // Test function pointers and explicit bool operators, not a stateless lambda's
+            // always-non-null conversion to a function pointer.
+            if constexpr (std::is_pointer_v<Factory> || requires { factory.operator bool(); })
                 if (!static_cast<bool>(factory))
                     throw Error("A binding constructor cannot be empty");
             if (initializer_)
                 throw Error("A record binding cannot combine initialize() and construct()");
-            constructor_ = [factory = std::move(factory)](const Config& config,
-                                                          const ReadContext& context) mutable -> T
+            // Capture with the same copyability requirement checked above, not a hidden move.
+            constructor_ = [factory = std::move_if_noexcept(factory)](
+                               const Config& config, const ReadContext& context) mutable -> T
             {
                 if constexpr (contextual)
                     return std::invoke(factory, config, context);
@@ -7028,7 +7337,8 @@ class RecordBinding
     T construct_and_assign(const TableView& validated, Factory factory,
                            const ReadContext& context) const
     {
-        if constexpr (std::is_move_constructible_v<T>)
+        // Assignment-based loading can return a copy-only record as well as a movable one.
+        if constexpr (std::is_move_constructible_v<T> || std::is_copy_constructible_v<T>)
         {
             for (const auto& access : accessors_)
                 if (!access.set)
@@ -7037,7 +7347,12 @@ class RecordBinding
                         "needs a construct callback");
             T value = factory();
             for (const auto& access : accessors_) access.set(value, validated, *this, context);
-            return value;
+            if constexpr (std::is_move_constructible_v<T>)
+                return value;
+            else
+                // Force the copy path: an explicitly deleted move can otherwise win overload
+                // resolution.
+                return std::as_const(value);
         }
         else
         {
@@ -7121,8 +7436,10 @@ class RecordBinding
     template <typename Member>
     RecursiveConversion recursive_conversion(const std::string& name) const
     {
-        const auto field = std::find_if(schema_.fields.begin(), schema_.fields.end(),
-                                        [&](const Field& field) { return field.m_name == name; });
+        // Name the predicate argument separately from the result to keep -Wshadow builds clean.
+        const auto field =
+            std::find_if(schema_.fields.begin(), schema_.fields.end(),
+                         [&](const Field& existing) { return existing.m_name == name; });
         return {*this,
                 field != schema_.fields.end() && references_this_schema<Member>(field->m_type)};
     }
@@ -7137,9 +7454,11 @@ class RecordBinding
         {
             const auto& name = entry.first;
             auto& value = entry.second;
+            // Keep the predicate's candidate distinct from the resulting field iterator for
+            // -Wshadow.
             const auto field =
                 std::find_if(schema_.fields.begin(), schema_.fields.end(),
-                             [&](const Field& field) { return field.m_name == name; });
+                             [&](const Field& existing) { return existing.m_name == name; });
             const Type* type = field != schema_.fields.end() ? &field->m_type
                                : schema_.extra_entry_field   ? &schema_.extra_entry_field->m_type
                                : schema_.extra_entry_type    ? &*schema_.extra_entry_type
@@ -7180,8 +7499,10 @@ class RecordBinding
         }
         else
         {
+            // Avoid shadowing the if-initializer's field pointer, which is also in scope in this
+            // else.
             if (std::none_of(schema_.fields.begin(), schema_.fields.end(),
-                             [&](const Field& field) { return field.m_name == access.name; }))
+                             [&](const Field& existing) { return existing.m_name == access.name; }))
                 throw Error("Unknown binding field '" + access.name + "'");
             accessors_.push_back(std::move(access));
         }
@@ -7251,7 +7572,9 @@ class TaggedBinding
     static_assert(std::is_same_v<ValueType, std::remove_cvref_t<ValueType>> &&
                       std::is_object_v<ValueType>,
                   "tiny_schema: a tagged value must be an unqualified object type");
-    static_assert(std::is_constructible_v<ValueType, ValueType&&>,
+    // An explicitly deleted move must not disqualify an otherwise copyable tagged value.
+    static_assert(std::is_move_constructible_v<ValueType> ||
+                      std::is_copy_constructible_v<ValueType>,
                   "tiny_schema: a tagged value must be movable or copyable");
     static_assert(std::is_copy_constructible_v<Storage>,
                   "tiny_schema: tagged storage adapters must be copy constructible");
@@ -7267,7 +7590,8 @@ class TaggedBinding
      * Add cases before requesting a schema or performing conversions.
      */
     explicit TaggedBinding(std::string discriminator, Storage storage = {})
-        : discriminator_(std::move(discriminator)), storage_(std::move(storage))
+        // Storage is required to be copyable, so retain that fallback when its move is deleted.
+        : discriminator_(std::move(discriminator)), storage_(std::move_if_noexcept(storage))
     {
         if (discriminator_.empty())
             throw Error("A tagged table discriminator cannot be empty");
@@ -7294,9 +7618,12 @@ class TaggedBinding
     TaggedBinding& add_case(std::string tag, RecordBinding<T> binding)
     {
         constexpr bool concrete = !std::is_abstract_v<T>;
-        constexpr bool constructible = std::is_constructible_v<T, T&&>;
-        constexpr bool can_wrap = requires(const Storage& storage, T&& value) {
-            { storage.template wrap<T>(std::move(value)) } -> std::same_as<ValueType>;
+        // Copy-only cases are valid; model the actual prvalue passed from the binding to wrap().
+        // An artificial T&& argument would instead select an explicitly deleted move constructor.
+        constexpr bool constructible =
+            std::is_move_constructible_v<T> || std::is_copy_constructible_v<T>;
+        constexpr bool can_wrap = requires(const Storage& storage, const Config& config) {
+            { storage.template wrap<T>(binding.from_config(config)) } -> std::same_as<ValueType>;
         };
         constexpr bool can_access = requires(const Storage& storage, const ValueType& value) {
             { storage.template get_if<T>(value) } -> std::same_as<const T*>;
@@ -7518,7 +7845,9 @@ class TaggedBinding
 template <typename ValueType, typename Storage = tagged_storage<ValueType>>
 TaggedBinding<ValueType, Storage> tagged(std::string discriminator, Storage storage = {})
 {
-    return TaggedBinding<ValueType, Storage>(std::move(discriminator), std::move(storage));
+    // Match TaggedBinding's copy-only adapter support at this extra by-value boundary.
+    return TaggedBinding<ValueType, Storage>(std::move(discriminator),
+                                             std::move_if_noexcept(storage));
 }
 }  // namespace tiny_schema
 // SPDX-License-Identifier: MIT
@@ -7570,7 +7899,14 @@ inline Value node_to_raw_value(const ::toml::node& node, const std::string& key)
 {
     if (const auto* tbl = node.as_table())
     {
-        return to_raw_parameters(*tbl);
+        // Retain the parent path while descending; restarting at to_raw_parameters() loses it.
+        TableValue values;
+        values.reserve(tbl->size());
+        for (const auto& [name, child] : *tbl)
+            values.emplace(std::string{name.str()},
+                           node_to_raw_value(
+                               child, tiny_schema::detail::child_parameter_path(key, name.str())));
+        return Value{std::move(values)};
     }
 
     if (const auto* arr = node.as_array())
@@ -7578,9 +7914,11 @@ inline Value node_to_raw_value(const ::toml::node& node, const std::string& key)
         ArrayValue values;
         values.reserve(arr->size());
 
-        for (const auto& elem : *arr)
+        // Include indices so unsupported values identify their exact nested location.
+        for (std::size_t index = 0; index < arr->size(); ++index)
         {
-            values.push_back(node_to_raw_value(elem, key));
+            values.push_back(
+                node_to_raw_value((*arr)[index], key + "[" + std::to_string(index) + "]"));
         }
 
         return Value{std::move(values)};
@@ -7599,7 +7937,10 @@ inline TableValue to_raw_parameters(const ::toml::table& tbl)
     for (const auto& [name, node] : tbl)
     {
         const auto key = std::string{name.str()};
-        values.emplace(key, detail::node_to_raw_value(node, key));
+        // Quote literal keys containing dots or brackets instead of presenting them as nested
+        // paths.
+        values.emplace(key, detail::node_to_raw_value(
+                                node, tiny_schema::detail::child_parameter_path("", key)));
     }
 
     return values;
@@ -7762,42 +8103,108 @@ ValueType load(std::string_view filename, const TaggedBinding<ValueType, Storage
  * No schema is applied, and source formatting/comments are not represented in Value.
  * Null table entries are omitted because TOML has no null literal; null array elements
  * are rejected because omitting them would change the array's meaning.
+ * @throws Error For invalid UTF-8 in emitted keys or string values, or null array elements.
  * Use the converter overload for application objects or Config.
  */
 inline ::toml::table to_table(const TableValue& values);
 
 namespace detail
 {
-/** @internal @brief Recursively writes array elements into an owning TOML array. */
-inline ::toml::array raw_array_to_table(const ArrayValue& values)
+/** @internal @brief Rejects invalid Unicode before toml++ can change its byte sequence. */
+inline void require_utf8(std::string_view text, std::string_view path)
 {
-    ::toml::array result;
-    result.reserve(values.size());
-    for (const auto& value : values)
+    const auto fail = [&]
+    { throw Error(std::string{path} + ": TOML strings and keys require valid UTF-8"); };
+    for (std::size_t i = 0; i < text.size();)
     {
-        if (value.holds<TableValue>())
+        const auto first = static_cast<unsigned char>(text[i++]);
+        if (first < 0x80)
+            continue;
+        std::size_t remaining;
+        unsigned int code;
+        unsigned int minimum;
+        // Only these leading-byte ranges can start a valid multibyte Unicode scalar value.
+        if (first >= 0xc2 && first <= 0xdf)
         {
-            result.push_back(to_table(value.get<TableValue>()));
+            remaining = 1;
+            code = first & 0x1fU;
+            minimum = 0x80;
         }
-        else if (value.holds<ArrayValue>())
+        else if (first >= 0xe0 && first <= 0xef)
         {
-            result.push_back(raw_array_to_table(value.get<ArrayValue>()));
+            remaining = 2;
+            code = first & 0x0fU;
+            minimum = 0x800;
         }
-        else if (value.holds<Null>())
+        else if (first >= 0xf0 && first <= 0xf4)
         {
-            throw Error("TOML cannot represent a null array element");
+            remaining = 3;
+            code = first & 0x07U;
+            minimum = 0x10000;
         }
         else
         {
-            std::visit([&](const auto& scalar) { result.push_back(scalar); }, value.get<Scalar>());
+            fail();
+            return;
+        }
+        // Reject truncation before reading continuation bytes beyond the input.
+        if (remaining > text.size() - i)
+            fail();
+        for (std::size_t j = 0; j < remaining; ++j)
+        {
+            const auto next = static_cast<unsigned char>(text[i++]);
+            if ((next & 0xc0U) != 0x80U)
+                fail();
+            code = (code << 6U) | (next & 0x3fU);
+        }
+        // Exclude overlong encodings, values beyond Unicode, and UTF-16 surrogate code points.
+        if (code < minimum || code > 0x10ffffU || (code >= 0xd800U && code <= 0xdfffU))
+            fail();
+    }
+}
+
+inline ::toml::table raw_table_to_table(const TableValue& values, const std::string& path);
+
+/** @internal @brief Recursively writes array elements into an owning TOML array. */
+inline ::toml::array raw_array_to_table(const ArrayValue& values, const std::string& path)
+{
+    ::toml::array result;
+    result.reserve(values.size());
+    for (std::size_t i = 0; i < values.size(); ++i)
+    {
+        const auto& value = values[i];
+        // Carry the index through both table and array recursion so write errors stay actionable.
+        const auto element_path = path + "[" + std::to_string(i) + "]";
+        if (value.holds<TableValue>())
+        {
+            result.push_back(raw_table_to_table(value.get<TableValue>(), element_path));
+        }
+        else if (value.holds<ArrayValue>())
+        {
+            result.push_back(raw_array_to_table(value.get<ArrayValue>(), element_path));
+        }
+        else if (value.holds<Null>())
+        {
+            throw Error(element_path + ": TOML cannot represent a null array element");
+        }
+        else
+        {
+            std::visit(
+                [&](const auto& scalar)
+                {
+                    // Validate bytes before toml++ formatting can change an invalid string.
+                    if constexpr (std::is_same_v<std::decay_t<decltype(scalar)>, std::string>)
+                        require_utf8(scalar, element_path);
+                    result.push_back(scalar);
+                },
+                value.get<Scalar>());
         }
     }
     return result;
 }
-}  // namespace detail
-
-inline ::toml::table to_table(const TableValue& values)
+inline ::toml::table raw_table_to_table(const TableValue& values, const std::string& path)
 {
+    // Keep an internal path-aware entry point for tables nested inside other tables or arrays.
     ::toml::table result;
     for (const auto& entry : values)
     {
@@ -7809,21 +8216,38 @@ inline ::toml::table to_table(const TableValue& values)
             // representation of an absent optional key, so omit it.
             continue;
         }
+        // Check only emitted keys: a Null entry and its key have already been omitted above.
+        const auto field_path = tiny_schema::detail::child_parameter_path(path, name);
+        require_utf8(name, field_path);
         if (value.holds<TableValue>())
         {
-            result.insert(name, to_table(value.get<TableValue>()));
+            result.insert(name, raw_table_to_table(value.get<TableValue>(), field_path));
         }
         else if (value.holds<ArrayValue>())
         {
-            result.insert(name, detail::raw_array_to_table(value.get<ArrayValue>()));
+            result.insert(name, raw_array_to_table(value.get<ArrayValue>(), field_path));
         }
         else
         {
-            std::visit([&](const auto& scalar) { result.insert(name, scalar); },
-                       value.get<Scalar>());
+            std::visit(
+                [&](const auto& scalar)
+                {
+                    // Invalid string bytes must fail rather than be rewritten by the formatter.
+                    if constexpr (std::is_same_v<std::decay_t<decltype(scalar)>, std::string>)
+                        require_utf8(scalar, field_path);
+                    result.insert(name, scalar);
+                },
+                value.get<Scalar>());
         }
     }
     return result;
+}
+}  // namespace detail
+
+inline ::toml::table to_table(const TableValue& values)
+{
+    // The public conversion starts at the root; recursive calls retain their accumulated path.
+    return detail::raw_table_to_table(values, "");
 }
 
 /**

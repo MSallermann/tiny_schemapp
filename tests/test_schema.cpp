@@ -122,8 +122,46 @@ TEST_CASE("Empty defaults require a container and preserve its validation")
         Field::Table("output", Schema{Field::Int("every")}).default_empty()};
     CHECK_THROWS_AS(Config({}, required_child), Error);
 
-    const Schema tagged{Field::Tagged("mode", "kind", {{"fast", Schema{}}}).default_empty()};
-    CHECK_THROWS_AS(Config({}, tagged), Error);
+    // No empty table can choose a tagged branch, so reject this default at declaration time.
+    CHECK_THROWS_WITH_AS(Field::Tagged("mode", "kind", {{"fast", Schema{}}}).default_empty(),
+                         doctest::Contains("explicit default containing its discriminator"), Error);
+}
+
+TEST_CASE("Fixed array lengths cannot contradict outer length limits")
+{
+    // Impossible length combinations should fail without needing a concrete configuration value.
+    CHECK_THROWS_WITH_AS(Schema{Field::Int("items").array(2).min_elements(3)}.validate(),
+                         doctest::Contains("exact array length"), Error);
+    CHECK_THROWS_WITH_AS(Schema{Field::Int("items").array(2).max_elements(1)}.validate(),
+                         doctest::Contains("exact array length"), Error);
+    CHECK_NOTHROW(Schema{Field::Int("items").array(2).min_elements(1).max_elements(3)}.validate());
+}
+
+TEST_CASE("Malformed tagged declarations fail before dispatch or introspection")
+{
+    // A terminating alternative does not make same-table recursive dispatch safe in another branch.
+    auto cycle = std::make_shared<Schema>();
+    const auto leaf =
+        std::make_shared<Schema>(Schema{Field::String("kind").allowed_values({"end"})});
+    cycle->tagged = TaggedTableType{"kind", {{"loop", cycle}, {"end", leaf}}};
+    CHECK_THROWS_AS(cycle->validate(), Error);
+    CHECK_THROWS_WITH_AS(cycle->known_names(), doctest::Contains("cycle"), Error);
+    cycle->tagged.reset();  // Release the deliberately malformed shared ownership cycle.
+
+    // Public declaration mutation bypasses factory checks; introspection must still diagnose it.
+    Schema null_case;
+    null_case.tagged = TaggedTableType{"kind", {{"empty", nullptr}}};
+    CHECK_THROWS_WITH_AS(null_case.known_names(), doctest::Contains("non-null"), Error);
+    CHECK_THROWS_AS(Type::tagged("kind", {{"", leaf}}), Error);
+
+    // Low-level cases must explicitly declare a selector that agrees with their dispatch tag.
+    Schema missing_selector;
+    missing_selector.tagged = TaggedTableType{"kind", {{"case", std::make_shared<Schema>()}}};
+    CHECK_THROWS_WITH_AS(missing_selector.validate(), doctest::Contains("discriminator"), Error);
+    auto wrong_selector =
+        std::make_shared<Schema>(Schema{Field::String("kind").allowed_values({"other"})});
+    missing_selector.tagged->alternatives.at("case") = wrong_selector;
+    CHECK_THROWS_AS(missing_selector.validate(), Error);
 }
 
 TEST_CASE("Fields retain labels and descriptions as schema metadata")

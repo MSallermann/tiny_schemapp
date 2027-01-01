@@ -167,9 +167,13 @@ inline void validate_scalar_constraints(const Field& field, const Scalar& scalar
 inline void validate_array_length(const Field& field, std::size_t size, std::string_view path,
                                   ValidationErrors& errors)
 {
+    // Declaration validation rejects negative limits, making these explicit unsigned conversions
+    // safe for both comparisons and diagnostics in consumers using -Wsign-conversion.
     if (field.m_min_elements && size < static_cast<std::size_t>(*field.m_min_elements))
-        errors.add(array_length_error(path, *field.m_min_elements, size, "at least "));
+        errors.add(array_length_error(path, static_cast<std::size_t>(*field.m_min_elements), size,
+                                      "at least "));
     if (field.m_max_elements && size > static_cast<std::size_t>(*field.m_max_elements))
-        errors.add(array_length_error(path, *field.m_max_elements, size, "at most "));
+        errors.add(array_length_error(path, static_cast<std::size_t>(*field.m_max_elements), size,
+                                      "at most "));
 }
 }  // namespace tiny_schema::detail

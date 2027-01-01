@@ -7,6 +7,7 @@ from html.parser import HTMLParser
 import os
 from pathlib import Path
 import pickle
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -218,6 +219,25 @@ class SphinxExtensionTest(unittest.TestCase):
         html = (self.directory / "html/index.html").read_text()
         self.assertIn("After revision", html)
         self.assertNotIn("Before revision", html)
+
+    def test_incremental_rebuild_after_export_helper_changes(self):
+        # Isolate the extension so its helper can change without altering the installed source.
+        extension = self.directory / "extension"
+        shutil.copytree(ROOT / "python", extension, ignore=shutil.ignore_patterns("__pycache__"))
+        conf = self.source / "conf.py"
+        conf.write_text(conf.read_text().replace(str(ROOT / "python"), str(extension)))
+        self.export(schema(field("value", "String")))
+        self.write("index.md", "# Settings\n\n```{tiny-schema} schema.json\n```\n")
+        self.build()
+        helper = extension / "tiny_schema_export.py"
+        # An observable helper failure proves the directive reran instead of reusing its doctree.
+        helper.write_text(helper.read_text() + '\n\ndef check_schema(*args, **kwargs):\n'
+                          '    raise ValueError("Updated export helper was used")\n')
+        # Advance mtime beyond the completed build without depending on a filesystem timestamp tick.
+        timestamp = time.time() + 2
+        os.utime(helper, (timestamp, timestamp))
+        output = self.build(success=False)
+        self.assertIn("Updated export helper was used", output)
 
     def test_real_meta_schema_links_to_its_five_definitions(self):
         self.write("meta-schema.toml", (ROOT / "docs/examples/data/meta-schema.toml").read_text())
